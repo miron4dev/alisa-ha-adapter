@@ -66,7 +66,7 @@ For an already loaded image, skip the build and set `image` to its full verified
 
 ### Isolated integration tests
 
-Use Python 3.10+, Linux amd64 support and Docker Compose with [`!override` support](https://docs.docker.com/reference/compose-file/merge/#replace-value). Run the focused smoke from the repository root.
+Use the Go toolchain from [Build and check](#build-and-check), Linux amd64 support and Docker Compose with [`!override` support](https://docs.docker.com/reference/compose-file/merge/#replace-value). Run the focused smoke from the repository root.
 
 ```sh
 make integration SCENARIOS=smoke
@@ -77,14 +77,16 @@ By default this builds the production image once and prints its ID. To reuse a l
 ```sh
 export ADAPTER_IMAGE_ID="$image"
 make integration SCENARIOS=smoke
-python3 -B tests/integration/test_run.py -v
+make integration-check
 ```
+
+Both targets run uncached Go tests. The tests compile a separate [Linux runner](tests/integration/runner) and stream the binary into an offline fixture container. Go generates the certificates and the pinned Go image supplies OpenSSL to package WireMock's PKCS#12 keystores. The adapter image stays unchanged.
 
 Docker can download pinned helper images before the tests start. Each scenario gets an internal network, fresh certificate authorities, synthetic credentials and disposable volumes. The [Compose overlay](tests/integration/compose.yaml) replaces the production bind mounts. It publishes no ports. The runner checks both WireMock services over verified HTTPS, captures a redirect without following it and checks for unexpected requests. The adapter runs its production help and local configuration checks. Live adapter HTTPS and the HA WebSocket simulator are still pending.
 
-The harness tests repeat the smoke and inject failures to check cleanup and output redaction. Integration output includes only the image ID, outcomes and elapsed times. Docker removes test containers, volumes and networks after each scenario.
+`make integration-check` requires a prebuilt image. It repeats the smoke and injects failures to check cleanup and output redaction. Reports include the image ID, outcomes and elapsed times. Docker removes test containers, volumes and networks after each scenario. Ordinary `make check` runs the registration and input tests without starting Docker.
 
-**Release gate** — `make integration` requires all [33 acceptance families](docs/acceptance.md#black-box-scenarios). It fails before starting Docker while any family is missing. Register completed families in [run.py](tests/integration/run.py). Use `SCENARIOS` with comma-separated registered names for focused runs. Only `smoke` is available today.
+**Release gate** — `make integration` requires all [33 acceptance families](docs/acceptance.md#black-box-scenarios). It fails before starting Docker while any family is missing. Register completed families in [integration_test.go](tests/integration/integration_test.go). Use `SCENARIOS` with comma-separated registered names for focused runs. Only `smoke` is available today.
 
 ### Directory ownership on the Linux VM
 

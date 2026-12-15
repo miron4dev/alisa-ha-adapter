@@ -4,6 +4,7 @@ networks:
     internal: true
 
 volumes:
+  tools:
   config:
   secrets:
   tls:
@@ -22,10 +23,10 @@ x-isolation: &isolation
   logging:
     driver: none
 
-x-python: &python
+x-go: &go
   <<: *isolation
-  image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
-  command: [python, -I, -]
+  platform: linux/amd64
+  image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
 
 x-mock: &mock
   <<: *isolation
@@ -64,13 +65,16 @@ services:
       SSL_CERT_FILE: /run/tls/dialogs-ca.pem
 
   fixtures:
-    <<: *python
+    <<: *go
+    # Receive only the compiled Linux runner over stdin, never the source tree.
+    command: [sh, -ec, "cat > /tools/runner && chmod 755 /tools/runner && exec /tools/runner fixtures"]
     network_mode: none
     user: "0:0"
     cap_add: [CHOWN]
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=4m
     volumes:
+      - tools:/tools
       - config:/config
       - secrets:/secrets
       - tls:/tls
@@ -81,10 +85,12 @@ services:
       - dialogs-keys:/dialogs
 
   runner:
-    <<: *python
+    <<: *go
+    entrypoint: [/tools/runner]
     environment:
       MOCK_PASSWORD: ${MOCK_PASSWORD:?}
     volumes:
+      - tools:/tools:ro
       - roots:/roots:ro
 
   ha-rest:

@@ -1,0 +1,23 @@
+listen: ":8443"
+tls:
+  cert_file: /run/tls/fullchain.pem
+  key_file: /run/tls/privkey.pem
+state_dir: /var/lib/alisa-ha-adapter
+installation_dir: /var/lib/alisa-ha-installation
+home_assistant:
+  url: https://ha.test
+  ca_file: /run/tls/ha-ca.pem
+  token_file: /run/secrets/ha_token
+yandex:
+  skill_id: synthetic
+  notify_token_file: /run/secrets/notify_token
+  oauth_client_id: integration
+  oauth_client_secret_file: /run/secrets/oauth_client_secret
+devices:
+  - id: studio
+    type: thermostat
+    name: Heating
+    room: Studio
+    entity: climate.zone_7
+    min: 17
+    max: 23
