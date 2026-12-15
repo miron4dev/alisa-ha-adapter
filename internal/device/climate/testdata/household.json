@@ -1,0 +1,51 @@
+{
+  "temperature_unit": "°C",
+  "entities": {
+    "climate.living_room": {
+      "state": "heat",
+      "attributes": {
+        "hvac_modes": ["off", "heat"],
+        "min_temp": 5,
+        "max_temp": 25,
+        "target_temp_step": 0.5,
+        "current_temperature": 20.4,
+        "temperature": 21,
+        "current_humidity": 52,
+        "humidity": 60,
+        "friendly_name": "Living room"
+      }
+    },
+    "sensor.tado_humidity": {
+      "state": "45",
+      "attributes": {
+        "unit_of_measurement": "%",
+        "device_class": "humidity",
+        "state_class": "measurement"
+      }
+    },
+    "sensor.switchbot_temperature": {
+      "state": "19.8",
+      "attributes": {
+        "unit_of_measurement": "°C",
+        "device_class": "temperature",
+        "state_class": "measurement"
+      }
+    },
+    "sensor.switchbot_humidity": {
+      "state": "46",
+      "attributes": {
+        "unit_of_measurement": "%",
+        "device_class": "humidity",
+        "state_class": "measurement"
+      }
+    },
+    "sensor.switchbot_co2": {
+      "state": "735",
+      "attributes": {
+        "unit_of_measurement": "ppm",
+        "device_class": "carbon_dioxide",
+        "state_class": "measurement"
+      }
+    }
+  }
+}

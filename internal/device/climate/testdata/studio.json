@@ -1,0 +1,20 @@
+{
+  "temperature_unit": "°C",
+  "entities": {
+    "climate.zone_7": {
+      "state": "auto",
+      "attributes": {
+        "current_temperature": 18,
+        "temperature": 22,
+        "current_humidity": "38.5",
+        "humidity": 50
+      }
+    },
+    "sensor.wall_probe": {
+      "state": "-2.25",
+      "attributes": {
+        "unit_of_measurement": "°C"
+      }
+    }
+  }
+}
