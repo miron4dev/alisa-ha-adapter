@@ -64,8 +64,16 @@ func issue(name, host string) error {
 		}
 		return os.WriteFile("/tls/fullchain.pem", chain, 0600)
 	}
-	if err := os.WriteFile("/tls/"+name+"-ca.pem", root, 0600); err != nil {
-		return err
+	if name != "ha-rest" {
+		if err := os.WriteFile("/tls/"+name+"-ca.pem", root, 0600); err != nil {
+			return err
+		}
+	}
+	if name == "ha" {
+		if err := os.WriteFile("/ha/key.pem", key, 0600); err != nil {
+			return err
+		}
+		return os.WriteFile("/ha/chain.pem", chain, 0600)
 	}
 	// WireMock needs PKCS#12. Convert on the offline container's tmpfs with its
 	// default store password. Only that mock receives the resulting volume.
@@ -80,20 +88,26 @@ func issue(name, host string) error {
 }
 
 func fixtures() error {
-	for name, host := range map[string]string{"adapter": "adapter", "ha": ha, "dialogs": dialogs} {
+	for name, host := range map[string]string{"adapter": "adapter", "ha": ha, "ha-rest": "ha-rest", "dialogs": dialogs} {
 		if err := issue(name, host); err != nil {
 			return err
 		}
 	}
 	for _, name := range []string{"ha_token", "notify_token", "oauth_client_secret"} {
-		if err := os.WriteFile("/secrets/"+name, []byte(rand.Text()), 0600); err != nil {
+		value := []byte(rand.Text())
+		if name == "ha_token" {
+			if err := os.WriteFile("/roots/ha_token", value, 0600); err != nil {
+				return err
+			}
+		}
+		if err := os.WriteFile("/secrets/"+name, value, 0600); err != nil {
 			return err
 		}
 	}
 	if err := os.WriteFile("/config/adapter.yaml", config, 0600); err != nil {
 		return err
 	}
-	for _, dir := range []string{"/config", "/secrets", "/tls", "/roots", "/state", "/installation", "/ha", "/dialogs"} {
+	for _, dir := range []string{"/config", "/secrets", "/tls", "/roots", "/state", "/installation", "/ha", "/ha-rest", "/control", "/dialogs"} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}

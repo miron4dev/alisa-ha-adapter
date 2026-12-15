@@ -1,5 +1,7 @@
 # Overlay for the production Compose file. No host files, sockets or ports.
 networks:
+  backend:
+    internal: true
   default:
     internal: true
 
@@ -11,7 +13,9 @@ volumes:
   state:
   installation:
   roots:
+  control:
   ha-keys:
+  ha-rest-keys:
   dialogs-keys:
 
 x-isolation: &isolation
@@ -81,25 +85,41 @@ services:
       - state:/state
       - installation:/installation
       - roots:/roots
+      - control:/control
+      - ha-rest-keys:/ha-rest
       - ha-keys:/ha
       - dialogs-keys:/dialogs
 
   runner:
     <<: *go
+    networks: [default, backend]
     entrypoint: [/tools/runner]
     environment:
       MOCK_PASSWORD: ${MOCK_PASSWORD:?}
     volumes:
       - tools:/tools:ro
       - roots:/roots:ro
+      - control:/control:ro
 
   ha-rest:
     <<: *mock
+    networks: [backend]
     volumes:
+      - ha-rest-keys:/keys:ro
+
+  simulator:
+    <<: *go
+    entrypoint: [/tools/runner, simulator]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "443"
+    volumes:
+      - tools:/tools:ro
+      - roots:/roots:ro
+      - control:/control
       - ha-keys:/keys:ro
     networks:
+      backend:
       default:
-        # Move this alias to the WebSocket/REST front end in MIR-29.
         aliases: [ha.test]
 
   dialogs:

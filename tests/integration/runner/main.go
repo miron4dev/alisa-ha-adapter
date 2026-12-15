@@ -22,6 +22,12 @@ const (
 	redirect = "https://social.yandex.net/broker/redirect"
 )
 
+var (
+	errStream       = errors.New("stream assertion")
+	errSubscription = errors.New("subscription journal")
+	errWrite        = errors.New("write response")
+	errJournal      = errors.New("REST journal")
+)
 var errAssertion = errors.New("mock assertion failed")
 
 type mock struct {
@@ -40,7 +46,7 @@ func newMock(host, trust string) (mock, error) {
 	}
 	return mock{host, &http.Client{
 		Timeout:       3 * time.Second,
-		Transport:     &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
+		Transport:     &http.Transport{DisableCompression: true, TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
@@ -75,23 +81,28 @@ func (m mock) admin(method, path, body string, out any) error {
 	return err
 }
 
-func (m mock) verifyJournal(probe bool) error {
+type operation struct {
+	Method, URL, Body string
+}
+
+func (m mock) verifyJournal(want ...operation) error {
 	var journal struct {
 		Requests []struct {
 			WasMatched bool
-			Request    struct{ URL, Method string }
+			Request    operation
 		}
 	}
 	if err := m.admin("GET", "requests", "", &journal); err != nil {
 		return err
 	}
-	events := journal.Requests
-	if probe {
-		if len(events) != 1 || !events[0].WasMatched || events[0].Request.URL != "/probe" || events[0].Request.Method != "GET" {
+	if journal.Requests == nil || len(journal.Requests) != len(want) {
+		return errAssertion
+	}
+	// WireMock returns the newest operation first.
+	for i, event := range journal.Requests {
+		if !event.WasMatched || event.Request != want[len(want)-1-i] {
 			return errAssertion
 		}
-	} else if events == nil || len(events) != 0 {
-		return errAssertion
 	}
 	return nil
 }
@@ -107,7 +118,7 @@ func (m mock) reset() error {
 	if result.Mappings == nil || len(result.Mappings) != 0 {
 		return errAssertion
 	}
-	return m.verifyJournal(false)
+	return m.verifyJournal()
 }
 
 func (m mock) prepare(other string, deadline time.Time) error {
@@ -145,12 +156,12 @@ func (m mock) prepare(other string, deadline time.Time) error {
 	return m.reset()
 }
 
-func (m mock) probe() error {
+func (m mock) probe(public mock) error {
 	mapping := fmt.Sprintf(`{"request":{"method":"GET","url":"/probe"},"response":{"status":303,"headers":{"Location":%q}}}`, redirect)
 	if err := m.admin("POST", "mappings", mapping, nil); err != nil {
 		return err
 	}
-	resp, err := m.request("GET", "/probe", "", false)
+	resp, err := public.request("GET", "/probe", "", false)
 	if err != nil {
 		return err
 	}
@@ -158,13 +169,16 @@ func (m mock) probe() error {
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != redirect {
 		return errAssertion
 	}
-	if err := m.verifyJournal(true); err != nil {
+	if err := m.verifyJournal(operation{Method: "GET", URL: "/probe"}); err != nil {
 		return err
 	}
 	return m.reset()
 }
 
 func run(action string) error {
+	if action == "simulator" {
+		return serveSimulator()
+	}
 	if action == "fixtures" {
 		return fixtures()
 	}
@@ -179,20 +193,40 @@ func run(action string) error {
 		}
 	}
 	deadline := time.Now().Add(40 * time.Second)
-	for _, service := range []struct{ host, trust, other string }{{ha, "ha", "dialogs"}, {dialogs, "dialogs", "ha"}} {
+	for _, service := range []struct{ host, trust, other string }{{"ha-rest", "ha-rest", "dialogs"}, {dialogs, "dialogs", "ha"}} {
 		m, err := newMock(service.host, service.trust)
 		if err != nil {
 			return err
 		}
+		public := m
+		if m.host == "ha-rest" {
+			public, err = newMock(ha, "ha")
+			if err != nil {
+				return err
+			}
+		}
 		switch action {
 		case "prepare":
 			err = m.prepare(service.other, deadline)
+			if err == nil && public.host == ha {
+				err = public.prepareSimulator()
+			}
 		case "probe":
-			err = m.probe()
+			err = m.probe(public)
+		case "simulate":
+			if public.host == ha {
+				err = simulate(public, m)
+			}
 		case "verify":
-			err = m.verifyJournal(false)
+			err = m.verifyJournal()
+			if err == nil && public.host == ha {
+				records, e := journal()
+				if e != nil || len(records) != 0 {
+					return errAssertion
+				}
+			}
 		case "unexpected":
-			resp, err := m.request("GET", "/unexpected?private=synthetic", "", false)
+			resp, err := public.request("GET", "/unexpected?private=synthetic", "", false)
 			if err != nil {
 				return err
 			}
@@ -227,6 +261,14 @@ func main() {
 			os.Exit(13)
 		case os.IsTimeout(err):
 			os.Exit(14)
+		case errors.Is(err, errStream):
+			os.Exit(16)
+		case errors.Is(err, errSubscription):
+			os.Exit(17)
+		case errors.Is(err, errWrite):
+			os.Exit(18)
+		case errors.Is(err, errJournal):
+			os.Exit(19)
 		case errors.Is(err, errAssertion):
 			os.Exit(15)
 		default:
