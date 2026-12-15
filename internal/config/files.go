@@ -1,0 +1,93 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Load reads the local inputs and checks directory identity without accessing
+// stored records or contacting Home Assistant.
+func Load(path string) (*Config, error) {
+	data, err := readFile("configuration", path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := parse(data)
+	if err != nil {
+		return nil, err
+	}
+
+	c.HomeAssistant.Token, err = readSecret("home_assistant.token_file", c.HomeAssistant.TokenFile)
+	if err != nil {
+		return nil, err
+	}
+	c.Yandex.NotifyToken, err = readSecret("yandex.notify_token_file", c.Yandex.NotifyTokenFile)
+	if err != nil {
+		return nil, err
+	}
+	c.Yandex.OAuthClientSecret, err = readSecret("yandex.oauth_client_secret_file", c.Yandex.OAuthClientSecretFile)
+	if err != nil {
+		return nil, err
+	}
+	ha, notify, oauth := c.HomeAssistant.Token, c.Yandex.NotifyToken, c.Yandex.OAuthClientSecret
+	if ha == notify || ha == oauth || notify == oauth {
+		return nil, errors.New("home_assistant.token_file, yandex.notify_token_file and yandex.oauth_client_secret_file must contain distinct credentials")
+	}
+
+	if c.HomeAssistant.CAFile != "" {
+		c.HomeAssistant.Roots, err = readRoots(c.HomeAssistant.CAFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	c.TLS.Certificate, err = c.TLS.LoadCertificate()
+	if err != nil {
+		return nil, err
+	}
+	state, installation, err := c.OpenStorageDirs()
+	if err != nil {
+		return nil, err
+	}
+	state.Close()
+	installation.Close()
+	return c, nil
+}
+
+// Return field names only. OS and parser errors can include private paths or data.
+func readFile(field, path string) ([]byte, error) {
+	const limit = 1 << 20
+	if path == "" {
+		return nil, fmt.Errorf("%s is required", field)
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: expected a readable regular file", field)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot open file", field)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || len(data) > limit {
+		return nil, fmt.Errorf("%s: cannot read file or exceeds 1 MiB", field)
+	}
+	return data, nil
+}
+
+func readSecret(field, path string) (Secret, error) {
+	data, err := readFile(field, path)
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r")
+	if value == "" || !utf8.ValidString(value) || strings.ContainsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", fmt.Errorf("%s: expected a nonempty single credential without whitespace", field)
+	}
+	return Secret(value), nil
+}

@@ -1,0 +1,123 @@
+package config
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// pem.Decode searches for a valid block. Require it to consume exactly the
+// block at the start, even if a later block would decode successfully.
+func nextPEM(data []byte) (*pem.Block, []byte) {
+	const begin = "-----BEGIN "
+	if !bytes.HasPrefix(data, []byte(begin)) {
+		return nil, nil
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || len(block.Headers) != 0 || bytes.Count(data[:len(data)-len(rest)], []byte(begin)) != 1 {
+		return nil, nil
+	}
+	return block, bytes.TrimSpace(rest)
+}
+
+func certificates(field string, data []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	data = bytes.TrimSpace(data)
+	for {
+		block, rest := nextPEM(data)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("%s: expected only PEM certificate blocks", field)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("%s: invalid certificate", field)
+		}
+		certs = append(certs, cert)
+		if len(rest) == 0 {
+			return certs, nil
+		}
+		data = rest
+	}
+}
+
+func readRoots(path string) (*x509.CertPool, error) {
+	const field = "home_assistant.ca_file"
+	data, err := readFile(field, path)
+	if err != nil {
+		return nil, err
+	}
+	certs, err := certificates(field, data)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	now := time.Now()
+	for _, cert := range certs {
+		if !cert.IsCA || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+			return nil, errors.New("home_assistant.ca_file: expected currently valid CA certificates")
+		}
+		pool.AddCert(cert)
+	}
+	return pool, nil
+}
+
+// LoadCertificate validates both the initial files and proposed replacements.
+func (t TLS) LoadCertificate() (tls.Certificate, error) {
+	cert, err := readFile("tls.cert_file", t.CertFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	chain, err := certificates("tls.cert_file", cert)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if !validServerChain(chain) {
+		return tls.Certificate{}, errors.New("tls.cert_file: expected a currently valid server certificate followed by its issuers in order")
+	}
+	key, err := readFile("tls.key_file", t.KeyFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	block, rest := nextPEM(bytes.TrimSpace(key))
+	if block == nil || len(rest) != 0 || (block.Type != "PRIVATE KEY" && block.Type != "RSA PRIVATE KEY" && block.Type != "EC PRIVATE KEY") {
+		return tls.Certificate{}, errors.New("tls.key_file: expected one unencrypted PEM private key")
+	}
+	pair, err := tls.X509KeyPair(cert, key)
+	if err != nil {
+		return tls.Certificate{}, errors.New("tls.cert_file and tls.key_file must form a matching PEM pair")
+	}
+	return pair, nil
+}
+
+func validServerChain(chain []*x509.Certificate) bool {
+	leaf := chain[0]
+	if leaf.IsCA || leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return false
+	}
+
+	// Check the supplied path up to its last certificate. A fullchain may
+	// omit the public root. This local check makes no public trust decision.
+	opts := x509.VerifyOptions{
+		Roots: x509.NewCertPool(), Intermediates: x509.NewCertPool(),
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	opts.Roots.AddCert(chain[len(chain)-1])
+	for i := 1; i < len(chain)-1; i++ {
+		opts.Intermediates.AddCert(chain[i])
+	}
+	verified, err := leaf.Verify(opts)
+	if err != nil {
+		return false
+	}
+	for _, path := range verified {
+		if slices.EqualFunc(path, chain, (*x509.Certificate).Equal) {
+			return true
+		}
+	}
+	return false
+}

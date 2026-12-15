@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — The CLI and Linux amd64 image support help and version. The HTTPS service is still to be built. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+**Project status** — The CLI and Linux amd64 image validate local configuration. Live Home Assistant checks and the HTTPS service are still to be built. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
 
 ## Build and check
 
@@ -17,9 +17,9 @@ make build
 make check
 ```
 
-`make build` runs `go build ./cmd/alisa-ha-adapter` after checking the exact Go version in [go.mod](go.mod). With no arguments the binary prints help. Unknown commands and extra arguments print usage to stderr and exit with status 2. No command starts a listener or needs household credentials.
+`make build` runs `go build ./cmd/alisa-ha-adapter` after checking the exact Go version in [go.mod](go.mod). With no arguments the binary prints help. Unknown commands and extra arguments print usage to stderr and exit with status 2. Help and version need no credentials.
 
-`make check` runs the Go checks from CI and builds the binary. It needs network access to download pinned tools and query the Go vulnerability database. The application currently uses only the standard library. Commit `go.sum` alongside `go.mod` when dependencies are added.
+`make check` runs the Go checks from CI and builds the binary. It needs network access to download Go YAML and pinned tools and query the Go vulnerability database. Commit `go.sum` alongside `go.mod` when dependencies change.
 
 | Target | What it checks |
 | --- | --- |
@@ -29,6 +29,19 @@ make check
 | `make test` | Race-enabled tests and statement coverage in `coverage.out` |
 
 Each of `internal/mapping` and `internal/oauth` must reach 80% statement coverage independently once its directory exists. The check includes subpackages and fails on missing coverage data. Inspect the report with `go tool cover -func=coverage.out`.
+
+## Local configuration
+
+Start with the [household example](examples/household.yaml) for independent fallbacks and CO₂ or the [studio example](examples/studio.yaml) for a smaller installation. Copy the file outside the checkout. The paths in both examples match the Compose mounts.
+
+- Use one UTF-8 YAML document with simple mappings and lists. Unknown or repeated keys, aliases, explicit tags and nulls fail validation. Quote text that YAML might interpret as a number, date or boolean.
+- Give each device a stable ID, name and room. Device, skill and OAuth client IDs start with an ASCII letter or digit and may also contain dots, underscores and hyphens. Names and rooms can use the household's language.
+- Set explicit thermostat bounds as plain decimals. Add `step` only after verifying it on the device. A climate entity can supply many readings and have one writer. See the [selector rules](docs/specification.md#3-configuration-and-device-identity).
+- Set `home_assistant.url` to a bare HTTPS origin. An optional `home_assistant.ca_file` supplies PEM roots for HA only. Provide the server certificate first, followed by its issuers in order, and a separate PEM file with one matching private key. Local checks cover server use and the supplied chain. Verify the public hostname and public trust separately before deployment.
+- Use three distinct credentials for HA, Yandex notifications and the OAuth client. Store each in its own file as a single value without whitespace, with an optional final newline. Each input file is limited to 1 MiB.
+- Create `state_dir` and `installation_dir` before validation. Use absolute paths to separate directories. The loader checks the opened directories and rejects aliases and nesting in either direction.
+
+Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --config <file>`. Both perform the same local checks without contacting HA, changing state or opening a listener. **Both currently exit with status 1 even when local validation passes.** The diagnostic distinguishes a configuration error from the pending live check and server. Local validation alone cannot establish readiness.
 
 ## Container
 
