@@ -379,3 +379,16 @@ func TestPreparedInputsUnchanged(t *testing.T) {
 		t.Error("approval changed")
 	}
 }
+
+func TestWriteForPreciseTarget(t *testing.T) {
+	d := lookup(t, load(t, "household"), "living-heat")
+	s := with(fixture(t, "heat"), "target_temp_step", "0.00000000000001")
+	const target = "20.00000000000001"
+	p, err := Prepare(d, Approval{}, s, absolute(target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, ok := p.WriteFor(d); !ok || w.Temperature != target {
+		t.Errorf("precise write = %+v, %v", w, ok)
+	}
+}

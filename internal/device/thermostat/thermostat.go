@@ -204,3 +204,29 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 	p.Write = &Write{action.Operation, action.Entity, p.Target}
 	return p, nil
 }
+
+// WriteFor returns a copy of the service data only if the plan still matches
+// this binding and its target is on the approved grid. The caller remains
+// responsible for checking snapshot freshness and dispatch authorization.
+func (p Plan) WriteFor(d *device.Device) (Write, bool) {
+	entity, limits, ok := d.Thermostat()
+	// The target can combine the integer digits of an endpoint and the
+	// fractional digits of the step, each bounded separately in discovery.
+	if !ok || p.Write == nil || p.Approval.Limits != limits || len(p.Target) > 2*maxDecimal {
+		return Write{}, false
+	}
+	w := *p.Write
+	if w.Operation != device.SetTargetTemperature || w.EntityID != entity || w.Temperature != p.Target {
+		return Write{}, false
+	}
+	lo, hi, step, err := parseLimits(limits)
+	if err != nil {
+		return Write{}, false
+	}
+	g, err := p.Approval.restore(lo, hi, step)
+	target, valid := parsePlain(string(p.Target))
+	if err != nil || g.step == nil || !valid || g.setpoint(target).Cmp(target) != 0 {
+		return Write{}, false
+	}
+	return w, true
+}
