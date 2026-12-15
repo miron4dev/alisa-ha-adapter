@@ -41,3 +41,7 @@ test:
 
 container-check:
 	sh scripts/check-container.sh
+
+.PHONY: integration
+integration:
+	@python3 -B tests/integration/run.py

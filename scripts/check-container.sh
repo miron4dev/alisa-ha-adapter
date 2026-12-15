@@ -96,3 +96,7 @@ grep -qx state "$work/state"
 grep -qx installation "$work/installation"
 docker cp "$cid:/etc/ssl/certs/ca-certificates.crt" "$work/roots"
 grep -q 'BEGIN CERTIFICATE' "$work/roots"
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+fi

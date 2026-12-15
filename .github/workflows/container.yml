@@ -17,4 +17,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: make container-check
+      - id: container
+        run: make container-check
+      - name: Run focused integration smoke on the tested image
+        env:
+          ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
+        run: make integration SCENARIOS=smoke
+      - name: Check isolation and failure handling
+        env:
+          ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
+        run: python3 -B tests/integration/test_run.py -v
