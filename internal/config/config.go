@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -52,8 +53,19 @@ type Yandex struct {
 
 type Secret string
 
-func (Secret) String() string   { return "[redacted]" }
-func (Secret) GoString() string { return "[redacted]" }
+// Redact the enclosing structs too. Recursive formatting of tls.Certificate
+// can otherwise print the private key even when serialization tags omit it.
+const redacted = "[redacted]"
+
+func (Config) String() string       { return redacted }
+func (Config) GoString() string     { return redacted }
+func (Config) LogValue() slog.Value { return slog.StringValue(redacted) }
+func (TLS) String() string          { return redacted }
+func (TLS) GoString() string        { return redacted }
+func (TLS) LogValue() slog.Value    { return slog.StringValue(redacted) }
+func (Secret) String() string       { return redacted }
+func (Secret) GoString() string     { return redacted }
+func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
@@ -90,11 +102,13 @@ func parse(data []byte) (*Config, error) {
 	if !validListen(c.Listen) {
 		return nil, errors.New("listen: expected host:port or :port")
 	}
-	if c.StateDir == "" {
-		return nil, errors.New("state_dir is required")
+	if !filepath.IsAbs(c.StateDir) || !filepath.IsAbs(c.InstallationDir) {
+		return nil, errors.New("state_dir and installation_dir must be absolute paths")
 	}
-	if c.InstallationDir == "" || within(c.StateDir, c.InstallationDir) || within(c.InstallationDir, c.StateDir) {
-		return nil, errors.New("installation_dir and state_dir must be separate, non-nested directories")
+	c.StateDir = filepath.Clean(c.StateDir)
+	c.InstallationDir = filepath.Clean(c.InstallationDir)
+	if within(c.StateDir, c.InstallationDir) || within(c.InstallationDir, c.StateDir) {
+		return nil, errStorageOverlap
 	}
 	var err error
 	c.HomeAssistant.URL, err = origin(c.HomeAssistant.URL)

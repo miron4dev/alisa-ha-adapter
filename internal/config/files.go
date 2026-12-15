@@ -1,22 +1,17 @@
 package config
 
 import (
-	"bytes"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
-// Load reads one local configuration and its credentials. It neither contacts
-// Home Assistant nor opens the persistent stores.
+// Load reads the local inputs and checks directory identity without accessing
+// stored records or contacting Home Assistant.
 func Load(path string) (*Config, error) {
 	data, err := readFile("configuration", path)
 	if err != nil {
@@ -39,6 +34,10 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	ha, notify, oauth := c.HomeAssistant.Token, c.Yandex.NotifyToken, c.Yandex.OAuthClientSecret
+	if ha == notify || ha == oauth || notify == oauth {
+		return nil, errors.New("home_assistant.token_file, yandex.notify_token_file and yandex.oauth_client_secret_file must contain distinct credentials")
+	}
 
 	if c.HomeAssistant.CAFile != "" {
 		c.HomeAssistant.Roots, err = readRoots(c.HomeAssistant.CAFile)
@@ -50,6 +49,12 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	state, installation, err := c.OpenStorageDirs()
+	if err != nil {
+		return nil, err
+	}
+	state.Close()
+	installation.Close()
 	return c, nil
 }
 
@@ -85,59 +90,4 @@ func readSecret(field, path string) (Secret, error) {
 		return "", fmt.Errorf("%s: expected a nonempty single credential without whitespace", field)
 	}
 	return Secret(value), nil
-}
-
-func readRoots(path string) (*x509.CertPool, error) {
-	data, err := readFile("home_assistant.ca_file", path)
-	if err != nil {
-		return nil, err
-	}
-	pool := x509.NewCertPool()
-	data = bytes.TrimSpace(data)
-	now := time.Now()
-	invalid := errors.New("home_assistant.ca_file: expected currently valid PEM CA certificates")
-	for {
-		block, rest := pem.Decode(data)
-		if block == nil || block.Type != "CERTIFICATE" || !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, invalid
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil || !cert.IsCA || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
-			return nil, invalid
-		}
-		pool.AddCert(cert)
-		data = bytes.TrimSpace(rest)
-		if len(data) == 0 {
-			return pool, nil
-		}
-	}
-}
-
-// LoadCertificate also supports checking replacement files before a TLS reload.
-func (t TLS) LoadCertificate() (tls.Certificate, error) {
-	cert, err := readFile("tls.cert_file", t.CertFile)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	key, err := readFile("tls.key_file", t.KeyFile)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	pair, err := tls.X509KeyPair(cert, key)
-	if err != nil {
-		return tls.Certificate{}, errors.New("tls.cert_file and tls.key_file must form a matching PEM pair")
-	}
-	now := time.Now()
-	var child *x509.Certificate
-	for _, der := range pair.Certificate {
-		parsed, err := x509.ParseCertificate(der)
-		if err != nil || now.Before(parsed.NotBefore) || now.After(parsed.NotAfter) {
-			return tls.Certificate{}, errors.New("tls.cert_file: certificate chain is invalid or outside its validity period")
-		}
-		if child != nil && child.CheckSignatureFrom(parsed) != nil {
-			return tls.Certificate{}, errors.New("tls.cert_file: expected the leaf followed by its issuing certificates in order")
-		}
-		child = parsed
-	}
-	return pair, nil
 }

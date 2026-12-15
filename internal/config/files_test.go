@@ -49,7 +49,16 @@ func fixture(t *testing.T, name string) (string, string) {
 	for _, file := range []string{"ha_token", "notify_token", "oauth_client_secret"} {
 		writeFile(t, filepath.Join(dir, file), []byte("private-marker-"+file+"\r\n"))
 	}
-	doc := strings.NewReplacer("/run/tls/", dir+"/", "/run/secrets/", dir+"/").Replace(example(t, name))
+	for _, name := range []string{"state", "installation"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc := strings.NewReplacer(
+		"/run/tls/", dir+"/", "/run/secrets/", dir+"/",
+		"/var/lib/alisa-ha-adapter", dir+"/state",
+		"/var/lib/alisa-ha-installation", dir+"/installation",
+	).Replace(example(t, name))
 	return dir, doc
 }
 
