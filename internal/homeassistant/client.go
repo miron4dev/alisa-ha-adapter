@@ -72,14 +72,16 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	if roots != nil {
 		roots = roots.Clone()
 	}
-	// The pool can finish a dial after its initiating request is canceled.
+	// A dial can finish after its initiating request is canceled.
 	// Bound that work independently of the caller's shorter deadline.
 	transport := &http.Transport{
 		DialContext:            (&net.Dialer{Timeout: maxDuration}).DialContext,
 		TLSHandshakeTimeout:    maxDuration,
 		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 		MaxResponseHeaderBytes: 32 << 10,
-		IdleConnTimeout:        30 * time.Second,
+		// On idle connections net/http logs unsolicited bytes verbatim
+		// through the standard logger, bypassing our error redaction.
+		DisableKeepAlives: true,
 	}
 	client := &http.Client{
 		Transport:     transport,
@@ -87,9 +89,6 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	}
 	return &Client{origin, ha.Token, client, registry}, nil
 }
-
-// CloseIdleConnections releases pooled connections when retiring this configuration.
-func (c *Client) CloseIdleConnections() { c.http.CloseIdleConnections() }
 
 func statusError(method string, code int) error {
 	switch {

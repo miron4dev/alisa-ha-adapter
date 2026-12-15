@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -136,7 +137,6 @@ func TestScopedTrust(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(c.CloseIdleConnections)
 		return c
 	}
 	trusted := newClient(server.URL, roots)
@@ -233,4 +233,48 @@ func TestTruncatedServiceResponse(t *testing.T) {
 	if _, err := c.SetTemperature(t.Context(), "heater", planned(t, c)); err != ErrTransport || calls.Load() != 1 {
 		t.Fatalf("write: %v, %d calls", err, calls.Load())
 	}
+}
+
+func TestUnsolicitedResponseBytesStayOutOfLogs(t *testing.T) {
+	// net/http uses the standard logger for idle connection diagnostics.
+	// Keep this test serial and restore the writer before inspecting it.
+	const marker = "synthetic-private-upstream-marker"
+	var logs strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer func() {
+		log.SetOutput(previous)
+		if strings.Contains(logs.String(), marker) {
+			t.Error("standard logger exposed bytes after the HA response")
+		}
+	}()
+
+	closed := make(chan struct{})
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		defer close(closed)
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Error(err)
+			return
+		}
+		const body = `{"entity_id":"sensor.room","state":"20","attributes":{}}`
+		if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s%s", len(body), body, marker); err != nil {
+			t.Error(err)
+			return
+		}
+		// Wait for the transport to finish processing the extra bytes.
+		// The response body can reach the caller before the read loop exits.
+		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+			t.Errorf("expected client to close the connection, got %v", err)
+		}
+	})
+	if _, err := c.Read(t.Context(), sensor); err != nil {
+		t.Fatal(err)
+	}
+	<-closed
 }

@@ -61,6 +61,8 @@ Run `go test -race ./internal/device/...` to compare both examples against the g
 
 `internal/homeassistant` reads individual entities from the compiled registry and submits planned thermostat writes to `climate.set_temperature`. The client verifies the configured HTTPS origin with its own trust pool, refuses redirects and never retries a service call. It limits response headers to 32 KiB and decoded bodies to 1 MiB.
 
+Each HA REST request opens a fresh TLS connection. This adds a handshake per call and prevents Go’s HTTP transport from logging unsolicited data on idle connections.
+
 Start one `WithBudget` context per batch and pass it to every HA call, including readback. The deadline is the earlier of the caller's deadline and 1.5 seconds. A successful POST with no matching change still needs confirmation. Keep service results separate from the live snapshot.
 
 Run `go test -race ./internal/homeassistant/...` for the synthetic TLS tests. Live CLI validation, WebSocket state and write confirmation are separate integration steps.
