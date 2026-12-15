@@ -1,0 +1,90 @@
+package yandex
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func TestRequestPressure(t *testing.T) {
+	entered := make(chan struct{}, 33)
+	resume := make(chan struct{})
+	done := make(chan int, 32)
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-resume
+		w.WriteHeader(204)
+	}), slog.New(slog.DiscardHandler))
+	send := func(ip int, method, path string) int {
+		r := request(method, path, "")
+		r.RemoteAddr = fmt.Sprintf("192.0.2.%d:8000", ip)
+		r.Header.Set("X-Forwarded-For", "192.0.2.99")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for i := range 32 {
+		go func() { done <- send(i/8+1, "GET", discovery) }()
+		select {
+		case <-entered:
+		case code := <-done:
+			t.Fatalf("request %d failed with %d", i, code)
+		case <-time.After(5 * time.Second):
+			t.Fatal("admission stalled")
+		}
+		if i == 7 && (send(1, "HEAD", "/v1.0") != 429 || send(2, "HEAD", "/v1.0") != 200) {
+			t.Error("wrong peer limit")
+		}
+	}
+	if send(5, "HEAD", "/v1.0") != 503 {
+		t.Error("wrong global limit")
+	}
+	close(resume)
+	for range 32 {
+		if <-done != 204 {
+			t.Error("admitted request failed")
+		}
+	}
+	if send(1, "HEAD", "/v1.0") != 200 {
+		t.Error("capacity not released")
+	}
+}
+
+func TestLinkRateLimits(t *testing.T) {
+	var l linkLimits
+	start := time.Now()
+	for _, path := range []string{"/oauth/authorize", "/oauth/token"} {
+		for i := range 3 {
+			peer := netip.AddrFrom4([4]byte{192, 0, 2, byte(i)})
+			for range 20 {
+				if !l.allow(peer, path, start) {
+					t.Fatal("rejected within budget")
+				}
+			}
+			if l.allow(peer, path, start.Add(time.Second)) {
+				t.Fatal("peer exceeded budget")
+			}
+		}
+		other := netip.MustParseAddr("192.0.2.66")
+		if l.allow(other, path, start.Add(59*time.Second)) || !l.allow(other, path, start.Add(time.Minute)) {
+			t.Fatal("global minute limit")
+		}
+	}
+}
+
+func TestOAuthRateLimit(t *testing.T) {
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), slog.New(slog.DiscardHandler))
+	for i := range 21 {
+		r := request("GET", "/oauth/authorize", "")
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d", i))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if i < 20 && w.Code != 204 || i == 20 && w.Code != 429 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Frame-Options") != "DENY" {
+			t.Errorf("attempt %d: %d %v", i, w.Code, w.Header())
+		}
+	}
+}
