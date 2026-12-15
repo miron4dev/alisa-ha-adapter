@@ -26,8 +26,43 @@ profile.cov
 go.work
 go.work.sum
 
-# env file
+# Local environment and household configuration
 .env
+.env.*
+!.env.example
+config.yaml
+config.yml
+*.local.yaml
+*.local.yml
+/local/
+/config/private/
+
+# Credentials, keys and certificates
+secrets/
+.secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+ha_token
+notify_token
+oauth_client_secret
+
+# Local adapter state, recovery records and backups
+/state/
+/runtime/
+/installation/
+/data/
+/var/lib/alisa-ha-adapter/
+backups/
+*.bak
+*.backup
+*.tar
+*.tar.gz
+*.tgz
+*.vma.zst
+
+.DS_Store
 
 # Editor/IDE
 # .idea/
