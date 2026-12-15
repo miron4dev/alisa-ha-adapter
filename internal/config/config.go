@@ -111,7 +111,7 @@ func parse(data []byte) (*Config, error) {
 		return nil, errStorageOverlap
 	}
 	var err error
-	c.HomeAssistant.URL, err = origin(c.HomeAssistant.URL)
+	c.HomeAssistant.URL, err = c.HomeAssistant.Origin()
 	if err != nil {
 		return nil, err
 	}

@@ -75,3 +75,8 @@ func canonicalHost(host string) (string, bool) {
 	// Reject legacy shortened, octal and hexadecimal IPv4 spellings.
 	return host, !numericLabel.MatchString(labels[len(labels)-1])
 }
+
+// Origin validates and normalizes the bare HTTPS origin before use by a transport.
+func (h HomeAssistant) Origin() (string, error) {
+	return origin(h.URL)
+}

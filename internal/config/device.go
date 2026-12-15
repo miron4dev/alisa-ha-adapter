@@ -77,7 +77,7 @@ func (d Device) validateThermostat() error {
 	if d.Properties != nil {
 		return errors.New("thermostat cannot have properties")
 	}
-	if !entityID.MatchString(d.Entity) || !strings.HasPrefix(d.Entity, "climate.") {
+	if !ValidEntityID(d.Entity) || !strings.HasPrefix(d.Entity, "climate.") {
 		return errors.New("expected one climate entity")
 	}
 	min, ok := new(big.Rat).SetString(string(d.Min))
@@ -119,7 +119,7 @@ func (d Device) validateSensor() error {
 }
 
 func (s Selector) valid(property string) bool {
-	if !entityID.MatchString(s.Entity) {
+	if !ValidEntityID(s.Entity) {
 		return false
 	}
 	if strings.HasPrefix(s.Entity, "sensor.") {
@@ -127,3 +127,6 @@ func (s Selector) valid(property string) bool {
 	}
 	return property != "co2_level" && s.Attribute == "current_"+property
 }
+
+// ValidEntityID reports whether id is a supported HA entity and a single safe path segment.
+func ValidEntityID(id string) bool { return entityID.MatchString(id) }
