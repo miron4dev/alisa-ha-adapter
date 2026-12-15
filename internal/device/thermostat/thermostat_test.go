@@ -142,6 +142,63 @@ func TestPlanCarriesNarrowerApproval(t *testing.T) {
 	}
 }
 
+func TestFailedRequestKeepsNarrowerApproval(t *testing.T) {
+	d := lookup(t, load(t, "household"), "living-heat")
+	_, limits, _ := d.Thermostat()
+	wide := fixture(t, "heat")
+	last, err := Evaluate(limits, Approval{}, wide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrow := with(wide, "min_temp", "17", "max_temp", "23", "target_temp_step", "1")
+	narrow.Confirmed = false
+	off := narrow
+	off.State = "off"
+	for _, tc := range []struct {
+		name string
+		s    Snapshot
+		r    Request
+		err  error
+	}{
+		{"unconfirmed relative", narrow, relative("1"), ErrUnconfirmed},
+		{"missing target", target(narrow, "null"), absolute("22"), ErrUnconfirmed},
+		{"off", off, absolute("22"), ErrOff},
+		{"invalid value", narrow, absolute("null"), ErrInvalidValue},
+		{"unsupported action", narrow, Request{}, device.ErrInvalidAction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Prepare(d, last, tc.s, tc.r)
+			if !errors.Is(err, tc.err) || p.Write != nil || p.Target != "" || p.NoOp() {
+				t.Fatalf("unexpected result %+v, %v", p, err)
+			}
+			next, err := Prepare(d, p.Approval, wide, absolute("24"))
+			if err != nil || next.Target != "23" || next.Approval.Range != rng("17", "23", "1") {
+				t.Fatalf("lost restrictions after rejected request: %+v, %v", next, err)
+			}
+		})
+	}
+}
+
+func TestWritableModes(t *testing.T) {
+	d := lookup(t, load(t, "household"), "living-heat")
+	s := with(fixture(t, "heat"), "hvac_modes", `["heat","cool","auto","dry","fan_only","off"]`)
+	for _, mode := range []string{"heat", "cool", "auto", "dry", "fan_only", "unexpected"} {
+		t.Run(mode, func(t *testing.T) {
+			s.State = mode
+			for _, r := range []Request{absolute("22"), relative("0")} {
+				p, err := Prepare(d, Approval{}, s, r)
+				if mode == "heat" || mode == "cool" {
+					if err != nil || p.NoOp() != (r.Relative != nil) {
+						t.Errorf("single target: %+v, %v", p, err)
+					}
+				} else if !errors.Is(err, ErrMode) || Code(err) != "INVALID_ACTION" || p.Write != nil || p.NoOp() {
+					t.Errorf("unsupported mode: %+v, %v", p, err)
+				}
+			}
+		})
+	}
+}
+
 // TestPrepareErrors covers B16 and the stale-confirmation cases. No error
 // produces a write.
 func TestPrepareErrors(t *testing.T) {
@@ -195,6 +252,8 @@ func TestPrepareErrors(t *testing.T) {
 		{"off relative", heat, fixture(t, "off"), relative("2"), ErrOff, "DEVICE_OFF"},
 		{"heat_cool", heat, fixture(t, "heat_cool"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"range target only", heat, fixture(t, "range_only"), absolute("21"), ErrMode, "INVALID_ACTION"},
+		{"range only with numeric target", heat, with(ok, "supported_features", "386"), absolute("22"), ErrMode, "INVALID_ACTION"},
+		{"missing features", heat, with(ok, "supported_features", ""), absolute("22"), ErrMetadata, "INTERNAL_ERROR"},
 		{"heat_cool mode", heat, state("heat_cool"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"low target", heat, with(ok, "target_temp_low", "19"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"high target", heat, with(ok, "target_temp_high", "23"), absolute("21"), ErrMode, "INVALID_ACTION"},
@@ -223,7 +282,7 @@ func TestPrepareErrors(t *testing.T) {
 				last = Approval{l, rng("17", "23", "0")}
 			}
 			p, err := Prepare(tc.d, last, tc.s, tc.r)
-			if !errors.Is(err, tc.err) || Code(err) != tc.code || p != (Plan{}) || p.NoOp() {
+			if !errors.Is(err, tc.err) || Code(err) != tc.code || p.Write != nil || p.Target != "" || p.NoOp() {
 				t.Fatalf("got %v, %v (%s); want %v (%s)", p, err, Code(err), tc.err, tc.code)
 			}
 		})

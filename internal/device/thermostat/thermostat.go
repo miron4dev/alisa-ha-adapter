@@ -17,12 +17,16 @@ import (
 // HA climate attributes read by the planner. The temperature attribute is
 // the target, never a room reading.
 const (
-	attrMinTemp = "min_temp"
-	attrMaxTemp = "max_temp"
-	attrStep    = "target_temp_step"
-	attrTarget  = "temperature"
-	attrLow     = "target_temp_low"
-	attrHigh    = "target_temp_high"
+	attrMinTemp  = "min_temp"
+	attrMaxTemp  = "max_temp"
+	attrStep     = "target_temp_step"
+	attrTarget   = "temperature"
+	attrLow      = "target_temp_low"
+	attrHigh     = "target_temp_high"
+	attrFeatures = "supported_features"
+
+	// Home Assistant ClimateEntityFeature.TARGET_TEMPERATURE.
+	featureTargetTemperature = 1
 )
 
 var (
@@ -125,14 +129,13 @@ func (r Request) parse() (value *big.Rat, relative bool, err error) {
 	return nil, false, ErrInvalidValue
 }
 
-// Plan is the outcome of a valid request: a no-op or exactly one write.
+// Plan carries the approval independently of the action outcome.
 type Plan struct {
-	// Approval is the effective range to persist even for a no-op.
+	// Approval is the result of Evaluate, including on rejected requests.
 	Approval Approval
-	// Target is the resulting target temperature on the effective grid.
+	// Target is the resulting temperature on the grid, or empty on error.
 	Target json.Number
-	// Write is nil when the confirmed target already equals Target, so the
-	// request succeeds without an HA call or mode change.
+	// Write is nil on errors and successful no-ops.
 	Write *Write
 }
 
@@ -151,39 +154,50 @@ type Write struct {
 // Prepare validates one request against the device, its live snapshot and
 // the last approval, and plans the resulting target. d must come from
 // Registry.Lookup. Errors arrive in this order: unsupported capability or
-// sensor write, invalid value, unavailable state, off, dual-target, no
+// sensor write, invalid value, unavailable state, off, unsupported mode, no
 // valid effective range, then a missing or unconfirmed target.
 //
 // A relative request adds the value to the confirmed target. The result is
 // clamped to the effective range, rounded to the nearest step from the
-// minimum with ties upward, and clamped again. Prepare applies the same
-// narrowing as Evaluate, so writes never wait for the approval to persist.
+// minimum with ties upward, and clamped again. For thermostats, persist
+// Plan.Approval even on error so a rejected request cannot lose a narrower
+// range. Only a successful plan can contain a write.
 func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, error) {
+	_, limits, ok := d.Thermostat()
+	if !ok {
+		return Plan{}, device.ErrInvalidAction
+	}
+	g, approval, rangeErr := evaluate(limits, last, s)
+	p := Plan{Approval: approval}
 	action, err := d.Resolve(r.Capability, r.Instance)
 	if err != nil {
-		return Plan{}, err
+		return p, err
 	}
 	value, relative, err := r.parse()
 	if err != nil {
-		return Plan{}, err
+		return p, err
 	}
-	if s.Current && s.State == "off" {
-		return Plan{}, ErrOff
+	if !s.Current || !available(s.State) {
+		return p, ErrUnavailable
 	}
-	_, limits, _ := d.Thermostat()
-	g, approval, err := evaluate(limits, last, s)
-	if err != nil {
-		return Plan{}, err
+	if s.State == "off" {
+		return p, ErrOff
+	}
+	if s.State != "heat" && s.State != "cool" {
+		return p, ErrMode
+	}
+	if rangeErr != nil {
+		return p, rangeErr
 	}
 	target, ok := s.number(attrTarget)
 	if !ok || relative && !s.Confirmed {
-		return Plan{}, ErrUnconfirmed
+		return p, ErrUnconfirmed
 	}
 	if relative {
 		value.Add(value, target)
 	}
 	t := g.setpoint(value)
-	p := Plan{Approval: approval, Target: json.Number(decimal(t))}
+	p.Target = json.Number(decimal(t))
 	if s.Confirmed && t.Cmp(target) == 0 {
 		return p, nil
 	}

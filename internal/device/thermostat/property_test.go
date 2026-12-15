@@ -68,9 +68,10 @@ func rat(s string) *big.Rat {
 // snapshot builds a live HA state with the given bounds and step.
 func (sc scenario) snapshot(min, max int32, step string, target int32) Snapshot {
 	attrs := map[string]json.RawMessage{
-		"min_temp":    json.RawMessage(hundredths(min)),
-		"max_temp":    json.RawMessage(hundredths(max)),
-		"temperature": json.RawMessage(hundredths(target)),
+		"supported_features": json.RawMessage("1"),
+		"min_temp":           json.RawMessage(hundredths(min)),
+		"max_temp":           json.RawMessage(hundredths(max)),
+		"temperature":        json.RawMessage(hundredths(target)),
 	}
 	if step != "" {
 		attrs["target_temp_step"] = json.RawMessage(step)

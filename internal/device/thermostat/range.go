@@ -71,6 +71,15 @@ func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, 
 	if s.dualTarget() {
 		return grid{}, last, ErrMode
 	}
+	// A range-only device can report null low and high targets while off.
+	// Require explicit single-target support before approving its descriptor.
+	var features uint64
+	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
+		return grid{}, last, fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
+	}
+	if features&featureTargetTemperature == 0 {
+		return grid{}, last, ErrMode
+	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {
 		return grid{}, last, err
