@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — v1 is specified. A [secret-scanning workflow](.github/workflows/secret-scan.yml) is included. The service, container image and application test workflows are still to be built.
+**Project status** — v1 is specified. [Gitleaks](.github/workflows/secret-scan.yml) scans the repository history for secrets. [CodeQL](.github/workflows/codeql.yml) checks GitHub Actions workflows and will also analyze Go when the first Go files land. The service, container image and application test workflows are still to be built.
 
 ## Why this project exists
 
