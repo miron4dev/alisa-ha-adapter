@@ -1,0 +1,35 @@
+listen: ":8443"
+tls:
+  cert_file: /run/tls/fullchain.pem
+  key_file: /run/tls/privkey.pem
+state_dir: /var/lib/alisa-ha-adapter
+installation_dir: /var/lib/alisa-ha-installation
+home_assistant:
+  url: https://ha.example.org
+  token_file: /run/secrets/ha_token
+yandex:
+  skill_id: example-skill
+  notify_token_file: /run/secrets/notify_token
+  oauth_client_id: alisa-ha-adapter
+  oauth_client_secret_file: /run/secrets/oauth_client_secret
+devices:
+  - id: living-heat
+    type: thermostat
+    name: Heating
+    room: Living room
+    entity: climate.living_room
+    min: 16
+    max: 24
+  - id: living-air
+    type: sensor.climate
+    name: Room climate
+    room: Living room
+    properties:
+      temperature:
+        primary: {entity: climate.living_room, attribute: current_temperature}
+        fallback: {entity: sensor.switchbot_temperature}
+      humidity:
+        primary: {entity: sensor.tado_humidity}
+        fallback: {entity: sensor.switchbot_humidity}
+      co2_level:
+        primary: {entity: sensor.switchbot_co2}

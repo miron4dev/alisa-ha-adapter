@@ -1,0 +1,32 @@
+listen: ":8443"
+tls:
+  cert_file: /run/tls/fullchain.pem
+  key_file: /run/tls/privkey.pem
+state_dir: /var/lib/alisa-ha-adapter
+installation_dir: /var/lib/alisa-ha-installation
+home_assistant:
+  url: https://ha.example.org
+  token_file: /run/secrets/ha_token
+yandex:
+  skill_id: example-skill
+  notify_token_file: /run/secrets/notify_token
+  oauth_client_id: alisa-ha-adapter
+  oauth_client_secret_file: /run/secrets/oauth_client_secret
+devices:
+  - id: studio-control
+    type: thermostat
+    name: Heating
+    room: Studio
+    entity: climate.zone_7
+    min: 17
+    max: 23
+    step: 0.5
+  - id: studio-air
+    type: sensor.climate
+    name: Air
+    room: Studio
+    properties:
+      temperature:
+        primary: {entity: sensor.wall_probe}
+      humidity:
+        primary: {entity: climate.zone_7, attribute: current_humidity}
