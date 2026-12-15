@@ -1,0 +1,9 @@
+**
+!go.mod
+!go.sum
+!cmd/alisa-ha-adapter/*.go
+!internal/**/*.go
+**/*_test.go
+**/testdata/**
+**/fixtures/**
+**/secrets/**

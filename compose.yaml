@@ -1,0 +1,50 @@
+services:
+  adapter:
+    image: "sha256:${ADAPTER_IMAGE_ID:?Set ADAPTER_IMAGE_ID to the local image ID without the sha256 prefix}"
+    platform: linux/amd64
+    pull_policy: never
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ipc: none
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    tmpfs:
+      - /run/alisa-ha-adapter:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=10001,gid=10001
+    volumes:
+      - type: bind
+        source: ${ADAPTER_HOME:?Set ADAPTER_HOME to an absolute directory outside the checkout}/config
+        target: /etc/alisa-ha-adapter
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ADAPTER_HOME}/secrets
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ADAPTER_HOME}/tls
+        target: /run/tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ADAPTER_HOME}/state
+        target: /var/lib/alisa-ha-adapter
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ADAPTER_HOME}/installation
+        target: /var/lib/alisa-ha-installation
+        bind:
+          create_host_path: false
