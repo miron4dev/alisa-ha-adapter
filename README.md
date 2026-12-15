@@ -57,6 +57,14 @@ Save `Plan.Approval` from every thermostat call to `Prepare`, including rejected
 
 Run `go test -race ./internal/device/...` to compare both examples against the golden discovery fixtures in `internal/device/testdata`. After an intended descriptor change, regenerate them with `go test ./internal/device -run TestGoldenDiscovery -update` and review the diff against the [Yandex contracts](docs/specification.md#mapping).
 
+## Home Assistant REST client
+
+`internal/homeassistant` reads individual entities from the compiled registry and submits planned thermostat writes to `climate.set_temperature`. The client verifies the configured HTTPS origin with its own trust pool, refuses redirects and never retries a service call. It limits response headers to 32 KiB and decoded bodies to 1 MiB.
+
+Start one `WithBudget` context per batch and pass it to every HA call, including readback. The deadline is the earlier of the caller's deadline and 1.5 seconds. A successful POST with no matching change still needs confirmation. Keep service results separate from the live snapshot.
+
+Run `go test -race ./internal/homeassistant/...` for the synthetic TLS tests. Live CLI validation, WebSocket state and write confirmation are separate integration steps.
+
 ## Public HTTPS transport
 
 Run `go test -race ./internal/yandex` to exercise the [public request limits](docs/specification.md#resource-limits) with synthetic certificates on loopback. The tests cover both HEAD probes, strict request validation, protocol negotiation, cancellation, stalled clients and certificate rotation.

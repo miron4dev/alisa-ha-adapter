@@ -210,7 +210,9 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 // responsible for checking snapshot freshness and dispatch authorization.
 func (p Plan) WriteFor(d *device.Device) (Write, bool) {
 	entity, limits, ok := d.Thermostat()
-	if !ok || p.Write == nil || p.Approval.Limits != limits || len(p.Target) > maxDecimal {
+	// The target can combine the integer digits of an endpoint and the
+	// fractional digits of the step, each bounded separately in discovery.
+	if !ok || p.Write == nil || p.Approval.Limits != limits || len(p.Target) > 2*maxDecimal {
 		return Write{}, false
 	}
 	w := *p.Write

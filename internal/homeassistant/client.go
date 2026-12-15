@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"time"
 
@@ -71,7 +72,11 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	if roots != nil {
 		roots = roots.Clone()
 	}
+	// The pool can finish a dial after its initiating request is canceled.
+	// Bound that work independently of the caller's shorter deadline.
 	transport := &http.Transport{
+		DialContext:            (&net.Dialer{Timeout: maxDuration}).DialContext,
+		TLSHandshakeTimeout:    maxDuration,
 		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 		MaxResponseHeaderBytes: 32 << 10,
 		IdleConnTimeout:        30 * time.Second,

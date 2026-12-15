@@ -216,6 +216,9 @@ func (sc scenario) checkPlan(d *device.Device, limits device.Limits, a Approval,
 	if !p.NoOp() && *p.Write != (Write{device.SetTargetTemperature, "climate.heat", p.Target}) {
 		return fmt.Errorf("write %+v", *p.Write)
 	}
+	if w, ok := p.WriteFor(d); ok == p.NoOp() || ok && w != *p.Write {
+		return fmt.Errorf("service data disagrees with plan for %s", p.Target)
+	}
 	return nil
 }
 
