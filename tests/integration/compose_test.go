@@ -1,0 +1,219 @@
+package integration
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Build only the external client. The adapter comes from the production
+// Dockerfile or an immutable local image, never from this Go test process.
+func buildRunner(t *testing.T, ctx context.Context) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "runner")
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", path, "./runner")
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal("building Linux test runner failed")
+	}
+	binary, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("reading Linux test runner failed")
+	}
+	return binary
+}
+
+// Capture output for assertions only. A CLI diagnostic may contain private data.
+func docker(ctx context.Context, timeout time.Duration, env []string, input []byte, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Env = env
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
+	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return string(output), err
+}
+
+var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
+var errInvalidImage = errors.New("invalid adapter image")
+
+func imageID(ctx context.Context) (string, error) {
+	id, supplied := os.LookupEnv("ADAPTER_IMAGE_ID")
+	if !supplied {
+		out, err := docker(ctx, 8*time.Minute, nil, nil, "build", "--platform", "linux/amd64", "--load", "--quiet", "../..")
+		if err != nil {
+			return "", err
+		}
+		id = strings.TrimSpace(out)
+	}
+	digest := strings.TrimPrefix(id, "sha256:")
+	if !digestPattern.MatchString(digest) {
+		return "", errInvalidImage
+	}
+	const format = `{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}} {{json .Config.Entrypoint}}`
+	out, err := docker(ctx, time.Minute, nil, nil, "image", "inspect", "--format", format, "sha256:"+digest)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out) != "sha256:"+digest+` linux/amd64 10001:10001 ["/usr/local/bin/alisa-ha-adapter"]` {
+		return "", errInvalidImage
+	}
+	return digest, nil
+}
+
+type project struct {
+	name  string
+	env   []string
+	stage string
+}
+
+func newProject(digest string) *project {
+	var env []string
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "COMPOSE_") {
+			env = append(env, v)
+		}
+	}
+	env = append(env, "ADAPTER_HOME=/unused", "ADAPTER_IMAGE_ID="+digest, "MOCK_PASSWORD="+rand.Text())
+	return &project{name: "adapter-it-" + strings.ToLower(rand.Text()), env: env}
+}
+
+func (p *project) compose(ctx context.Context, timeout time.Duration, input []byte, args ...string) (string, error) {
+	base := []string{"compose", "--env-file", "/dev/null", "-p", p.name, "-f", "../../compose.yaml", "-f", "compose.yaml"}
+	return docker(ctx, timeout, p.env, input, append(base, args...)...)
+}
+
+func (p *project) runner(ctx context.Context, action string) error {
+	p.stage = action
+	_, err := p.compose(ctx, time.Minute, nil, "run", "--rm", "-T", "--no-deps", "runner", action)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		reason := map[int]string{10: "certificate", 12: "dns", 13: "refused", 14: "timeout", 15: "assertion"}[exit.ExitCode()]
+		if reason != "" {
+			p.stage += "-" + reason
+		}
+	}
+	return err
+}
+
+func (p *project) start(ctx context.Context, binary []byte) error {
+	p.stage = "dependencies"
+	if _, err := p.compose(ctx, 4*time.Minute, nil, "pull", "--policy", "missing", "fixtures", "runner", "ha-rest", "dialogs"); err != nil {
+		return err
+	}
+	p.stage = "fixtures"
+	if _, err := p.compose(ctx, time.Minute, binary, "run", "--rm", "-T", "--no-deps", "fixtures"); err != nil {
+		return err
+	}
+	p.stage = "startup"
+	if _, err := p.compose(ctx, time.Minute, nil, "up", "--detach", "--no-build", "ha-rest", "dialogs"); err != nil {
+		return err
+	}
+	return p.runner(ctx, "prepare")
+}
+
+func (p *project) cli(ctx context.Context, wantCode int, want string, args ...string) error {
+	p.stage = "cli"
+	cmd := append([]string{"run", "--rm", "-T", "--no-deps", "adapter"}, args...)
+	output, err := p.compose(ctx, 20*time.Second, nil, cmd...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == wantCode {
+		output += string(exit.Stderr)
+	} else if err != nil {
+		return err
+	} else if wantCode != 0 {
+		return errors.New("unexpected CLI success")
+	}
+	if !strings.Contains(output, want) {
+		return errors.New("unexpected CLI output")
+	}
+	return nil
+}
+
+func (p *project) remaining(ctx context.Context, args ...string) ([]string, error) {
+	args = append(args, "--filter", "label=com.docker.compose.project="+p.name)
+	out, err := docker(ctx, 10*time.Second, nil, nil, args...)
+	return strings.Fields(out), err
+}
+
+func (p *project) clean(ctx context.Context) bool {
+	for _, cmd := range [][]string{{"ps", "-aq"}, {"volume", "ls", "-q"}, {"network", "ls", "-q"}} {
+		if items, err := p.remaining(ctx, cmd...); err != nil || len(items) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *project) close() error {
+	// A killed Compose client can leave a one-off container running and "down"
+	// can succeed despite a busy volume. Retry only within this random project.
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	for attempt := range 3 {
+		if attempt > 0 {
+			ids, err := p.remaining(ctx, "ps", "-aq", "--no-trunc")
+			if err == nil && len(ids) > 0 {
+				args := append([]string{"container", "rm", "--force", "--volumes"}, ids...)
+				_, _ = docker(ctx, 15*time.Second, nil, nil, args...)
+			}
+		}
+		_, err := p.compose(ctx, 20*time.Second, nil, "down", "--volumes", "--remove-orphans", "--timeout", "3")
+		if err == nil && p.clean(ctx) {
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
+	return errors.New("teardown failed")
+}
+
+type scenario func(context.Context, *project) error
+
+func (p *project) execute(ctx context.Context, binary []byte, scenario scenario) (err error) {
+	defer func() {
+		if failure := p.close(); failure != nil {
+			p.stage = "teardown"
+			err = failure
+		}
+	}()
+	if err := p.start(ctx, binary); err != nil {
+		return err
+	}
+	p.stage = "scenario"
+	if err := scenario(ctx, p); err != nil {
+		return err
+	}
+	return p.runner(ctx, "verify")
+}
+
+func (p *project) report(ctx context.Context, out io.Writer, name string, binary []byte, scenario scenario) bool {
+	start := time.Now()
+	err := p.execute(ctx, binary, scenario)
+	status := "passed"
+	if errors.Is(err, context.DeadlineExceeded) {
+		status = p.stage + " timeout"
+	} else if err != nil {
+		status = p.stage + " failed"
+	}
+	fmt.Fprintf(out, "%s %s %.2fs\n", name, status, time.Since(start).Seconds())
+	return err == nil
+}

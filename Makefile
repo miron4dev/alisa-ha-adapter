@@ -41,3 +41,10 @@ test:
 
 container-check:
 	sh scripts/check-container.sh
+
+.PHONY: integration integration-check
+integration: toolchain
+	go test -count=1 -timeout=15m -v -run '^TestIntegration$$' ./tests/integration -args -docker
+
+integration-check: toolchain
+	go test -count=1 -timeout=15m -v -skip '^TestIntegration$$' ./tests/integration -args -docker

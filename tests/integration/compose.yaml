@@ -1,0 +1,111 @@
+# Overlay for the production Compose file. No host files, sockets or ports.
+networks:
+  default:
+    internal: true
+
+volumes:
+  tools:
+  config:
+  secrets:
+  tls:
+  state:
+  installation:
+  roots:
+  ha-keys:
+  dialogs-keys:
+
+x-isolation: &isolation
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  user: "10001:10001"
+  dns: [127.0.0.1]
+  logging:
+    driver: none
+
+x-go: &go
+  <<: *isolation
+  platform: linux/amd64
+  image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
+
+x-mock: &mock
+  <<: *isolation
+  image: wiremock/wiremock:3.13.3@sha256:69813a9bda7dc3b9761d009a93bc7ea1cd716d148eb0616572faba9b6cc079a3
+  # The image probes plain HTTP. The runner checks authenticated HTTPS instead.
+  healthcheck:
+    disable: true
+  sysctls:
+    net.ipv4.ip_unprivileged_port_start: "443"
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=64m
+    - /home/wiremock:rw,nosuid,nodev,size=16m,uid=10001,gid=10001
+  command:
+    - --disable-http
+    - --https-port
+    - "443"
+    - --https-keystore
+    - /keys/server.p12
+    - --keystore-type
+    - PKCS12
+    - --admin-api-basic-auth
+    - "runner:${MOCK_PASSWORD:?}"
+
+services:
+  adapter:
+    volumes: !override
+      - config:/etc/alisa-ha-adapter:ro
+      - secrets:/run/secrets:ro
+      - tls:/run/tls:ro
+      - state:/var/lib/alisa-ha-adapter
+      - installation:/var/lib/alisa-ha-installation
+    dns: [127.0.0.1]
+    logging: !override
+      driver: none
+    environment:
+      SSL_CERT_FILE: /run/tls/dialogs-ca.pem
+
+  fixtures:
+    <<: *go
+    # Receive only the compiled Linux runner over stdin, never the source tree.
+    command: [sh, -ec, "cat > /tools/runner && chmod 755 /tools/runner && exec /tools/runner fixtures"]
+    network_mode: none
+    user: "0:0"
+    cap_add: [CHOWN]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    volumes:
+      - tools:/tools
+      - config:/config
+      - secrets:/secrets
+      - tls:/tls
+      - state:/state
+      - installation:/installation
+      - roots:/roots
+      - ha-keys:/ha
+      - dialogs-keys:/dialogs
+
+  runner:
+    <<: *go
+    entrypoint: [/tools/runner]
+    environment:
+      MOCK_PASSWORD: ${MOCK_PASSWORD:?}
+    volumes:
+      - tools:/tools:ro
+      - roots:/roots:ro
+
+  ha-rest:
+    <<: *mock
+    volumes:
+      - ha-keys:/keys:ro
+    networks:
+      default:
+        # Move this alias to the WebSocket/REST front end in MIR-29.
+        aliases: [ha.test]
+
+  dialogs:
+    <<: *mock
+    volumes:
+      - dialogs-keys:/keys:ro
+    networks:
+      default:
+        aliases: [dialogs.yandex.net]

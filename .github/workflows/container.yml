@@ -17,4 +17,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: make container-check
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: container
+        run: make container-check
+      - name: Run focused integration smoke on the tested image
+        env:
+          ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
+        run: make integration SCENARIOS=smoke
+      - name: Check isolation and failure handling
+        env:
+          ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
+        run: make integration-check
