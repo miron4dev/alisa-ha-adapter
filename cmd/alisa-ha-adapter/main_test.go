@@ -2,6 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHelp(t *testing.T) {
@@ -77,5 +83,71 @@ func TestLocalFailureBeforeHA(t *testing.T) {
 	}
 	if connections.Load() != 0 {
 		t.Errorf("local failures opened %d HA connections", connections.Load())
+	}
+}
+
+// localInputs writes a complete synthetic environment so that only the
+// device mapping decides whether local validation passes.
+func localInputs(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"test.example.org"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{
+		"fullchain.pem":       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		"privkey.pem":         pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}),
+		"ha_token":            []byte("synthetic-ha"),
+		"notify_token":        []byte("synthetic-notify"),
+		"oauth_client_secret": []byte("synthetic-oauth"),
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"state", "installation"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile("../../examples/household.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, strings.NewReplacer(
+		"/run/tls/", dir+"/", "/run/secrets/", dir+"/",
+		"/var/lib/alisa-ha-adapter", dir+"/state",
+		"/var/lib/alisa-ha-installation", dir+"/installation",
+	).Replace(string(data))
+}
+
+func TestDiscoveryPreflight(t *testing.T) {
+	dir, base := localInputs(t)
+	path := filepath.Join(dir, "test.yaml")
+	for _, cmd := range []string{"check", "serve"} {
+		for _, tc := range []struct{ doc, want string }{
+			{base, "Local configuration passed"},
+			{strings.Replace(base, "name: Room climate", "name: "+strings.Repeat("x", 5000), 1), "discovery response could exceed"},
+		} {
+			if err := os.WriteFile(path, []byte(tc.doc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := run([]string{cmd, "--config", path}, &stdout, &stderr)
+			if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), "xxx") {
+				t.Errorf("%s returned %d, stdout %q, stderr %q", cmd, code, stdout.String(), stderr.String())
+			}
+		}
 	}
 }
