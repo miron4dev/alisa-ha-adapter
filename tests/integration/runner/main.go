@@ -57,6 +57,9 @@ func (m mock) request(method, path, body string, admin bool) (*http.Response, er
 		return nil, err
 	}
 	if admin {
+		if m.host != "ha-rest" && m.host != dialogs {
+			return nil, errAssertion
+		}
 		req.SetBasicAuth("runner", os.Getenv("MOCK_PASSWORD"))
 	}
 	if body != "" {
@@ -224,6 +227,10 @@ func run(action string) error {
 				if e != nil || len(records) != 0 {
 					return errAssertion
 				}
+			}
+		case "blocked-admin":
+			if public.host == ha {
+				err = public.probeAdmin()
 			}
 		case "unexpected":
 			resp, err := public.request("GET", "/unexpected?private=synthetic", "", false)

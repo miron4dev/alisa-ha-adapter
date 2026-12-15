@@ -50,6 +50,13 @@ func serveSimulator() error {
 	}
 	defer control.Close()
 	admin := http.NewServeMux()
+	admin.HandleFunc("POST /acknowledge-probe", func(w http.ResponseWriter, r *http.Request) {
+		if !s.AcknowledgeProbe() {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	admin.HandleFunc("PUT /", func(w http.ResponseWriter, r *http.Request) {
 		var script []simulator.Session
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&script) != nil {
@@ -60,6 +67,10 @@ func serveSimulator() error {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	admin.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		if s.BlockedAdmin() != 0 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(s.Journal())
 	})
 	private := http.Server{Handler: admin, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second}
@@ -113,9 +124,14 @@ func journal() ([]simulator.Record, error) {
 	return records, nil
 }
 
-func (m mock) prepareSimulator() error {
-	// Even the runner's valid WireMock credentials cannot access its admin API here.
-	resp, err := m.request("GET", "/__admin/requests", "", true)
+func (m mock) probeAdmin() error {
+	// A forwarded probe would get WireMock's 401 instead of the simulator's 404.
+	req, err := http.NewRequest("GET", "https://"+m.host+"/__admin/requests", nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth("probe", "invalid")
+	resp, err := m.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -123,11 +139,26 @@ func (m mock) prepareSimulator() error {
 	if resp.StatusCode != http.StatusNotFound {
 		return errAssertion
 	}
+	return nil
+}
+
+func (m mock) prepareSimulator() error {
+	if err := m.probeAdmin(); err != nil {
+		return err
+	}
+	ack, err := controlClient.Post("http://control/acknowledge-probe", "", nil)
+	if err != nil {
+		return err
+	}
+	ack.Body.Close()
+	if ack.StatusCode != http.StatusNoContent {
+		return errAssertion
+	}
 	wrong, err := newMock(ha, "dialogs")
 	if err != nil {
 		return err
 	}
-	resp, err = wrong.request("GET", "/", "", false)
+	resp, err := wrong.request("GET", "/", "", false)
 	if resp != nil {
 		resp.Body.Close()
 	}

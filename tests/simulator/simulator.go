@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -49,15 +50,26 @@ type attempt struct {
 }
 
 type Server struct {
-	token    string
-	rest     http.Handler
-	mu       sync.Mutex
-	sessions []Session
-	attempts []*attempt
+	token        string
+	rest         http.Handler
+	mu           sync.Mutex
+	sessions     []Session
+	attempts     []*attempt
+	blockedAdmin atomic.Uint64
 }
 
 func New(token string, rest http.Handler) *Server {
 	return &Server{token: token, rest: rest}
+}
+
+// BlockedAdmin counts attempts across script resets without retaining requests.
+func (s *Server) BlockedAdmin() uint64 {
+	return s.blockedAdmin.Load()
+}
+
+// AcknowledgeProbe clears exactly one expected block during runner setup.
+func (s *Server) AcknowledgeProbe() bool {
+	return s.blockedAdmin.CompareAndSwap(1, 0)
 }
 
 // Reset detaches the old journal and cancels reads, writes and delayed frames.
@@ -83,10 +95,31 @@ func (s *Server) Journal() []Record {
 	return records
 }
 
+// The HA token belongs only in the auth message. Record the violation alone,
+// even if a custom header carries the token or the query cannot be parsed.
+func (s *Server) unexpectedUpgrade(r *http.Request) bool {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		return true
+	}
+	for name, values := range r.Header {
+		switch strings.ToLower(name) {
+		case "authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token", "x-access-token":
+			return true
+		}
+		for _, value := range values {
+			if s.token != "" && strings.Contains(value, s.token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/api/websocket" {
 		// WireMock administration is only available directly on its private network.
 		if strings.HasPrefix(path.Clean(r.URL.Path), "/__admin") {
+			s.blockedAdmin.Add(1)
 			http.NotFound(w, r)
 			return
 		}
@@ -95,7 +128,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
 	defer cancel()
-	a := &attempt{Record: Record{At: time.Now(), Unexpected: r.Header.Get("Authorization") != ""}, cancel: cancel}
+	a := &attempt{Record: Record{At: time.Now(), Unexpected: s.unexpectedUpgrade(r)}, cancel: cancel}
 	s.mu.Lock()
 	i := len(s.attempts)
 	s.attempts = append(s.attempts, a)

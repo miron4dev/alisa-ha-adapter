@@ -1,6 +1,7 @@
 package simulator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -147,5 +148,78 @@ func TestUpgradeAndAdminIsolation(t *testing.T) {
 	}
 	if journal := s.Journal(); len(journal) != 3 || !journal[2].Unexpected {
 		t.Fatal("unscripted upgrade not recorded")
+	}
+	if s.BlockedAdmin() != 2 || s.AcknowledgeProbe() {
+		t.Fatal("extra admin request was missed")
+	}
+}
+
+func TestBlockedAdminSurvivesScriptReset(t *testing.T) {
+	s := New("synthetic", http.NotFoundHandler())
+	probe := func() {
+		s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/__admin/requests", nil))
+	}
+	if s.AcknowledgeProbe() {
+		t.Fatal("missing isolation probe accepted")
+	}
+	probe()
+	if !s.AcknowledgeProbe() || s.BlockedAdmin() != 0 {
+		t.Fatal("expected exactly one setup probe")
+	}
+	probe()
+	s.Reset(nil)
+	if s.BlockedAdmin() != 1 {
+		t.Fatal("script reset erased a blocked request")
+	}
+}
+
+func TestUpgradeCredentials(t *testing.T) {
+	const marker = "synthetic-upgrade-marker"
+	s := New(marker, http.NotFoundHandler())
+	server := httptest.NewTLSServer(s)
+	defer server.Close()
+	for _, tc := range []struct {
+		name, query, header, value string
+		unexpected                 bool
+	}{
+		{"normal", "", "User-Agent", "test-client", false},
+		{"token query", "?access_token=" + marker, "", "", true},
+		{"other query", "?other=value", "", "", true},
+		{"authorization", "", "Authorization", "Bearer other", true},
+		{"proxy", "", "Proxy-Authorization", "Basic other", true},
+		{"cookie", "", "Cookie", "session=other", true},
+		{"api key", "", "X-Api-Key", "other", true},
+		{"auth token", "", "X-Auth-Token", "other", true},
+		{"access token", "", "X-Access-Token", "other", true},
+		{"custom header", "", "X-Custom", marker, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.Reset([]Session{{}})
+			defer s.Reset(nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			headers := make(http.Header)
+			if tc.header != "" {
+				headers.Set(tc.header, tc.value)
+			}
+			c, _, err := websocket.Dial(ctx, server.URL+"/api/websocket"+tc.query, &websocket.DialOptions{HTTPClient: server.Client(), HTTPHeader: headers})
+			if err != nil {
+				t.Fatal("upgrade failed")
+			}
+			defer c.CloseNow()
+			receive(t, c, "auth_required")
+			send(t, c, `{"type":"auth","access_token":"`+marker+`"}`)
+			receive(t, c, "auth_ok")
+			send(t, c, subscribe)
+			receive(t, c, "result")
+			records := s.Journal()
+			if len(records) != 1 || !records[0].Authorized || records[0].Unexpected != tc.unexpected {
+				t.Error("wrong upgrade classification")
+			}
+			data, err := json.Marshal(records)
+			if err != nil || bytes.Contains(data, []byte(marker)) || bytes.Contains(data, []byte("other")) {
+				t.Fatal("expected a redacted journal")
+			}
+		})
 	}
 }

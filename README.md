@@ -122,6 +122,8 @@ Run `make integration SCENARIOS=simulator` to exercise the [HA simulator](tests/
 
 To script a scenario, pass one `simulator.Session` per connection to [`program`](tests/integration/runner/simulator.go). Use `Frame.Event` for compact payloads or `Frame.Raw` for malformed messages. An empty frame list withholds the snapshot. Use `journal()` to verify the observed filters before calling `program()` to close active connections and clear the script and journal. Verify and reset WireMock separately. The [self-test](tests/integration/runner/selftest.go) shows both steps.
 
+The WebSocket journal flags query strings and credential headers without storing their values. Setup checks that the simulator blocks one admin request with dummy credentials. Any later blocked admin request fails verification, even across script resets.
+
 Only the runner and simulator share the control socket during tests. HA WireMock uses a separate internal network and certificate. Select the trusted test root with `newMock(host, trust)`. The adapter receives the HA root through its configuration and trusts the Dialogs root separately. No journals are exported.
 
 `make integration-check` requires a prebuilt image. It repeats the smoke and injects failures to check cleanup and output redaction. Reports include the image ID, outcomes and elapsed times. Docker removes test containers, volumes and networks after each scenario. Ordinary `make check` runs the registration and input tests without starting Docker.
