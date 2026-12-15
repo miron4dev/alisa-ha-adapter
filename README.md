@@ -4,7 +4,31 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — v1 is specified. [Gitleaks](.github/workflows/secret-scan.yml) scans the repository history for secrets. [CodeQL](.github/workflows/codeql.yml) checks GitHub Actions workflows and will also analyze Go when the first Go files land. The service, container image and application test workflows are still to be built.
+**Project status** — The CLI supports help and version. The service and container image are still to be built. [Go checks](.github/workflows/go.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+
+## Build and check
+
+Install [Go 1.27.5](https://go.dev/dl/), Make and a C compiler for the race detector. Run these commands from the repository root.
+
+```sh
+make build
+./alisa-ha-adapter --help
+./alisa-ha-adapter version
+make check
+```
+
+`make build` runs `go build ./cmd/alisa-ha-adapter` after checking the exact Go version in [go.mod](go.mod). With no arguments the binary prints help. Unknown commands and extra arguments print usage to stderr and exit with status 2. No command starts a listener or needs household credentials.
+
+`make check` runs the same checks as CI and builds the binary. It needs network access to download pinned tools and query the Go vulnerability database. The application currently uses only the standard library. Commit `go.sum` alongside `go.mod` when dependencies are added.
+
+| Target | What it checks |
+| --- | --- |
+| `make modules` | Clean `go mod tidy -diff` and module integrity |
+| `make fmt-check` | Go formatting without changing files |
+| `make vet`, `make staticcheck`, `make govulncheck` | Vet, static analysis and known vulnerabilities |
+| `make test` | Race-enabled tests and statement coverage in `coverage.out` |
+
+Each of `internal/mapping` and `internal/oauth` must reach 80% statement coverage independently once its directory exists. The check includes subpackages and fails on missing coverage data. Inspect the report with `go tool cover -func=coverage.out`.
 
 ## Why this project exists
 
