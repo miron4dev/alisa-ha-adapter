@@ -28,7 +28,7 @@ make check
 | `make vet`, `make staticcheck`, `make govulncheck` | Vet, static analysis and known vulnerabilities |
 | `make test` | Race-enabled tests and statement coverage in `coverage.out` |
 
-Each of `internal/mapping` and `internal/oauth` must reach 80% statement coverage independently once its directory exists. The check includes subpackages and fails on missing coverage data. Inspect the report with `go tool cover -func=coverage.out`.
+Each of `internal/device`, `internal/mapping` and `internal/oauth` must reach 80% statement coverage independently once its directory exists. The check includes subpackages and fails on missing coverage data. Inspect the report with `go tool cover -func=coverage.out`.
 
 ## Local configuration
 
@@ -41,7 +41,13 @@ Start with the [household example](examples/household.yaml) for independent fall
 - Use three distinct credentials for HA, Yandex notifications and the OAuth client. Store each in its own file as a single value without whitespace, with an optional final newline. Each input file is limited to 1 MiB.
 - Create `state_dir` and `installation_dir` before validation. Use absolute paths to separate directories. The loader checks the opened directories and rejects aliases and nesting in either direction.
 
-Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --config <file>`. Both perform the same local checks without contacting HA, changing state or opening a listener. **Both currently exit with status 1 even when local validation passes.** The diagnostic distinguishes a configuration error from the pending live check and server. Local validation alone cannot establish readiness.
+Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --config <file>`. Both perform the same local checks, including compiling the device mapping and rejecting a discovery response that could exceed 5,000 bytes with a 128-byte request ID. Both run these checks without contacting HA, changing state or opening a listener. **Both currently exit with status 1 even when local validation passes.** The diagnostic distinguishes a configuration error from the pending live check and server. Local validation alone cannot establish readiness.
+
+## Device mapping
+
+`internal/device` compiles the validated devices into one immutable registry: Yandex descriptors, ordered reading selectors, a sorted and deduplicated subscription list, the devices to remap for each HA entity, and the single permitted write for each thermostat. Room sensors never resolve an action. Discovery carries only configured IDs, names, rooms, types, units and flags, never HA entity IDs or attributes. Each device fingerprint covers its type, selectors, units, operation and approved limits, but not its name or room.
+
+Run `go test -race ./internal/device/...` to compare both examples against the golden discovery fixtures in `internal/device/testdata`. After an intended descriptor change, regenerate them with `go test ./internal/device -run TestGoldenDiscovery -update` and review the diff against the [Yandex contracts](docs/specification.md#mapping).
 
 ## Public HTTPS transport
 

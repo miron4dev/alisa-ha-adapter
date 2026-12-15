@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 )
 
 const usage = `Usage: alisa-ha-adapter [command]
@@ -36,7 +37,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(args) == 3 && (args[0] == "check" || args[0] == "serve") && args[1] == "--config" && args[2] != "" {
-		if _, err := config.Load(args[2]); err != nil {
+		c, err := config.Load(args[2])
+		if err == nil {
+			_, err = device.Compile(c.Devices)
+		}
+		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

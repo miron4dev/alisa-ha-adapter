@@ -3,7 +3,7 @@ set -eu
 
 module=$(go list -m)
 status=0
-for dir in internal/mapping internal/oauth; do
+for dir in internal/device internal/mapping internal/oauth; do
     if [ ! -d "$dir" ]; then
         echo "$dir: not implemented"
         continue

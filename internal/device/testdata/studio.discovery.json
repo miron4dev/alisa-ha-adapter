@@ -1,0 +1,63 @@
+{
+  "request_id": "example-42",
+  "payload": {
+    "user_id": "owner",
+    "devices": [
+      {
+        "id": "studio-control",
+        "name": "Heating",
+        "room": "Studio",
+        "type": "devices.types.thermostat",
+        "capabilities": [
+          {
+            "type": "devices.capabilities.range",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "temperature",
+              "unit": "unit.temperature.celsius",
+              "random_access": true,
+              "range": {
+                "min": 17,
+                "max": 23,
+                "precision": 0.5
+              }
+            }
+          }
+        ],
+        "status_info": {
+          "reportable": true
+        }
+      },
+      {
+        "id": "studio-air",
+        "name": "Air",
+        "room": "Studio",
+        "type": "devices.types.sensor.climate",
+        "properties": [
+          {
+            "type": "devices.properties.float",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "temperature",
+              "unit": "unit.temperature.celsius"
+            }
+          },
+          {
+            "type": "devices.properties.float",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "humidity",
+              "unit": "unit.percent"
+            }
+          }
+        ],
+        "status_info": {
+          "reportable": true
+        }
+      }
+    ]
+  }
+}

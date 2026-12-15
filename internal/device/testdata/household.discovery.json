@@ -1,0 +1,72 @@
+{
+  "request_id": "example-42",
+  "payload": {
+    "user_id": "owner",
+    "devices": [
+      {
+        "id": "living-heat",
+        "name": "Heating",
+        "room": "Living room",
+        "type": "devices.types.thermostat",
+        "capabilities": [
+          {
+            "type": "devices.capabilities.range",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "temperature",
+              "unit": "unit.temperature.celsius",
+              "random_access": true,
+              "range": {
+                "min": 16,
+                "max": 24,
+                "precision": 0.5
+              }
+            }
+          }
+        ],
+        "status_info": {
+          "reportable": true
+        }
+      },
+      {
+        "id": "living-air",
+        "name": "Room climate",
+        "room": "Living room",
+        "type": "devices.types.sensor.climate",
+        "properties": [
+          {
+            "type": "devices.properties.float",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "temperature",
+              "unit": "unit.temperature.celsius"
+            }
+          },
+          {
+            "type": "devices.properties.float",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "humidity",
+              "unit": "unit.percent"
+            }
+          },
+          {
+            "type": "devices.properties.float",
+            "retrievable": true,
+            "reportable": true,
+            "parameters": {
+              "instance": "co2_level",
+              "unit": "unit.ppm"
+            }
+          }
+        ],
+        "status_info": {
+          "reportable": true
+        }
+      }
+    ]
+  }
+}
