@@ -178,6 +178,10 @@ func TestSelection(t *testing.T) {
 		{"climate mode unknown", []edit{setState(tempPrimary, "unknown")}, healthy, nil},
 		{"HA in fahrenheit", []edit{haUnit("°F")}, tempFallen, map[device.Selector]error{tp: ErrUnit}},
 		{"HA unit unknown", []edit{haUnit("")}, tempFallen, map[device.Selector]error{tp: ErrUnit}},
+		{"matching climate unit", []edit{setAttr(tempPrimary, "temperature_unit", `"°C"`)}, healthy, nil},
+		{"conflicting climate unit", []edit{setAttr(tempPrimary, "temperature_unit", `"°F"`)}, tempFallen, map[device.Selector]error{tp: ErrUnit}},
+		{"null climate unit", []edit{setAttr(tempPrimary, "temperature_unit", "null")}, tempFallen, map[device.Selector]error{tp: ErrUnit}},
+		{"numeric climate unit", []edit{setAttr(tempPrimary, "temperature_unit", "1")}, tempFallen, map[device.Selector]error{tp: ErrUnit}},
 		{"climate entity removed", []edit{remove(tempPrimary)}, tempFallen, map[device.Selector]error{tp: ErrNoEntity}},
 
 		// Sensor state.
@@ -366,6 +370,7 @@ func TestStudio(t *testing.T) {
 		{"healthy", nil, "temperature=-2.3 humidity=39", nil},
 		// Current humidity is a percentage whatever HA's temperature unit is.
 		{"HA in fahrenheit", []edit{haUnit("°F")}, "temperature=-2.3 humidity=39", nil},
+		{"humidity ignores climate temperature unit", []edit{setAttr("climate.zone_7", "temperature_unit", `"°F"`)}, "temperature=-2.3 humidity=39", nil},
 		{"humidity as number", []edit{setAttr("climate.zone_7", "current_humidity", "38.4")}, "temperature=-2.3 humidity=38", nil},
 		{"humidity above range", []edit{setAttr("climate.zone_7", "current_humidity", "100.5")}, "temperature=-2.3", map[device.Selector]error{humidity: ErrOutOfRange}},
 		{"target humidity only", []edit{delAttr("climate.zone_7", "current_humidity")}, "temperature=-2.3", map[device.Selector]error{humidity: ErrNoValue}},

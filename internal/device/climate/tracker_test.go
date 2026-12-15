@@ -127,6 +127,21 @@ func TestFallback(t *testing.T) {
 	}
 }
 
+func TestClimateTemperatureUnitChange(t *testing.T) {
+	tr := newTracker(t, "household", "living-air")
+	base := fixture(t, "household")
+	celsius := setAttr(tempPrimary, "temperature_unit", `"°C"`)
+	fahrenheit := []edit{
+		setAttr(tempPrimary, "temperature_unit", `"°F"`),
+		setAttr(tempPrimary, "current_temperature", "68"),
+	}
+	run(t, tr, base, []step{
+		{"initial", []edit{celsius}, healthy, "online " + healthy},
+		{"conflicting unit", fahrenheit, "temperature=19.8 humidity=45 co2_level=735", "temperature=19.8"},
+		{"unit restored", []edit{celsius}, healthy, "temperature=20.4"},
+	})
+}
+
 // TestUnusedSources covers the silent cases of B13: an unchanged primary
 // never ages into a failover and an unused fallback never notifies.
 func TestUnusedSources(t *testing.T) {

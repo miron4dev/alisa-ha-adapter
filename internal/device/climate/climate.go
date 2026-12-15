@@ -203,14 +203,19 @@ func sensorText(p device.Property, r rule, e Entity) (string, error) {
 }
 
 // climateText returns a measured climate attribute. The climate state is its
-// HVAC mode, so only unavailability voids the attributes. HA reports climate
-// temperatures in its configured unit. Current humidity is always a percentage.
+// HVAC mode, so only unavailability voids the attributes. A declared
+// temperature unit must agree with HA's configuration. Humidity is a percentage.
 func climateText(p device.Property, name string, e Entity, haUnit string) (string, error) {
 	if e.State == "" || e.State == "unavailable" {
 		return "", ErrUnavailable
 	}
-	if p == device.Temperature && haUnit != p.Unit().HA {
-		return "", ErrUnit
+	if p == device.Temperature {
+		if haUnit != p.Unit().HA {
+			return "", ErrUnit
+		}
+		if unit, present := e.Attributes["temperature_unit"]; present && !isString(unit, haUnit) {
+			return "", ErrUnit
+		}
 	}
 	raw, ok := attribute(e, name)
 	if !ok {
