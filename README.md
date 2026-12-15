@@ -45,7 +45,11 @@ Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --co
 
 ## Public HTTPS transport
 
-Run `go test -race ./internal/yandex` to exercise the [public request limits](docs/specification.md#resource-limits) with synthetic certificates on loopback. The tests cover both HEAD probes, strict request validation, per-peer limits across HTTP/2 streams, cancellation, stalled clients and certificate rotation.
+Run `go test -race ./internal/yandex` to exercise the [public request limits](docs/specification.md#resource-limits) with synthetic certificates on loopback. The tests cover both HEAD probes, strict request validation, protocol negotiation, cancellation, stalled clients and certificate rotation.
+
+The public listener negotiates HTTP/1.1 over TLS. HTTP/2 stays disabled until the two-second header timeout covers its preface and header reads. A test-only server still exercises per-peer limits across concurrent HTTP/2 streams.
+
+Logs record an HMAC-SHA-256 fingerprint of each validated request ID. Each server generates a fresh key in memory, so fingerprints change after restart. Handlers receive the original ID for protocol responses.
 
 The server checks the configured certificate and key every minute while serving. A failed reload logs a diagnostic and leaves the previous pair active. Only the two probes bypass the application handler. Startup must verify local storage and install the OAuth and device handlers before opening the listener.
 

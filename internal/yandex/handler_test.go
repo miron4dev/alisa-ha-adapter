@@ -3,6 +3,10 @@ package yandex
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -168,7 +172,7 @@ func TestLogs(t *testing.T) {
 	r.Header.Set("Cookie", "secret-marker")
 	h.ServeHTTP(httptest.NewRecorder(), r)
 	var entry map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil || entry["request_id"] != "sample-42" || entry["route"] != query || entry["status"] != float64(401) || entry["duration"] == nil {
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil || entry["route"] != query || entry["status"] != float64(401) || entry["duration"] == nil {
 		t.Error("missing request outcome")
 	}
 	h.ServeHTTP(httptest.NewRecorder(), request("GET", "/secret-marker", ""))
@@ -178,5 +182,56 @@ func TestLogs(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), r)
 	if strings.Contains(buf.String(), "secret-marker") {
 		t.Error("leaked untrusted metadata")
+	}
+}
+
+func TestLogFingerprints(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"request_id": r.Header.Get("X-Request-Id")})
+	})
+	first, second := newHandler(next, logger), newHandler(next, logger)
+	record := func(h *handler, id string, authorized bool) string {
+		t.Helper()
+		logs.Reset()
+		r := request("GET", discovery, "")
+		r.Header.Set("X-Request-Id", id)
+		if authorized {
+			r.Header.Set("Authorization", "Bearer synthetic")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if authorized {
+			var body map[string]string
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body["request_id"] != id {
+				t.Error("original request ID did not reach response")
+			}
+		} else if w.Code != 401 {
+			t.Errorf("got %d, want 401", w.Code)
+		}
+		var entry struct {
+			ID string `json:"request_id"`
+		}
+		mac := hmac.New(sha256.New, h.logKey[:])
+		mac.Write([]byte(id))
+		want := "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))
+		if json.Unmarshal(logs.Bytes(), &entry) != nil || entry.ID != want || strings.Contains(logs.String(), `"`+id+`"`) {
+			t.Error("expected a keyed fingerprint without the raw request ID")
+		}
+		return entry.ID
+	}
+	token := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xfb}, 32))
+	seen := make(map[string]bool)
+	for _, id := range []string{"sample-42", "12345678", token, "https://example.org/?code=synthetic"} {
+		key := record(first, id, false)
+		if seen[key] || key != record(first, id, true) || key == record(second, id, false) {
+			t.Error("fingerprints must correlate only within a server and for the same ID")
+		}
+		seen[key] = true
 	}
 }

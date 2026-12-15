@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -152,22 +153,59 @@ func TestTLSRotation(t *testing.T) {
 	}
 }
 
+func TestPublicProtocolNegotiation(t *testing.T) {
+	f := startServer(t, rejectHandler(t), io.Discard)
+	for _, offer := range [][]string{{"h2"}, {"h2", "http/1.1"}} {
+		cfg := f.client.Clone()
+		cfg.NextProtos = offer
+		c, err := tls.Dial("tcp", f.addr, cfg)
+		if err != nil {
+			// A client offering only h2 may receive a TLS protocol alert.
+			if len(offer) == 1 {
+				continue
+			}
+			t.Fatal(err)
+		}
+		defer c.Close()
+		got := c.ConnectionState().NegotiatedProtocol
+		if got == "h2" || len(offer) == 2 && got != "http/1.1" {
+			t.Errorf("offered %v, negotiated %q", offer, got)
+		}
+		if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if got == "http/1.1" {
+			if _, err := io.WriteString(c, "HEAD /v1.0 HTTP/1.1\r\nHost: localhost\r\n"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := io.Copy(io.Discard, c); errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("client offering %v outlived header timeout", offer)
+		}
+	}
+}
+
 func TestHTTP2Streams(t *testing.T) {
+	// Exercise stream admission independently of public protocol negotiation.
 	entered := make(chan string, 9)
 	release := make(chan struct{})
-	f := startServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		entered <- r.RemoteAddr
 		select {
 		case <-release:
 		case <-r.Context().Done():
 		}
 		w.WriteHeader(204)
-	}), io.Discard)
-	tr := &http.Transport{TLSClientConfig: f.client, ForceAttemptHTTP2: true, MaxConnsPerHost: 1}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	}), slog.New(slog.DiscardHandler))
+	server := httptest.NewUnstartedServer(h)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 5 * time.Second
+	client.Transport.(*http.Transport).MaxConnsPerHost = 1
 	send := func() int {
-		r, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+f.addr+discovery, nil)
+		r, err := http.NewRequestWithContext(t.Context(), "GET", server.URL+discovery, nil)
 		if err != nil {
 			t.Error(err)
 			return 0

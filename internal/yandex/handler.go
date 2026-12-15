@@ -4,11 +4,12 @@ package yandex
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -39,10 +40,13 @@ type handler struct {
 	links    linkLimits
 	next     http.Handler
 	log      *slog.Logger
+	logKey   [32]byte
 }
 
 func newHandler(next http.Handler, logger *slog.Logger) *handler {
-	return &handler{requests: newBudget(32), next: next, log: logger}
+	h := &handler{requests: newBudget(32), next: next, log: logger}
+	rand.Read(h.logKey[:])
+	return h
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -99,7 +103,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if user {
-		id = logID(r.Header.Get("X-Request-Id"))
+		id = h.logID(r.Header.Get("X-Request-Id"))
 		ctx, cancel := context.WithDeadline(r.Context(), start.Add(2*time.Second))
 		defer cancel()
 		r = r.WithContext(ctx)
@@ -118,16 +122,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Preserve ordinary correlation IDs. Fingerprint free-form values so
-// credentials or URLs pasted into this header cannot appear in logs.
-var plainID = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
-func logID(id string) string {
-	if plainID.MatchString(id) {
-		return id
-	}
-	digest := sha256.Sum256([]byte(id))
-	return "sha256:" + hex.EncodeToString(digest[:])
+// Even short numeric IDs can be credentials. A server-local key allows
+// correlation without exposing the ID or enabling offline code guessing.
+func (h *handler) logID(id string) string {
+	mac := hmac.New(sha256.New, h.logKey[:])
+	mac.Write([]byte(id))
+	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))
 }
 
 func validMetadata(r *http.Request, user bool) bool {

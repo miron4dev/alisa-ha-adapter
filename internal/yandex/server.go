@@ -34,9 +34,14 @@ func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Serv
 	}
 	initial := cfg.TLS.Certificate
 	s.current.Store(&initial)
+	// Go 1.27.5 clears the read deadline for HTTP/2 before the preface.
+	// Keep h2 disabled until the header budget also covers that protocol.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
 	s.http = &http.Server{
-		Addr:    cfg.Listen,
-		Handler: newHandler(next, logger),
+		Addr:      cfg.Listen,
+		Handler:   newHandler(next, logger),
+		Protocols: protocols,
 		TLSConfig: &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load(), nil },
@@ -47,7 +52,6 @@ func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Serv
 		IdleTimeout:                  15 * time.Second,
 		MaxHeaderBytes:               maxHeaders,
 		MaxHeaderValueCount:          maxFields,
-		HTTP2:                        &http.HTTP2Config{MaxConcurrentStreams: 32, WriteByteTimeout: 3 * time.Second},
 		DisableGeneralOptionsHandler: true,
 		// net/http diagnostics can include raw handshake data and panic values.
 		ErrorLog: log.New(io.Discard, "", 0),
