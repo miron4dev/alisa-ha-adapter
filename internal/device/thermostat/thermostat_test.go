@@ -1,0 +1,301 @@
+package thermostat
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
+)
+
+const rangeCapability = "devices.capabilities.range"
+
+func absolute(value string) Request {
+	return Request{Capability: rangeCapability, Instance: "temperature", Value: json.RawMessage(value)}
+}
+
+func relative(value string) Request {
+	r := absolute(value)
+	r.Relative = json.RawMessage("true")
+	return r
+}
+
+// target returns s with a confirmed target.
+func target(s Snapshot, value string) Snapshot { return with(s, "temperature", value) }
+
+// TestB15Sequence sets 21, raises by two and lowers by two through the
+// planner, confirming each target as the transport would.
+func TestB15Sequence(t *testing.T) {
+	heat := lookup(t, load(t, "household"), "living-heat")
+	s := target(fixture(t, "heat"), "19.0")
+	var got []string
+	for _, r := range []Request{absolute("21"), relative("2"), relative("-2")} {
+		p, err := Prepare(heat, Approval{}, s, r)
+		if err != nil || p.NoOp() {
+			t.Fatalf("%s: %v, %v", r.Value, p, err)
+		}
+		got = append(got, string(p.Target))
+		s = target(s, string(p.Write.Temperature))
+	}
+	if fmt.Sprint(got) != "[21 23 21]" {
+		t.Errorf("sequence %v, want 21 → 23 → 21", got)
+	}
+}
+
+// TestWorkedCommand checks the specification's worked command: a relative
+// +2 from a 21 °C target with the room at 20.4 °C.
+func TestWorkedCommand(t *testing.T) {
+	heat := lookup(t, load(t, "household"), "living-heat")
+	s := fixture(t, "heat")
+	if string(s.Attributes["current_temperature"]) != "20.4" {
+		t.Fatal("fixture lost the room reading")
+	}
+	var r Request
+	if err := json.Unmarshal([]byte(`{"type":"devices.capabilities.range","instance":"temperature","relative":true,"value":2}`), &struct {
+		Capability *string          `json:"type"`
+		Instance   *string          `json:"instance"`
+		Relative   *json.RawMessage `json:"relative"`
+		Value      *json.RawMessage `json:"value"`
+	}{&r.Capability, &r.Instance, &r.Relative, &r.Value}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Prepare(heat, Approval{}, s, r)
+	if err != nil || p.NoOp() || p.Write.Operation != device.SetTargetTemperature {
+		t.Fatalf("plan %v, %v", p, err)
+	}
+	body, err := json.Marshal(p.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != `{"entity_id":"climate.living_room","temperature":23}` {
+		t.Errorf("HA body %s", body)
+	}
+}
+
+// TestPrepare covers B15 values against HA 5–25 °C at step 0.5 and the
+// household approval of 16–24.
+func TestPrepare(t *testing.T) {
+	heat := lookup(t, load(t, "household"), "living-heat")
+	at21 := fixture(t, "heat")
+	at24 := target(at21, "24")
+	offGrid := target(at21, "20.3")
+	stale := at21
+	stale.Confirmed = false
+	for _, tc := range []struct {
+		name string
+		s    Snapshot
+		r    Request
+		want string // resulting target
+		noop bool
+	}{
+		{"absolute", at21, absolute("22"), "22", false},
+		{"relative flag false", at21, Request{rangeCapability, "temperature", json.RawMessage("22"), json.RawMessage("false")}, "22", false},
+		{"unchanged absolute", at21, absolute("21"), "21", true},
+		{"unchanged after rounding", at21, absolute("20.9"), "21", true},
+		{"zero delta", at21, relative("0"), "21", true},
+		{"tie rounds up", at21, absolute("20.25"), "20.5", false},
+		{"tie rounds up again", at21, absolute("20.75"), "21", true},
+		{"below a tie", at21, absolute("20.2499"), "20", false},
+		{"above a tie", at21, absolute("20.2501"), "20.5", false},
+		{"relative tie", at21, relative("-0.25"), "21", true},
+		{"relative fraction", at21, relative("0.5"), "21.5", false},
+		{"exponent", at21, absolute("2.05e1"), "20.5", false},
+		{"above max", at21, absolute("30"), "24", false},
+		{"below min", at21, absolute("10"), "16", false},
+		{"far below zero", at21, absolute("-1e300"), "16", false},
+		{"relative above max", at21, relative("10"), "24", false},
+		{"relative below min", at21, relative("-10"), "16", false},
+		{"clamped and unchanged", at24, relative("2"), "24", true},
+		{"at max", at24, absolute("24"), "24", true},
+		{"off-grid target", offGrid, relative("0"), "20.5", false},
+		{"off-grid target lowered", offGrid, relative("-1"), "19.5", false},
+		{"unconfirmed absolute writes", stale, absolute("21"), "21", false},
+		{"null target absolute", target(at21, "null"), absolute("21"), "21", false},
+		{"malformed target absolute", target(at21, `"21"`), absolute("21"), "21", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Prepare(heat, Approval{}, tc.s, tc.r)
+			if err != nil || string(p.Target) != tc.want || p.NoOp() != tc.noop {
+				t.Fatalf("got %v %v, %v; want %s noop=%v", p.Target, p.Write, err, tc.want, tc.noop)
+			}
+			if !tc.noop && *p.Write != (Write{device.SetTargetTemperature, "climate.living_room", json.Number(tc.want)}) {
+				t.Errorf("write %+v", *p.Write)
+			}
+		})
+	}
+}
+
+// TestPrepareErrors covers B16 and the stale-confirmation cases. No error
+// produces a write.
+func TestPrepareErrors(t *testing.T) {
+	r := load(t, "household")
+	heat, air := lookup(t, r, "living-heat"), lookup(t, r, "living-air")
+	studio := lookup(t, load(t, "studio"), "studio-control") // Approved step 0.5.
+	ok := fixture(t, "heat")
+	stale := ok
+	stale.Confirmed = false
+	old := ok
+	old.Current = false
+	state := func(st string) Snapshot { s := ok; s.State = st; return s }
+	request := func(value, rel string) Request {
+		r := absolute(value)
+		if rel != "" {
+			r.Relative = json.RawMessage(rel)
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		name string
+		d    *device.Device
+		s    Snapshot
+		r    Request
+		err  error
+		code string
+	}{
+		{"string value", heat, ok, request(`"21"`, ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"null value", heat, ok, request("null", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"boolean value", heat, ok, request("true", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"object value", heat, ok, request(`{"value":21}`, ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"array value", heat, ok, request("[21]", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"missing value", heat, ok, request("", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"NaN", heat, ok, request("NaN", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"infinity", heat, ok, request("Infinity", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"hexadecimal", heat, ok, request("0x15", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"leading plus", heat, ok, request("+2", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"long exponent", heat, ok, request("1e1000", ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"string flag", heat, ok, request("2", `"true"`), ErrInvalidValue, "INVALID_VALUE"},
+		{"numeric flag", heat, ok, request("2", "1"), ErrInvalidValue, "INVALID_VALUE"},
+		{"null flag", heat, ok, request("2", "null"), ErrInvalidValue, "INVALID_VALUE"},
+		{"capitalized flag", heat, ok, request("2", "True"), ErrInvalidValue, "INVALID_VALUE"},
+		{"sensor write", air, ok, absolute("21"), device.ErrInvalidAction, "INVALID_ACTION"},
+		{"on_off", heat, ok, Request{"devices.capabilities.on_off", "on", json.RawMessage("true"), nil}, device.ErrInvalidAction, "INVALID_ACTION"},
+		{"mode", heat, ok, Request{"devices.capabilities.mode", "thermostat", json.RawMessage(`"heat"`), nil}, device.ErrInvalidAction, "INVALID_ACTION"},
+		{"humidity target", heat, ok, Request{rangeCapability, "humidity", json.RawMessage("45"), nil}, device.ErrInvalidAction, "INVALID_ACTION"},
+		{"action before value", heat, ok, Request{rangeCapability, "brightness", json.RawMessage(`"x"`), nil}, device.ErrInvalidAction, "INVALID_ACTION"},
+		{"value before state", heat, fixture(t, "unavailable"), request(`"x"`, ""), ErrInvalidValue, "INVALID_VALUE"},
+		{"off", heat, fixture(t, "off"), absolute("21"), ErrOff, "DEVICE_OFF"},
+		{"off relative", heat, fixture(t, "off"), relative("2"), ErrOff, "DEVICE_OFF"},
+		{"heat_cool", heat, fixture(t, "heat_cool"), absolute("21"), ErrMode, "INVALID_ACTION"},
+		{"range target only", heat, fixture(t, "range_only"), absolute("21"), ErrMode, "INVALID_ACTION"},
+		{"heat_cool mode", heat, state("heat_cool"), absolute("21"), ErrMode, "INVALID_ACTION"},
+		{"low target", heat, with(ok, "target_temp_low", "19"), absolute("21"), ErrMode, "INVALID_ACTION"},
+		{"high target", heat, with(ok, "target_temp_high", "23"), absolute("21"), ErrMode, "INVALID_ACTION"},
+		{"unavailable", heat, fixture(t, "unavailable"), absolute("21"), ErrUnavailable, "DEVICE_UNREACHABLE"},
+		{"unknown", heat, state("unknown"), absolute("21"), ErrUnavailable, "DEVICE_UNREACHABLE"},
+		{"missing entity", heat, Snapshot{Current: true, Confirmed: true, Unit: "°C"}, absolute("21"), ErrUnavailable, "DEVICE_UNREACHABLE"},
+		{"previous connection", heat, old, absolute("21"), ErrUnavailable, "DEVICE_UNREACHABLE"},
+		{"stale relative", heat, stale, relative("2"), ErrUnconfirmed, "DEVICE_UNREACHABLE"},
+		{"null target relative", heat, target(ok, "null"), relative("2"), ErrUnconfirmed, "DEVICE_UNREACHABLE"},
+		{"malformed target relative", heat, target(ok, `"21"`), relative("2"), ErrUnconfirmed, "DEVICE_UNREACHABLE"},
+		{"missing step", heat, fixture(t, "no_step"), absolute("21"), ErrMetadata, "INTERNAL_ERROR"},
+		{"missing limits", heat, with(ok, "max_temp", ""), absolute("21"), ErrMetadata, "INTERNAL_ERROR"},
+		{"incompatible override", studio, with(ok, "target_temp_step", "0.2"), absolute("21"), ErrMetadata, "INTERNAL_ERROR"},
+		{"fahrenheit", heat, func() Snapshot { s := ok; s.Unit = "°F"; return s }(), absolute("70"), ErrMetadata, "INTERNAL_ERROR"},
+		{"corrupt approval", heat, ok, absolute("21"), ErrApproval, "INTERNAL_ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			last := Approval{}
+			if tc.err == ErrApproval {
+				_, l, _ := tc.d.Thermostat()
+				last = Approval{l, rng("17", "23", "0")}
+			}
+			p, err := Prepare(tc.d, last, tc.s, tc.r)
+			if !errors.Is(err, tc.err) || Code(err) != tc.code || p != (Plan{}) {
+				t.Fatalf("got %v, %v (%s); want %v (%s)", p, err, Code(err), tc.err, tc.code)
+			}
+		})
+	}
+
+	// A device-verified step replaces a missing HA step.
+	p, err := Prepare(studio, Approval{}, target(fixture(t, "no_step"), "20"), absolute("21.3"))
+	if err != nil || p.Write == nil || p.Write.Temperature != "21.5" || p.Write.EntityID != "climate.zone_7" {
+		t.Errorf("override: %v, %v", p, err)
+	}
+}
+
+// TestMixedBatch plans every capability of a structurally valid batch
+// independently: invalid entries fail alone and only configured writers
+// produce a write.
+func TestMixedBatch(t *testing.T) {
+	devices := examples(t, "household")
+	devices = append(devices, config.Device{
+		ID: "bedroom-heat", Type: config.Thermostat, Name: "Bedroom heating", Room: "Bedroom",
+		Entity: "climate.bedroom", Min: "17", Max: "22",
+	})
+	r, err := device.Compile(devices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := fixture(t, "heat")
+	batch := []struct {
+		id   string
+		r    Request
+		want string // write target or error code
+	}{
+		{"living-heat", relative("2"), "climate.living_room=23"},
+		{"removed-heat", absolute("21"), "DEVICE_NOT_FOUND"},
+		{"living-air", absolute("21"), "INVALID_ACTION"},
+		{"bedroom-heat", absolute(`"warm"`), "INVALID_VALUE"},
+		{"bedroom-heat", Request{"devices.capabilities.on_off", "on", json.RawMessage("true"), nil}, "INVALID_ACTION"},
+		{"bedroom-heat", absolute("25"), "climate.bedroom=22"},
+	}
+	for i, b := range batch {
+		got := func() string {
+			d, err := r.Lookup(b.id)
+			if err != nil {
+				return Code(err)
+			}
+			p, err := Prepare(d, Approval{}, live, b.r)
+			if err != nil {
+				return Code(err)
+			}
+			return p.Write.EntityID + "=" + string(p.Write.Temperature)
+		}()
+		if got != b.want {
+			t.Errorf("entry %d (%s): %s, want %s", i, b.id, got, b.want)
+		}
+	}
+}
+
+func TestCode(t *testing.T) {
+	for err, want := range map[error]string{
+		device.ErrNotFound:      "DEVICE_NOT_FOUND",
+		device.ErrInvalidAction: "INVALID_ACTION",
+		ErrMode:                 "INVALID_ACTION",
+		ErrInvalidValue:         "INVALID_VALUE",
+		ErrOff:                  "DEVICE_OFF",
+		ErrUnavailable:          "DEVICE_UNREACHABLE",
+		ErrUnconfirmed:          "DEVICE_UNREACHABLE",
+		fmt.Errorf("device x: %w", ErrUnavailable): "DEVICE_UNREACHABLE",
+		fmt.Errorf("%w: step", ErrMetadata):        "INTERNAL_ERROR",
+		ErrLimits:                                  "INTERNAL_ERROR",
+		ErrApproval:                                "INTERNAL_ERROR",
+		errors.New("unexpected"):                   "INTERNAL_ERROR",
+	} {
+		if got := Code(err); got != want {
+			t.Errorf("Code(%v) = %s, want %s", err, got, want)
+		}
+	}
+}
+
+// TestPreparedInputsUnchanged checks that planning never mutates its inputs.
+func TestPreparedInputsUnchanged(t *testing.T) {
+	heat := lookup(t, load(t, "household"), "living-heat")
+	s := fixture(t, "heat")
+	before, _ := json.Marshal(s.Attributes)
+	last := Approval{limits("16", "24", ""), rng("17", "23", "0.5")}
+	r := relative("1")
+	for range 3 {
+		if p, err := Prepare(heat, last, s, r); err != nil || p.Target != "22" {
+			t.Fatalf("%v, %v", p, err)
+		}
+	}
+	if after, _ := json.Marshal(s.Attributes); string(after) != string(before) || string(r.Value) != "1" {
+		t.Error("inputs changed")
+	}
+	if last != (Approval{limits("16", "24", ""), rng("17", "23", "0.5")}) {
+		t.Error("approval changed")
+	}
+}

@@ -49,6 +49,8 @@ Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --co
 
 Run `go test -race ./internal/device/...` to compare both examples against the golden discovery fixtures in `internal/device/testdata`. After an intended descriptor change, regenerate them with `go test ./internal/device -run TestGoldenDiscovery -update` and review the diff against the [Yandex contracts](docs/specification.md#mapping).
 
+`internal/device/thermostat` computes each thermostat's effective range with exact decimals. The range is the overlap of the approved bounds with HA's `min_temp` and `max_temp`, rounded inward to multiples of HA's `target_temp_step`. A configured `step` applies only when HA reports none or when it is a whole multiple of HA's step. Each evaluation returns an approval to persist. Narrower HA limits or a coarser HA step apply at once. A wider range or finer step needs a revised `min`, `max` or `step` in the deployed configuration. Discovery and writes use the same range. A request becomes a no-op when the confirmed target already matches, or else one `climate.set_temperature` call with only `entity_id` and `temperature`. Run `go test ./internal/device/thermostat -run '^$' -fuzz FuzzPrepare` to explore beyond the property test's seeds.
+
 ## Public HTTPS transport
 
 Run `go test -race ./internal/yandex` to exercise the [public request limits](docs/specification.md#resource-limits) with synthetic certificates on loopback. The tests cover both HEAD probes, strict request validation, protocol negotiation, cancellation, stalled clients and certificate rotation.
