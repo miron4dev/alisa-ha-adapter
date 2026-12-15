@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — The CLI supports help and version. The service and container image are still to be built. [Go checks](.github/workflows/go.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+**Project status** — The CLI and Linux amd64 image support help and version. The HTTPS service is still to be built. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
 
 ## Build and check
 
@@ -19,7 +19,7 @@ make check
 
 `make build` runs `go build ./cmd/alisa-ha-adapter` after checking the exact Go version in [go.mod](go.mod). With no arguments the binary prints help. Unknown commands and extra arguments print usage to stderr and exit with status 2. No command starts a listener or needs household credentials.
 
-`make check` runs the same checks as CI and builds the binary. It needs network access to download pinned tools and query the Go vulnerability database. The application currently uses only the standard library. Commit `go.sum` alongside `go.mod` when dependencies are added.
+`make check` runs the Go checks from CI and builds the binary. It needs network access to download pinned tools and query the Go vulnerability database. The application currently uses only the standard library. Commit `go.sum` alongside `go.mod` when dependencies are added.
 
 | Target | What it checks |
 | --- | --- |
@@ -29,6 +29,43 @@ make check
 | `make test` | Race-enabled tests and statement coverage in `coverage.out` |
 
 Each of `internal/mapping` and `internal/oauth` must reach 80% statement coverage independently once its directory exists. The check includes subpackages and fails on missing coverage data. Inspect the report with `go tool cover -func=coverage.out`.
+
+## Container
+
+Run `make container-check` with Docker BuildKit, Compose v2 and `jq`. On ARM hosts enable Linux amd64 emulation. The check tests the build context with a synthetic secret, builds the [production image](Dockerfile), runs help, inspects the container and checks both persistent mounts after recreation. It removes the temporary project and data and leaves the tested image in Docker.
+
+To run help manually with empty directories, use the following commands from the repository root.
+
+```sh
+export ADAPTER_HOME=$(mktemp -d)
+mkdir "$ADAPTER_HOME/config" "$ADAPTER_HOME/secrets" "$ADAPTER_HOME/tls" \
+      "$ADAPTER_HOME/state" "$ADAPTER_HOME/installation"
+docker build --platform linux/amd64 --load --iidfile "$ADAPTER_HOME/image.id" .
+image=$(cat "$ADAPTER_HOME/image.id")
+docker image inspect "$image" --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}}'
+export ADAPTER_IMAGE_ID=${image#sha256:}
+docker compose -p adapter-help -f compose.yaml config --quiet
+docker compose -p adapter-help -f compose.yaml run --rm adapter --help
+docker compose -p adapter-help -f compose.yaml down
+```
+
+For an already loaded image, skip the build and set `image` to its full verified `sha256:…` ID. Compare the inspected ID with the recorded ID before starting it. [Compose](compose.yaml) takes the 64 hexadecimal digits in `ADAPTER_IMAGE_ID`, adds the prefix and never pulls or builds. The image defaults to `--help` and exits. No host port is published. Port 8443 is reserved for the future HTTPS listener.
+
+### Directory ownership on the Linux VM
+
+Set `ADAPTER_HOME` to a dedicated absolute path outside the checkout. Pre-create five separate directories under it. Compose refuses to create missing bind sources. With standard Linux Docker UID mapping, use these permissions for the adapter running as `10001:10001`.
+
+| Host directory | Container directory | Ownership and access |
+| --- | --- | --- |
+| `config` | `/etc/alisa-ha-adapter` | Read-only, root-owned with group 10001, directories 0750 and files 0640 |
+| `secrets` | `/run/secrets` | Same read-only permissions, adapter credentials only |
+| `tls` | `/run/tls` | Same read-only permissions, full chain and key only |
+| `state` | `/var/lib/alisa-ha-adapter` | Writable, owner 10001:10001, mode 0700 |
+| `installation` | `/var/lib/alisa-ha-installation` | Writable, owner 10001:10001, mode 0700 |
+
+Back up **only the state directory** for state recovery. Exclude its sibling `installation` and keep both across container recreation. The private socket directory `/run/alisa-ha-adapter` is a temporary filesystem with mode 0700. Compose allows 30 seconds after SIGTERM and disables automatic restart. Follow [offline recovery](docs/specification.md#offline-recovery) after an unclean shutdown. Never automate recovery.
+
+The local log driver rotates at 10 MiB and retains up to three files. The [seven-day age limit](docs/specification.md#retention-and-repository-safety) also requires a purge policy at the log destination.
 
 ## Why this project exists
 

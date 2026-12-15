@@ -1,6 +1,6 @@
 export GOWORK := off
 
-.PHONY: build check toolchain modules fmt-check vet staticcheck govulncheck test
+.PHONY: build check toolchain modules fmt-check vet staticcheck govulncheck test container-check
 
 build: toolchain
 	go build ./cmd/alisa-ha-adapter
@@ -38,3 +38,6 @@ govulncheck:
 test:
 	go test -race -coverprofile=coverage.out ./...
 	sh scripts/check-coverage.sh coverage.out
+
+container-check:
+	sh scripts/check-container.sh
