@@ -1,0 +1,84 @@
+{
+  "heat": {
+    "entity_id": "climate.living_room",
+    "state": "heat",
+    "attributes": {
+      "hvac_modes": ["off", "heat"],
+      "min_temp": 5.0,
+      "max_temp": 25.0,
+      "target_temp_step": 0.5,
+      "current_temperature": 20.4,
+      "temperature": 21.0,
+      "hvac_action": "idle",
+      "friendly_name": "Synthetic heating",
+      "supported_features": 385
+    }
+  },
+  "no_step": {
+    "entity_id": "climate.zone_7",
+    "state": "heat",
+    "attributes": {
+      "hvac_modes": ["off", "heat"],
+      "min_temp": 5.0,
+      "max_temp": 30.0,
+      "current_temperature": 19.8,
+      "temperature": 20.0,
+      "friendly_name": "Synthetic zone",
+      "supported_features": 385
+    }
+  },
+  "off": {
+    "entity_id": "climate.living_room",
+    "state": "off",
+    "attributes": {
+      "hvac_modes": ["off", "heat"],
+      "min_temp": 5.0,
+      "max_temp": 25.0,
+      "target_temp_step": 0.5,
+      "current_temperature": 20.4,
+      "temperature": null,
+      "friendly_name": "Synthetic heating",
+      "supported_features": 385
+    }
+  },
+  "heat_cool": {
+    "entity_id": "climate.living_room",
+    "state": "heat_cool",
+    "attributes": {
+      "hvac_modes": ["off", "heat", "heat_cool"],
+      "min_temp": 5.0,
+      "max_temp": 25.0,
+      "target_temp_step": 0.5,
+      "current_temperature": 20.4,
+      "temperature": null,
+      "target_temp_low": 19.0,
+      "target_temp_high": 23.0,
+      "friendly_name": "Synthetic heating",
+      "supported_features": 387
+    }
+  },
+  "range_only": {
+    "entity_id": "climate.living_room",
+    "state": "auto",
+    "attributes": {
+      "hvac_modes": ["off", "auto"],
+      "min_temp": 5.0,
+      "max_temp": 25.0,
+      "target_temp_step": 0.5,
+      "current_temperature": 20.4,
+      "target_temp_low": 19.0,
+      "target_temp_high": 23.0,
+      "friendly_name": "Synthetic heating",
+      "supported_features": 386
+    }
+  },
+  "unavailable": {
+    "entity_id": "climate.living_room",
+    "state": "unavailable",
+    "attributes": {
+      "friendly_name": "Synthetic heating",
+      "supported_features": 385,
+      "restored": true
+    }
+  }
+}
