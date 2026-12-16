@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,6 +117,84 @@ func TestStreamFaults(t *testing.T) {
 				t.Fatal("subscription attempted after auth failure")
 			}
 		})
+	}
+}
+
+func TestStreamLossDuringDispatch(t *testing.T) {
+	c, server := streamClient(t, simulator.Session{Frames: []simulator.Frame{simulator.ThermostatSnapshot(heater, 21)}})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ready := make(chan Snapshot, 1)
+	done := make(chan error, 1)
+	go func() {
+		timing := streamTiming{setup: time.Second, interval: time.Minute, timeout: time.Second}
+		_, err := c.session(ctx, 1, func(u StreamUpdate) { ready <- u.Snapshot }, timing)
+		done <- err
+	}()
+
+	var basis Snapshot
+	select {
+	case basis = <-ready:
+	case err := <-done:
+		t.Fatalf("session ended before the initial snapshot: %v", err)
+	case <-ctx.Done():
+		t.Fatal("no initial snapshot")
+	}
+	if !c.Current(basis, heater) {
+		t.Fatal("expected current thermostat")
+	}
+
+	// Hold the same read lock as a blocked first HTTP write. A pending
+	// exclusive lock confirms the reader has detected the disconnect.
+	lock := &c.stream.dispatch
+	lock.RLock()
+	server.Reset(nil)
+	for lock.TryRLock() {
+		lock.RUnlock()
+		if ctx.Err() != nil {
+			lock.RUnlock()
+			t.Fatal("session did not reach invalidation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if c.Current(basis, heater) || c.Snapshot().Generation() != 0 {
+		t.Error("disconnected snapshot remained readable during dispatch")
+	}
+	lock.RUnlock()
+	select {
+	case err := <-done:
+		if err != ErrTransport || c.stream.latest.Load() != nil {
+			t.Fatalf("unexpected session cleanup: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("session failed to exit after dispatch")
+	}
+}
+
+func TestStreamSlowUnauthorizedUpgrade(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var attempts atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		if n == 1 {
+			w.(http.Flusher).Flush()
+			// The status is final, but the diagnostic body never finishes.
+			select {
+			case <-r.Context().Done():
+			case <-ctx.Done():
+			}
+		}
+	})
+	timing := streamTiming{setup: 300 * time.Millisecond, retry: func(time.Duration) time.Duration { return 0 }}
+	var faults []error
+	err := c.runStream(ctx, func(u StreamUpdate) { faults = append(faults, u.Fault) }, timing)
+	if err != ErrUnauthorized || len(faults) != 1 || faults[0] != ErrUnauthorized || attempts.Load() != 1 {
+		t.Fatalf("run returned %v, faults %v, attempts %d", err, faults, attempts.Load())
+	}
+	if err := c.RunStream(ctx, nil); err != ErrUnauthorized || attempts.Load() != 1 {
+		t.Fatal("the rejected client retried on restart")
 	}
 }
 

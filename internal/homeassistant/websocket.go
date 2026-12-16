@@ -51,6 +51,11 @@ func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
 	client.Transport = upgradeTransport{client.Transport}
 	conn, resp, err := websocket.Dial(ctx, c.origin+"/api/websocket", &websocket.DialOptions{HTTPClient: &client})
 	if err != nil {
+		// Dial may spend the remaining setup budget reading the error
+		// body after HA has already rejected the credential.
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return nil, ErrUnauthorized
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

@@ -159,8 +159,12 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 		defer close(done)
 		heartbeat(ctx, stop, conn, timing)
 	}()
-	defer func() { stop(nil); <-done }()
-	defer c.stream.publish(nil)
+	defer func() {
+		// Invalidate readers before waiting for an in-flight HTTP write.
+		stop(nil)
+		c.stream.publish(nil)
+		<-done
+	}()
 	var previous *Snapshot
 	for {
 		next, devices, err := apply(c.registry, previous, id, event)
