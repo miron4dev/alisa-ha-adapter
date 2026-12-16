@@ -25,6 +25,11 @@ func (s *approvalSlot) current() thermostat.Approval {
 func (s *approvalSlot) retain(a thermostat.Approval) (thermostat.Approval, error) {
 	s.Lock()
 	defer s.Unlock()
+	return s.restrict(a)
+}
+
+// restrict narrows the approval. The caller holds the lock.
+func (s *approvalSlot) restrict(a thermostat.Approval) (thermostat.Approval, error) {
 	narrowed, err := s.value.Restrict(a)
 	if err == nil {
 		s.value = narrowed
@@ -32,24 +37,22 @@ func (s *approvalSlot) retain(a thermostat.Approval) (thermostat.Approval, error
 	return s.value, err
 }
 
-// keep retains an approval in its configured form. It returns an unusable
-// approval unchanged, so the caller keeps persisting it and writes stay
-// blocked until the operator approves a new range.
-func (s *approvalSlot) keep(limits device.Limits, a thermostat.Approval) (thermostat.Approval, error) {
+// keep retains an approval in its configured form and, for a nonzero
+// generation, applies that subscription's later stream restrictions. One
+// lock covers both, so a restriction published once the unit is verified
+// always finds the approval to narrow. The unit belongs to the installation,
+// so the approval does not affect its verification. An unusable approval is
+// returned unchanged and never retained: the caller keeps persisting it, and
+// writes stay blocked until the operator approves a new range.
+func (s *approvalSlot) keep(limits device.Limits, a thermostat.Approval, generation int64) (thermostat.Approval, error) {
 	valid, err := a.Validate(limits)
-	if err != nil {
-		return a, err
-	}
-	return s.retain(valid)
-}
-
-// verify applies later stream restrictions on this subscription. The unit
-// belongs to the installation, so neither command eligibility nor the
-// approval affects it.
-func (s *approvalSlot) verify(generation int64) {
 	s.Lock()
 	defer s.Unlock()
 	s.verified = max(s.verified, generation)
+	if err != nil {
+		return a, err
+	}
+	return s.restrict(valid)
 }
 
 func celsiusView(e *climate.Entity) thermostat.Snapshot {

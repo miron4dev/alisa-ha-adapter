@@ -65,7 +65,7 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 	if err != nil {
 		return Rejected, ErrDenied
 	}
-	entity, _, ok := d.Thermostat()
+	entity, limits, ok := d.Thermostat()
 	if !ok || plan.Target == "" {
 		return Rejected, ErrDenied
 	}
@@ -75,8 +75,7 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 		return Rejected, err
 	}
 	slot := c.stream.approvals[entity]
-	slot.verify(basis.generation)
-	if retained, err := slot.retain(plan.Approval); err != nil || retained != plan.Approval {
+	if retained, err := slot.keep(limits, plan.Approval, basis.generation); err != nil || retained != plan.Approval {
 		return Rejected, thermostat.ErrUnconfirmed
 	}
 	if plan.NoOp() {

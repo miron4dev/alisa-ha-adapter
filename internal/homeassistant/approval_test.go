@@ -7,6 +7,7 @@ import (
 	"net/http/httptrace"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -534,5 +535,78 @@ func TestPrepareTemperatureRetainsOnlyValidApprovals(t *testing.T) {
 	plan, err = c.PrepareTemperature(t.Context(), "heater", corrupt, heat, "°C", absolute)
 	if err != thermostat.ErrApproval || plan.Write != nil || plan.Approval != corrupt || posts.Load() != 0 {
 		t.Fatalf("heat: %+v, %v", plan, err)
+	}
+}
+
+// The persisted approval must be in place before the subscription is
+// verified. Otherwise a restriction published while the first command after
+// a restart is planned finds nothing to narrow and is lost.
+func TestRestartRestrictionDuringPlanning(t *testing.T) {
+	const heat = `{"a":{"climate.heater":{"s":"heat","a":{"min_temp":17,"max_temp":23,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1,"temperature":18}}}}`
+	c, basis, posts := restarted(t, "21", heat)
+	request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
+	narrow, _, err := apply(c.registry, &basis, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"a":{"max_temp":21}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide, _, err := apply(c.registry, narrow, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"a":{"max_temp":23}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := c.stream.approvals[heater]
+
+	// Planning reads the target tracker under its lock. Holding it parks the
+	// command after unit verification and before planning completes.
+	c.stream.targets.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			c.stream.targets.Unlock()
+		}
+	}()
+	type result struct {
+		plan thermostat.Plan
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		plan, err := c.PrepareTemperature(t.Context(), "heater", persisted, basis, "°C", request)
+		done <- result{plan, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		slot.Lock()
+		verified := slot.verified
+		slot.Unlock()
+		if verified == basis.Generation() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("command never verified the unit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Apply both reports exactly as publication does for this subscription.
+	slot.retainHardware(basis.Generation(), celsiusView(narrow.entities[heater]))
+	slot.retainHardware(basis.Generation(), celsiusView(wide.entities[heater]))
+	c.stream.targets.Unlock()
+	locked = false
+
+	// Depending on when planning read the approval, the command is either
+	// rejected as stale or plans the narrower target. Neither may reach 23°C.
+	first := <-done
+	if first.err != nil && first.err != thermostat.ErrUnconfirmed || first.err == nil && first.plan.Target != "21" ||
+		first.plan.Approval.Range.Max != "21" {
+		t.Errorf("command during the restriction: %+v, %v", first.plan, first.err)
+	}
+	if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "21" {
+		t.Errorf("lost restriction published during planning: %+v", saved)
+	}
+	next, err := c.PrepareTemperature(t.Context(), "heater", persisted, basis, "°C", request)
+	if err != nil || next.Target != "21" {
+		t.Errorf("next target: %q, %v", next.Target, err)
+	}
+	if _, err := c.ExecuteTemperature(t.Context(), "heater", next, basis); err != nil || posts.Load() != 1 {
+		t.Fatal(err, posts.Load())
 	}
 }
