@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
@@ -100,7 +101,11 @@ func TestStreamFaults(t *testing.T) {
 				}
 				cancel()
 			}, timing)
-			if err != context.Canceled || fault != tc.want || (live == 1) != tc.live {
+			wantExit := context.Canceled
+			if tc.want == ErrUnauthorized {
+				wantExit = ErrUnauthorized
+			}
+			if err != wantExit || fault != tc.want || (live == 1) != tc.live {
 				t.Fatalf("run=%v, fault=%v, snapshots=%d", err, fault, live)
 			}
 			journal := s.Journal()
@@ -114,10 +119,60 @@ func TestStreamFaults(t *testing.T) {
 	}
 }
 
+func TestStreamSuspendsRejectedCredential(t *testing.T) {
+	for name, rejected := range map[string]simulator.Session{
+		"upgrade":      {Status: http.StatusUnauthorized},
+		"auth_invalid": {RejectAuth: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			healthy := simulator.Session{Frames: []simulator.Frame{simulator.ThermostatSnapshot(heater, 21)}}
+			c, s := streamClient(t, rejected, healthy)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			var faults int
+			timing := streamTiming{
+				setup: time.Second, interval: time.Second, timeout: time.Second,
+				retry: func(time.Duration) time.Duration {
+					t.Fatal("scheduled a retry with a rejected credential")
+					return 0
+				},
+			}
+			err := c.runStream(ctx, func(u StreamUpdate) {
+				if u.Fault != ErrUnauthorized || u.Snapshot.Generation() != 0 {
+					t.Fatal("expected an offline credential fault")
+				}
+				faults++
+			}, timing)
+			if err != ErrUnauthorized || faults != 1 {
+				t.Fatalf("run returned %v with %d credential faults", err, faults)
+			}
+			if err := c.RunStream(ctx, nil); err != ErrUnauthorized || len(s.Journal()) != 1 {
+				t.Fatal("restarting the same client retried rejected authentication")
+			}
+			// A new client created by an explicit operator restart may reconnect.
+			fresh, err := New(config.HomeAssistant{
+				URL: c.origin, Token: token, Roots: c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs,
+			}, c.registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = fresh.RunStream(ctx, func(u StreamUpdate) {
+				if u.Fault != nil || !fresh.Current(u.Snapshot, heater) {
+					t.Fatal("failed to restore service after restart")
+				}
+				cancel()
+			})
+			if err != context.Canceled || len(s.Journal()) != 2 {
+				t.Fatalf("restart returned %v, attempts %d", err, len(s.Journal()))
+			}
+		})
+	}
+}
+
 func TestStreamHeartbeatAndBackoff(t *testing.T) {
 	// Repeated failures must back off. A successful subscription resets
 	// the delay, even if a subsequent missing pong forces a new session.
-	bad := simulator.Session{RejectAuth: true}
+	bad := simulator.Session{Status: http.StatusServiceUnavailable}
 	frame := simulator.Frame{Event: json.RawMessage(initial)}
 	var script []simulator.Session
 	for range 5 {
@@ -153,7 +208,7 @@ func TestStreamHeartbeatAndBackoff(t *testing.T) {
 	go func() {
 		done <- c.runStream(ctx, func(u StreamUpdate) {
 			if len(u.Devices) == 0 {
-				if u.Fault != ErrUnauthorized {
+				if u.Fault != ErrStatus {
 					t.Errorf("wrong fault: %v", u.Fault)
 				}
 				return

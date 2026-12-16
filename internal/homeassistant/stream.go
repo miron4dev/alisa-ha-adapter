@@ -27,8 +27,10 @@ type StreamUpdate struct {
 }
 
 type stream struct {
-	running    atomic.Bool
-	generation int64 // owned by the single RunStream loop
+	running atomic.Bool
+	// The single RunStream loop owns rejection and generation.
+	rejected   bool
+	generation int64
 	dispatch   sync.RWMutex
 	latest     atomic.Pointer[liveSnapshot]
 }
@@ -76,7 +78,9 @@ type streamTiming struct {
 	retry                    func(time.Duration) time.Duration
 }
 
-// RunStream owns the client's one subscription until ctx is canceled.
+// RunStream owns the client's one subscription until cancellation or
+// explicit authentication rejection. ErrUnauthorized is terminal for this
+// client. Create a new client after credential replacement or operator restart.
 // The optional observer runs in event order, outside any lock. It must
 // return promptly and leave network delivery to a separate worker.
 func (c *Client) RunStream(ctx context.Context, observe func(StreamUpdate)) error {
@@ -95,10 +99,18 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 		return ErrStreamRunning
 	}
 	defer s.running.Store(false)
+	if s.rejected {
+		return ErrUnauthorized
+	}
 	base := time.Second
 	for ctx.Err() == nil {
 		s.generation++
 		live, err := c.session(ctx, s.generation, observe, timing)
+		// A rejected credential cannot change on this immutable client.
+		// Retrying it can count toward HA's IP ban threshold.
+		if err == ErrUnauthorized {
+			s.rejected = true
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -111,6 +123,9 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 		}
 		if observe != nil {
 			observe(update)
+		}
+		if s.rejected {
+			return ErrUnauthorized
 		}
 		select {
 		case <-ctx.Done():
