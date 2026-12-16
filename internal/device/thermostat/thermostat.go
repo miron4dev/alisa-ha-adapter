@@ -24,6 +24,7 @@ const (
 	attrLow      = "target_temp_low"
 	attrHigh     = "target_temp_high"
 	attrFeatures = "supported_features"
+	attrModes    = "hvac_modes"
 
 	// Home Assistant ClimateEntityFeature.TARGET_TEMPERATURE.
 	featureTargetTemperature = 1
@@ -105,8 +106,8 @@ func (s Snapshot) dualTarget() bool {
 	return s.State == "heat_cool" || s.present(attrLow) || s.present(attrHigh)
 }
 
-func (s Snapshot) singleTargetMode() bool {
-	return s.State == "heat" || s.State == "cool"
+func singleTargetMode(mode string) bool {
+	return mode == "heat" || mode == "cool"
 }
 
 // Request is one range capability from a Yandex action. Value and Relative
@@ -187,7 +188,7 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 	if s.State == "off" {
 		return p, ErrOff
 	}
-	if !s.singleTargetMode() {
+	if !singleTargetMode(s.State) {
 		return p, ErrMode
 	}
 	if rangeErr != nil {

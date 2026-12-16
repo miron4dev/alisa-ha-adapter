@@ -254,6 +254,7 @@ func TestPrepareErrors(t *testing.T) {
 		{"range target only", heat, fixture(t, "range_only"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"range only with numeric target", heat, with(ok, "supported_features", "386"), absolute("22"), ErrMode, "INVALID_ACTION"},
 		{"missing features", heat, with(ok, "supported_features", ""), absolute("22"), ErrMetadata, "INTERNAL_ERROR"},
+		{"no writable modes", heat, with(ok, "hvac_modes", `["off","auto"]`), absolute("22"), ErrMode, "INVALID_ACTION"},
 		{"heat_cool mode", heat, state("heat_cool"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"low target", heat, with(ok, "target_temp_low", "19"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"high target", heat, with(ok, "target_temp_high", "23"), absolute("21"), ErrMode, "INVALID_ACTION"},

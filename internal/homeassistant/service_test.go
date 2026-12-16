@@ -22,6 +22,7 @@ func planned(t *testing.T, c *Client) (thermostat.Plan, Snapshot) {
 	s := thermostat.Snapshot{Current: true, Confirmed: true, Unit: "°C", State: "heat", Attributes: map[string]json.RawMessage{
 		"min_temp": []byte("17"), "max_temp": []byte("23"), "target_temp_step": []byte("0.5"),
 		"temperature": []byte("19"), "supported_features": []byte("1"),
+		"hvac_modes": []byte(`["heat"]`),
 	}}
 	p, err := thermostat.Prepare(d, thermostat.Approval{}, s, thermostat.Request{
 		Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20.25"),

@@ -488,6 +488,7 @@ func TestStepDiagnostics(t *testing.T) {
 
 func TestPreview(t *testing.T) {
 	heat := fixture(t, "heat")
+	off := fixture(t, "off")
 	heat.Current = false // A REST observation is never a synchronized stream.
 	limits := limits("16", "24", "")
 	full := rng("16", "24", "0.5")
@@ -502,7 +503,15 @@ func TestPreview(t *testing.T) {
 		err  error
 	}{
 		{"active", heat, full, nil},
-		{"off", fixture(t, "off"), full, nil},
+		{"off", off, full, nil},
+		{"off with cooling", with(off, "hvac_modes", `["off","auto","cool"]`), full, nil},
+		{"off with auto only", with(off, "hvac_modes", `["off","auto"]`), device.Range{}, ErrMode},
+		{"empty modes", with(off, "hvac_modes", `[]`), device.Range{}, ErrMode},
+		{"missing modes", with(off, "hvac_modes", ""), device.Range{}, ErrMetadata},
+		{"null modes", with(off, "hvac_modes", "null"), device.Range{}, ErrMetadata},
+		{"malformed modes", with(off, "hvac_modes", `"heat"`), device.Range{}, ErrMetadata},
+		{"invalid mode entry", with(off, "hvac_modes", `["heat",null]`), device.Range{}, ErrMetadata},
+		{"unsupported outage", with(offline, "hvac_modes", `["heat_cool","off"]`), device.Range{}, ErrMode},
 		{"unsupported", auto, device.Range{}, ErrMode},
 		{"dual", fixture(t, "heat_cool"), device.Range{}, ErrMode},
 		{"no target", with(heat, "temperature", "null"), device.Range{}, ErrUnconfirmed},

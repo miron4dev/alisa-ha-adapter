@@ -9,7 +9,7 @@ import (
 // ThermostatSnapshot is an initial subscribe_entities event for one
 // synthetic thermostat. It also works with the Compose runner's program.
 func ThermostatSnapshot(entity string, target int) Frame {
-	return Frame{Event: json.RawMessage(fmt.Sprintf(`{"a":{%q:{"s":"heat","a":{"temperature":%d,"min_temp":5,"max_temp":25,"target_temp_step":0.5,"supported_features":1}}}}`, entity, target))}
+	return Frame{Event: json.RawMessage(fmt.Sprintf(`{"a":{%q:{"s":"heat","a":{"temperature":%d,"min_temp":5,"max_temp":25,"target_temp_step":0.5,"supported_features":1,"hvac_modes":["heat"]}}}}`, entity, target))}
 }
 
 // EntityChanges exercises B19 with one configured thermostat. The unrelated

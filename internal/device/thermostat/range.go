@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
@@ -72,7 +73,7 @@ func Preview(limits device.Limits, s Snapshot) (device.Range, error) {
 		return a.Range, ErrUnavailable
 	case s.State == "off":
 		return a.Range, nil
-	case !s.singleTargetMode():
+	case !singleTargetMode(s.State):
 		return device.Range{}, ErrMode
 	}
 	if _, ok := s.number(attrTarget); !ok {
@@ -114,6 +115,15 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	}
 	if features&featureTargetTemperature == 0 {
 		return grid{}, last, ErrMode
+	}
+	// The feature bit alone does not guarantee a mode the planner can use.
+	// Check the advertised modes even while off or previewing an outage.
+	var modes []string
+	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
+		return grid{}, last, fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
+	}
+	if !slices.ContainsFunc(modes, singleTargetMode) {
+		return grid{}, last, fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
 	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {

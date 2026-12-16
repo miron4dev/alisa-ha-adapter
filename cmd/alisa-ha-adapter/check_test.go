@@ -28,10 +28,10 @@ const (
 func responses(example string) map[string]string {
 	data := map[string]string{configPath: `{"location_name":"private-marker","unit_system":{"temperature":"°C"}}`}
 	if example == "studio" {
-		data[states+"climate.zone_7"] = `"state":"heat","attributes":{"supported_features":385,"min_temp":5,"max_temp":25,"temperature":20,"current_humidity":43}`
+		data[states+"climate.zone_7"] = `"state":"heat","attributes":{"hvac_modes":["off","heat"],"supported_features":385,"min_temp":5,"max_temp":25,"temperature":20,"current_humidity":43}`
 		data[states+"sensor.wall_probe"] = `"state":"20","attributes":{"unit_of_measurement":"°C"}`
 	} else {
-		data[heater] = `"state":"heat","attributes":{"supported_features":385,"min_temp":5,"max_temp":25,"target_temp_step":0.5,"temperature":21,"current_temperature":20.4}`
+		data[heater] = `"state":"heat","attributes":{"hvac_modes":["off","heat"],"supported_features":385,"min_temp":5,"max_temp":25,"target_temp_step":0.5,"temperature":21,"current_temperature":20.4}`
 		data[tempBackup] = `"state":"19.8","attributes":{"unit_of_measurement":"°C","device_class":"temperature"}`
 		data[humidity] = `"state":"45","attributes":{"unit_of_measurement":"%","device_class":"humidity"}`
 		data[humBackup] = data[humidity]
@@ -131,6 +131,8 @@ func TestCheck(t *testing.T) {
 		{name: "unverified fallback", path: humBackup, old: `"45","attributes":{"unit_of_measurement":"%"`, replacement: `"unavailable","attributes":{"other":"%"`, code: 1, want: []string{"humidity fallback sensor.switchbot_humidity incompatible unit"}},
 		{name: "wrong class", path: humidity, old: `"device_class":"humidity"`, replacement: `"device_class":"private-marker"`, code: 1, want: []string{"sensor.tado_humidity incompatible device class", "sensor.switchbot_humidity (selected)"}},
 		{name: "dual target", path: heater, old: "heat", replacement: "heat_cool", code: 1, want: []string{"dual-target or unsupported operation", "current_temperature (selected)"}},
+		{name: "off with auto only", path: heater, old: `"state":"heat","attributes":{"hvac_modes":["off","heat"]`, replacement: `"state":"off","attributes":{"hvac_modes":["off","auto"]`,
+			code: 1, want: []string{"living-heat target", "hvac_modes must include heat or cool", "current_temperature (selected)"}},
 		{name: "missing step", path: heater, old: "target_temp_step", replacement: "other", code: 1, want: []string{"target_temp_step is missing"}},
 		{name: "excessive precision", path: heater, old: `"min_temp":5`, replacement: `"min_temp":5.` + strings.Repeat("3", 256),
 			code: 1, want: []string{"living-heat target", "min_temp", "current_temperature (selected)"}},

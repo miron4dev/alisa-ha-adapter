@@ -153,7 +153,7 @@ func (m mock) prepareCheck() error {
 	for path, body := range map[string]string{
 		"/api/config": `{"unit_system":{"temperature":"°C"}}`,
 		"/api/states/" + zone: `{"entity_id":"climate.zone_7","state":"heat","attributes":{
-			"supported_features":385,"temperature":20,"target_temp_step":0.5,"min_temp":18,"max_temp":22}}`,
+			"hvac_modes":["off","heat"],"supported_features":385,"temperature":20,"target_temp_step":0.5,"min_temp":18,"max_temp":22}}`,
 	} {
 		mapping := fmt.Sprintf(`{"request":{"method":"GET","url":%q,"headers":{"Authorization":{"equalTo":%q}}},
 			"response":{"status":200,"jsonBody":%s}}`, path, "Bearer "+string(token), body)
