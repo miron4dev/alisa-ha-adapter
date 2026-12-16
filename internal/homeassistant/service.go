@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -19,6 +20,8 @@ import (
 // as an update to the live snapshot.
 type ServiceResult struct {
 	Changed *climate.Entity
+	// A failure after handoff can leave the actual target unknown.
+	uncertain bool
 }
 
 // SetTemperature submits one planned write. Pass the snapshot used to plan
@@ -38,21 +41,21 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 	var changes []state
-	guard := &writeGuard{c, basis, write.EntityID}
+	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID}
 	if err := c.request(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes, guard); err != nil {
-		return ServiceResult{}, err
+		return ServiceResult{uncertain: guard.handedOff.Load() && !guard.rejected}, err
 	}
 	if changes == nil {
-		return ServiceResult{}, ErrResponse
+		return ServiceResult{uncertain: true}, ErrResponse
 	}
 	var result ServiceResult
 	for _, s := range changes {
 		if !s.valid() {
-			return ServiceResult{}, ErrResponse
+			return ServiceResult{uncertain: true}, ErrResponse
 		}
 		if s.EntityID == write.EntityID {
 			if result.Changed != nil {
-				return ServiceResult{}, ErrResponse
+				return ServiceResult{uncertain: true}, ErrResponse
 			}
 			e := s.entity()
 			result.Changed = &e
@@ -62,9 +65,11 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 }
 
 type writeGuard struct {
-	client *Client
-	basis  Snapshot
-	entity string
+	client    *Client
+	basis     Snapshot
+	entity    string
+	handedOff atomic.Bool
+	rejected  bool
 }
 
 // Each POST uses a fresh connection. Wrap the verified TLS connection so
@@ -116,7 +121,13 @@ func (conn *serviceConn) Write(data []byte) (int, error) {
 	if !g.client.Current(g.basis, g.entity) {
 		return 0, thermostat.ErrUnavailable
 	}
-	// The transport owns the request once its first bytes are handed off.
+	// Mark the handoff before the last cancellation check. If Do returns
+	// while this goroutine is still running, either the outcome is uncertain
+	// or cancellation prevents these bytes from reaching HA.
+	g.handedOff.Store(true)
+	if err := conn.ctx.Err(); err != nil {
+		return 0, err
+	}
 	conn.guard = nil
 	return conn.Conn.Write(data)
 }

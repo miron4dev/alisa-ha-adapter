@@ -75,9 +75,13 @@ Run `go test -race ./internal/device/...` to compare both examples against the g
 
 Each HA REST request opens a fresh TLS connection. This adds a handshake per call and prevents Go’s HTTP transport from logging unsolicited data on idle connections.
 
-Start one `WithBudget` context per batch and pass it to every HA call, including readback. The deadline is the earlier of the caller's deadline and 1.5 seconds. A successful POST with no matching change still needs confirmation. Keep service results separate from the live snapshot.
+Start one `WithBudget` context per batch and pass it to every HA call, including readback. The deadline is the earlier of the caller's deadline and 1.5 seconds.
 
-Pass the snapshot used for planning to `SetTemperature`. The client checks freshness before dialing and again at the first HTTP write after TLS setup. The first write and snapshot publication share a lock. A change to another entity leaves this observation valid. A replacement, removal or disconnect invalidates it, even if the thermostat later returns to the same target. A request already handed off may still complete.
+For each authorized thermostat action, serialize planning and execution per device. Use `Client.Thermostat` with the current snapshot, bound entity and verified installation unit as input to `thermostat.Prepare`. Pass the same snapshot and approved plan to `Client.ExecuteTemperature`. Admission, authorization and duplicate suppression belong to the dispatcher.
+
+`ExecuteTemperature` rechecks the plan and skips satisfied targets. The underlying `SetTemperature` checks freshness before dialing and again at the first HTTP write after TLS setup. The first write and snapshot publication share a lock. A change to another entity leaves the plan valid. Replacement, removal or disconnect invalidates it. A request already handed off may still complete.
+
+After HA accepts the POST, a matching service change, a fresh stream target or one targeted GET can confirm the result. A newer stream target wins over REST. Only a nil error means success. On `Uncertain`, never retry automatically. Relative commands stay blocked until HA reports a fresh target. A room reading alone cannot clear uncertainty. REST evidence informs subsequent plans without changing the live snapshot or generating callbacks. Late stream changes still reach the observer.
 
 ## Home Assistant state stream
 

@@ -33,35 +33,49 @@ type stream struct {
 	generation int64
 	dispatch   sync.RWMutex
 	latest     atomic.Pointer[liveSnapshot]
+	targets    sync.Map // entity ID -> targetResult, scoped to one target observation
 }
 
 // Order every publication and invalidation against the first HTTP write.
 // Snapshot readers remain independent of requests in flight.
 func (s *stream) publish(next *liveSnapshot) {
 	s.dispatch.Lock()
-	s.latest.Store(next)
+	if next != nil {
+		next.replaced = make(chan struct{})
+	}
+	if old := s.latest.Swap(next); old != nil {
+		close(old.replaced)
+	}
 	s.dispatch.Unlock()
 }
 
 type liveSnapshot struct {
 	Snapshot
-	done <-chan struct{}
+	done     <-chan struct{}
+	replaced chan struct{}
 }
 
 // Snapshot returns the latest complete event, or the zero value until
 // subscribed and whenever the stream loses synchronization.
 func (c *Client) Snapshot() Snapshot {
+	if latest := c.live(); latest != nil {
+		return latest.Snapshot
+	}
+	return Snapshot{}
+}
+
+func (c *Client) live() *liveSnapshot {
 	latest := c.stream.latest.Load()
 	if latest == nil {
-		return Snapshot{}
+		return nil
 	}
 	// Cancellation and heartbeat expiry invalidate the observation even
 	// while an observer is still processing the last published update.
 	select {
 	case <-latest.done:
-		return Snapshot{}
+		return nil
 	default:
-		return latest.Snapshot
+		return latest
 	}
 }
 
@@ -175,7 +189,7 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 			return previous != nil, context.Cause(ctx)
 		}
 		if next != previous {
-			c.stream.publish(&liveSnapshot{*next, ctx.Done()})
+			c.stream.publish(&liveSnapshot{Snapshot: *next, done: ctx.Done()})
 			previous = next
 			if observe != nil {
 				observe(StreamUpdate{At: time.Now(), Snapshot: *next, Devices: devices})

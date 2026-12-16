@@ -148,6 +148,9 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		return ErrTransport
 	}
 	defer resp.Body.Close()
+	if guard != nil && resp.StatusCode >= 300 && resp.StatusCode < 500 {
+		guard.rejected = true
+	}
 	if err := statusError(method, resp.StatusCode); err != nil {
 		return err
 	}
