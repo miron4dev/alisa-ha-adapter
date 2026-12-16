@@ -293,3 +293,122 @@ func TestStreamRestrictionRequiresVerifiedGeneration(t *testing.T) {
 		t.Fatalf("lost verified limits after reconnect: %+v", saved)
 	}
 }
+
+// reconnected approves a 23°C maximum on the first subscription, then
+// replaces it with a second one that reports the heater as given.
+func reconnected(t *testing.T, c *Client, entity string) (thermostat.Approval, Snapshot) {
+	t.Helper()
+	p, basis := planned(t, c)
+	if _, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); err != nil {
+		t.Fatal(err)
+	}
+	saved, ok := c.ThermostatApproval("heater")
+	if !ok || saved.Range.Max != "23" {
+		t.Fatal(saved)
+	}
+	c.stream.publish(nil)
+	fresh, _, err := apply(c.registry, nil, basis.Generation()+1, []byte(`{"a":{"climate.heater":{`+entity+`}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(&liveSnapshot{Snapshot: *fresh})
+	return saved, *fresh
+}
+
+func publishChange(t *testing.T, c *Client, patch string) Snapshot {
+	t.Helper()
+	before := c.Snapshot()
+	next, _, err := apply(c.registry, &before, before.Generation(), []byte(`{"c":{"climate.heater":{"+":`+patch+`}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(&liveSnapshot{Snapshot: *next})
+	return *next
+}
+
+// Command eligibility is independent of the installation unit and the range.
+// A rejected command still verifies the unit for its subscription, so a later
+// stream restriction survives the report that lifts it again.
+func TestRejectedCommandVerifiesUnit(t *testing.T) {
+	const limits = `"min_temp":17,"max_temp":23,"target_temp_step":0.5,"hvac_modes":["heat"]`
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("20")}
+	invalid := absolute
+	invalid.Value = []byte(`"20"`)
+	for _, tc := range []struct {
+		name, entity string
+		request      thermostat.Request
+		err          error
+	}{
+		{"thermostat off", `"s":"off","a":{` + limits + `,"supported_features":1}`, absolute, thermostat.ErrOff},
+		{"unsupported feature", `"s":"heat","a":{` + limits + `,"supported_features":0,"temperature":19}`, absolute, thermostat.ErrMode},
+		{"invalid request", `"s":"heat","a":{` + limits + `,"supported_features":1,"temperature":19}`, invalid, thermostat.ErrInvalidValue},
+		{"unavailable device", `"s":"unavailable","a":{` + limits + `,"supported_features":1}`, absolute, thermostat.ErrUnavailable},
+		{"successful planning", `"s":"heat","a":{` + limits + `,"supported_features":1,"temperature":19}`, absolute, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" {
+					t.Error("unexpected GET")
+				}
+				if posts.Add(1) == 1 {
+					io.WriteString(w, "["+matching+"]")
+					return
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil || string(data) != `{"entity_id":"climate.heater","temperature":21}` {
+					t.Errorf("unsafe dispatch: %s (%v)", data, err)
+				}
+				io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21}}]`)
+			})
+			saved, fresh := reconnected(t, c, tc.entity)
+			plan, err := c.PrepareTemperature(t.Context(), "heater", saved, fresh, "°C", tc.request)
+			if err != tc.err || plan.Approval != saved {
+				t.Fatalf("planning after reconnect: %+v, %v", plan, err)
+			}
+			publishChange(t, c, `{"a":{"max_temp":21}}`)
+			heat := publishChange(t, c, `{"s":"heat","a":{"max_temp":23,"supported_features":1,"temperature":18}}`)
+			if retained, ok := c.ThermostatApproval("heater"); !ok || retained.Range.Max != "21" {
+				t.Errorf("lost stream restriction after a rejected command: %+v", retained)
+			}
+			saved, _ = c.ThermostatApproval("heater")
+			request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
+			next, err := c.PrepareTemperature(t.Context(), "heater", saved, heat, "°C", request)
+			if err != nil || next.Target != "21" {
+				t.Errorf("target after the maximum was restored: %q, %v", next.Target, err)
+			}
+			if _, err := c.ExecuteTemperature(t.Context(), "heater", next, heat); err != nil || posts.Load() != 2 {
+				t.Fatal(err, posts.Load())
+			}
+		})
+	}
+}
+
+// A rejected command never retains malformed metadata or limits reported
+// under an unverified installation unit.
+func TestRejectedCommandValidatesRestrictions(t *testing.T) {
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("20")}
+	for _, tc := range []struct{ name, unit, max, want string }{
+		{"malformed maximum", "°C", `"21"`, "20"},
+		{"unverified unit", "°F", "21", "23"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, "["+matching+"]")
+			})
+			entity := `"s":"off","a":{"min_temp":17,"max_temp":` + tc.max + `,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1}`
+			saved, fresh := reconnected(t, c, entity)
+			plan, err := c.PrepareTemperature(t.Context(), "heater", saved, fresh, tc.unit, absolute)
+			if err != thermostat.ErrOff || plan.Approval != saved {
+				t.Fatalf("rejected command changed the approval: %+v, %v", plan, err)
+			}
+			if retained, _ := c.ThermostatApproval("heater"); retained != saved {
+				t.Fatalf("retained invalid limits: %+v", retained)
+			}
+			publishChange(t, c, `{"a":{"max_temp":20}}`)
+			if retained, _ := c.ThermostatApproval("heater"); retained.Range.Max != tc.want {
+				t.Errorf("stream restriction: %+v", retained)
+			}
+		})
+	}
+}

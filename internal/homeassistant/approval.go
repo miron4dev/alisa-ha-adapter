@@ -13,7 +13,7 @@ import (
 type approvalSlot struct {
 	sync.Mutex
 	value    thermostat.Approval
-	verified int64 // subscription whose Celsius unit was verified during planning
+	verified int64 // latest subscription with a verified Celsius installation unit
 }
 
 func (s *approvalSlot) current() thermostat.Approval {
@@ -23,18 +23,22 @@ func (s *approvalSlot) current() thermostat.Approval {
 }
 
 func (s *approvalSlot) retain(a thermostat.Approval) (thermostat.Approval, error) {
-	return s.retainFor(a, 0)
-}
-
-func (s *approvalSlot) retainFor(a thermostat.Approval, generation int64) (thermostat.Approval, error) {
 	s.Lock()
 	defer s.Unlock()
 	narrowed, err := s.value.Restrict(a)
 	if err == nil {
 		s.value = narrowed
-		s.verified = max(s.verified, generation)
 	}
 	return s.value, err
+}
+
+// verify applies later stream restrictions on this subscription. The unit
+// belongs to the installation, so neither command eligibility nor the
+// approval affects it.
+func (s *approvalSlot) verify(generation int64) {
+	s.Lock()
+	defer s.Unlock()
+	s.verified = max(s.verified, generation)
 }
 
 func celsiusView(e *climate.Entity) thermostat.Snapshot {

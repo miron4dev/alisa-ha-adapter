@@ -74,7 +74,9 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 	if err := plan.Recheck(d, s); err != nil {
 		return Rejected, err
 	}
-	if retained, err := c.stream.approvals[entity].retainFor(plan.Approval, basis.generation); err != nil || retained != plan.Approval {
+	slot := c.stream.approvals[entity]
+	slot.verify(basis.generation)
+	if retained, err := slot.retain(plan.Approval); err != nil || retained != plan.Approval {
 		return Rejected, thermostat.ErrUnconfirmed
 	}
 	if plan.NoOp() {
@@ -94,7 +96,7 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 		// Record the returned limits before any live-state or deadline
 		// check can discard the service response.
 		if result.Changed != nil {
-			c.stream.approvals[entity].retainHardware(basis.generation, restObservation(s, result.Changed))
+			slot.retainHardware(basis.generation, restObservation(s, result.Changed))
 		}
 		outcome, err = c.confirm(ctx, basis, entity, plan, result.Changed, w)
 	} else if !result.uncertain {

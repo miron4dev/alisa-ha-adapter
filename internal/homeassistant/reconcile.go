@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
@@ -11,23 +12,33 @@ import (
 // When earlier writes leave the target ambiguous, reconcile with at most
 // one targeted GET before planning a delta or acknowledging a no-op. Use
 // the same batch WithBudget context and per-device guard for execution.
+// A rejected request still verifies a Celsius unit for the snapshot's
+// subscription and retains the valid range it observed.
 func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last thermostat.Approval, basis Snapshot, unit string, request thermostat.Request) (thermostat.Plan, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
 		return thermostat.Plan{}, err
 	}
-	entity, _, _ := d.Thermostat()
+	entity, _, ok := d.Thermostat()
+	slot := c.stream.approvals[entity]
+	// Verify before planning so that a restriction published meanwhile is
+	// either in this view or makes the plan stale.
+	if ok && unit == device.Temperature.Unit().HA {
+		slot.verify(basis.generation)
+	}
 	live := c.Thermostat(basis, entity, unit)
 	plan, err := thermostat.Prepare(d, last, live, request)
-	if !live.Current || err != nil && err != thermostat.ErrUnconfirmed {
+	if !live.Current {
 		return plan, err
 	}
 
-	// The range and installation unit are valid even if the target is
-	// unconfirmed. Track stream restrictions while a read is in flight.
-	slot := c.stream.approvals[entity]
-	retained, saveErr := slot.retainFor(plan.Approval, basis.generation)
+	// Eligibility, the range and the target are independent. Keep every
+	// valid restriction, and track the stream while a read is in flight.
+	retained, saveErr := slot.retain(plan.Approval)
 	rejected := thermostat.Plan{Approval: retained}
+	if err != nil && err != thermostat.ErrUnconfirmed {
+		return rejected, err
+	}
 	if saveErr != nil {
 		return rejected, saveErr
 	}
