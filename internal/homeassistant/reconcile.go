@@ -62,10 +62,11 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	if !c.Current(basis, entity) || h != t.byEntity[entity] || h.latest != prior || h.active != nil {
 		return rejected, thermostat.ErrUnavailable
 	}
-	// Only the planning view can bridge stream lag. Never publish REST data.
-	h.latest = nil
-	if !live.ReportsTarget(target) {
-		h.latest = &targetWrite{target: target, confirmed: true}
+	// The stream value may predate every outstanding write, even if it
+	// equals this GET. Only a subsequent explicit report can show progress.
+	h.latest = &targetWrite{
+		target: target, confirmed: true,
+		overlap: prior.overlap, mayRepeat: prior.mayRepeat,
 	}
 	return plan, nil
 }

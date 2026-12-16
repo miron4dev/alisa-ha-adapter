@@ -195,3 +195,44 @@ func TestBoundedReconciliation(t *testing.T) {
 		})
 	}
 }
+
+func TestReconciliationBeforeDelayedReport(t *testing.T) {
+	const nineteen = `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":19}}`
+	var calls atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			io.WriteString(w, "["+matching+"]")
+		case 2:
+			w.WriteHeader(504)
+		case 3, 4:
+			if r.Method != "GET" || r.RequestURI != "/api/states/climate.heater" {
+				t.Error("unexpected write or read")
+			}
+			io.WriteString(w, nineteen)
+		default:
+			t.Error("unexpected request")
+		}
+	})
+	p, basis := planned(t, c)
+	if _, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); err != nil {
+		t.Fatal(err)
+	}
+	back := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("19")}
+	q, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, basis, "°C", back)
+	if err != nil || q.NoOp() {
+		t.Fatal(q, err)
+	}
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", q, basis); got != Uncertain || err != ErrStatus {
+		t.Fatal(got, err)
+	}
+	for i := range 2 {
+		if i == 1 {
+			publishTarget(t, c, "20.5")
+		}
+		next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, c.Snapshot(), "°C", delta)
+		if err != nil || next.Target != "20" || calls.Load() != int32(3+i) {
+			t.Fatalf("step %d: target %q, error %v, requests %d", i, next.Target, err, calls.Load())
+		}
+	}
+}
