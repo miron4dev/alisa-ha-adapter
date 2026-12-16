@@ -105,6 +105,10 @@ func (s Snapshot) dualTarget() bool {
 	return s.State == "heat_cool" || s.present(attrLow) || s.present(attrHigh)
 }
 
+func (s Snapshot) singleTargetMode() bool {
+	return s.State == "heat" || s.State == "cool"
+}
+
 // Request is one range capability from a Yandex action. Value and Relative
 // keep their raw JSON so that wrong types map to INVALID_VALUE.
 type Request struct {
@@ -167,7 +171,7 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 	if !ok {
 		return Plan{}, device.ErrInvalidAction
 	}
-	g, approval, rangeErr := evaluate(limits, last, s)
+	g, approval, rangeErr := evaluate(limits, last, s, runtimeRange)
 	p := Plan{Approval: approval}
 	action, err := d.Resolve(r.Capability, r.Instance)
 	if err != nil {
@@ -183,7 +187,7 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 	if s.State == "off" {
 		return p, ErrOff
 	}
-	if s.State != "heat" && s.State != "cool" {
+	if !s.singleTargetMode() {
 		return p, ErrMode
 	}
 	if rangeErr != nil {

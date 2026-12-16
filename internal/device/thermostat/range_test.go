@@ -439,3 +439,39 @@ func TestDecimal(t *testing.T) {
 		}
 	}
 }
+
+func TestPreview(t *testing.T) {
+	heat := fixture(t, "heat")
+	heat.Current = false // A REST observation is never a synchronized stream.
+	limits := limits("16", "24", "")
+	full := rng("16", "24", "0.5")
+	offline := with(heat, "min_temp", "17", "max_temp", "23", "temperature", "")
+	offline.State = "unavailable"
+	auto := heat
+	auto.State = "auto"
+	for _, tc := range []struct {
+		name string
+		s    Snapshot
+		want device.Range
+		err  error
+	}{
+		{"active", heat, full, nil},
+		{"off", fixture(t, "off"), full, nil},
+		{"unsupported", auto, device.Range{}, ErrMode},
+		{"dual", fixture(t, "heat_cool"), device.Range{}, ErrMode},
+		{"no target", with(heat, "temperature", "null"), device.Range{}, ErrUnconfirmed},
+		{"verified outage", offline, rng("17", "23", "0.5"), ErrUnavailable},
+		{"unverified outage", fixture(t, "unavailable"), device.Range{}, ErrMetadata},
+		{"missing support", with(offline, "supported_features", ""), device.Range{}, ErrMetadata},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Preview(limits, tc.s)
+			if got != tc.want || !errors.Is(err, tc.err) {
+				t.Fatalf("preview = %v, %v, want %v, %v", got, err, tc.want, tc.err)
+			}
+		})
+	}
+	if a, err := Evaluate(limits, Approval{}, offline); err != ErrUnavailable || a != (Approval{}) {
+		t.Fatalf("offline runtime approval = %v, %v", a, err)
+	}
+}

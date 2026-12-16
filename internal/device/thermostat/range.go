@@ -49,11 +49,42 @@ type Approval struct {
 // still applies: last when it was approved under the same limits, otherwise
 // the zero Approval, which has no descriptor.
 func Evaluate(limits device.Limits, last Approval, s Snapshot) (Approval, error) {
-	_, a, err := evaluate(limits, last, s)
+	_, a, err := evaluate(limits, last, s, runtimeRange)
 	return a, err
 }
 
-func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, error) {
+// Preview checks a fresh REST observation against the proposed configuration.
+// It returns no approval or write. ErrUnavailable with a range means that
+// the hardware metadata could be verified despite a temporary outage.
+func Preview(limits device.Limits, s Snapshot) (device.Range, error) {
+	_, a, err := evaluate(limits, Approval{}, s, previewRange)
+	if err != nil {
+		return device.Range{}, err
+	}
+	switch {
+	case s.State == "":
+		return device.Range{}, fmt.Errorf("%w: missing HVAC state", ErrMetadata)
+	case !available(s.State):
+		return a.Range, ErrUnavailable
+	case s.State == "off":
+		return a.Range, nil
+	case !s.singleTargetMode():
+		return device.Range{}, ErrMode
+	}
+	if _, ok := s.number(attrTarget); !ok {
+		return device.Range{}, ErrUnconfirmed
+	}
+	return a.Range, nil
+}
+
+type rangePurpose int
+
+const (
+	runtimeRange rangePurpose = iota
+	previewRange
+)
+
+func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurpose) (grid, Approval, error) {
 	lo, hi, override, err := parseLimits(limits)
 	if err != nil {
 		return grid{}, last, err
@@ -65,7 +96,7 @@ func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, 
 	if prev.step == nil {
 		last = Approval{}
 	}
-	if !s.Current || !available(s.State) {
+	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
 		return grid{}, last, ErrUnavailable
 	}
 	if s.dualTarget() {
