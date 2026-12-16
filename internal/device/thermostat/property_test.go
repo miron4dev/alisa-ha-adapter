@@ -128,8 +128,16 @@ func (sc scenario) check() (planned bool, err error) {
 	second := sc.snapshot(sc.NMin, sc.NMax, nextStep, sc.Target)
 	b, err := Evaluate(limits, a, second)
 	if err != nil {
-		if !errors.Is(err, ErrMetadata) || b != a {
-			return true, fmt.Errorf("failed update %v, %w", b, err)
+		// Even a rejected update must preserve the intersection on the
+		// previous grid whenever at least two setpoints remain.
+		want := a
+		lo := maxRat(rat(a.Range.Min), big.NewRat(int64(sc.NMin), 100))
+		hi := minRat(rat(a.Range.Max), big.NewRat(int64(sc.NMax), 100))
+		if g, ok := align(lo, hi, rat(a.Range.Precision)); ok {
+			want.Range.Min, want.Range.Max = decimal(g.min), decimal(g.max)
+		}
+		if !errors.Is(err, ErrMetadata) || b != want {
+			return true, fmt.Errorf("failed update retained %v, want %v: %w", b, want, err)
 		}
 		return true, nil
 	}

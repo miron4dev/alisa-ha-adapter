@@ -137,6 +137,8 @@ func TestRejectedEvidenceRetainsLimits(t *testing.T) {
 		{"off during readback", "readback", off, "", "21"},
 		{"off during reconciliation", "reconciliation", off, "", "21"},
 		{"off on stream", "POST", "", `"s":"off","a":{"max_temp":21}`, "21"},
+		{"incompatible step on stream", "POST", "", `"a":{"max_temp":21,"target_temp_step":0.3}`, "21"},
+		{"incompatible step on POST", "POST", `"state":"heat","attributes":{"max_temp":21,"temperature":20.5,"target_temp_step":0.3}`, "", "21"},
 		{"unadvertised mode", "POST", `"state":"cool","attributes":{"max_temp":21,"temperature":20.5}`, "", "21"},
 		{"feature removed during POST", "POST", noFeature, "", "21"},
 		{"feature removed during GET", "readback", noFeature, "", "21"},
@@ -220,7 +222,7 @@ func TestRejectedEvidenceRetainsLimits(t *testing.T) {
 			// Restore single-target heating with the wider range. Start below
 			// every expected maximum so the next command must send a POST.
 			before := c.Snapshot()
-			heat, _, err := apply(c.registry, &before, before.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"heat","a":{"temperature":18,"supported_features":1,"target_temp_low":null,"max_temp":23}}}}}`))
+			heat, _, err := apply(c.registry, &before, before.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"heat","a":{"temperature":18,"supported_features":1,"target_temp_low":null,"max_temp":23,"target_temp_step":0.5}}}}}`))
 			if err != nil {
 				t.Fatal(err)
 			}

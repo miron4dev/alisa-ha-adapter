@@ -91,12 +91,7 @@ func (a Approval) RestrictHardware(s Snapshot) (Approval, error) {
 	if err != nil {
 		return a, err
 	}
-	minimum, maximum, step, err := s.hardware(override)
-	if err != nil {
-		return a, err
-	}
-	// prev is already inside the configured bounds.
-	_, narrowed, err := effectiveRange(a.Limits, a, grid{minimum, maximum, step}, prev)
+	_, narrowed, err := s.applyHardware(a.Limits, a, prev, lo, hi, override)
 	return narrowed, err
 }
 
@@ -160,11 +155,29 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 		}
 		return grid{}, last, err
 	}
-	hlo, hhi, step, err := s.hardware(override)
+	return s.applyHardware(limits, last, prev, lo, hi, override)
+}
+
+func (s Snapshot) applyHardware(limits device.Limits, last Approval, prev grid, lo, hi, override *big.Rat) (grid, Approval, error) {
+	hlo, hhi, err := s.hardwareBounds()
 	if err != nil {
 		return grid{}, last, err
 	}
-	return effectiveRange(limits, last, grid{maxRat(lo, hlo), minRat(hi, hhi), step}, prev)
+	lo, hi = maxRat(lo, hlo), minRat(hi, hhi)
+	step, err := s.hardwareStep(override)
+	if err == nil {
+		g, a, rangeErr := effectiveRange(limits, last, grid{lo, hi, step}, prev)
+		if rangeErr == nil {
+			return g, a, nil
+		}
+		err = rangeErr
+	}
+	// A grid error blocks the write, but valid Celsius bounds still
+	// restrict an existing approval on its last usable grid.
+	if prev.step != nil {
+		_, last, _ = effectiveRange(limits, last, grid{lo, hi, prev.step}, prev)
+	}
+	return grid{}, last, err
 }
 
 func (s Snapshot) checkSupport(purpose rangePurpose) error {
@@ -309,38 +322,41 @@ func parseLimits(l device.Limits) (lo, hi, step *big.Rat, err error) {
 	return lo, hi, step, nil
 }
 
-// hardware returns HA's limits and the grid step.
-func (s Snapshot) hardware(override *big.Rat) (lo, hi, step *big.Rat, err error) {
+func (s Snapshot) hardwareBounds() (lo, hi *big.Rat, err error) {
 	if s.Unit != device.Temperature.Unit().HA {
-		return nil, nil, nil, fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
+		return nil, nil, fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
 	}
 	if raw, present := s.Attributes["temperature_unit"]; present {
 		var unit string
 		if json.Unmarshal(raw, &unit) != nil || unit != s.Unit {
-			return nil, nil, nil, fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
+			return nil, nil, fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
 		}
 	}
 	lo, okLo := s.number(attrMinTemp)
 	hi, okHi := s.number(attrMaxTemp)
 	if !okLo || !okHi {
-		return nil, nil, nil, fmt.Errorf("%w: %s and %s must be numbers", ErrMetadata, attrMinTemp, attrMaxTemp)
+		return nil, nil, fmt.Errorf("%w: %s and %s must be numbers", ErrMetadata, attrMinTemp, attrMaxTemp)
 	}
-	step = override
+	return lo, hi, nil
+}
+
+func (s Snapshot) hardwareStep(override *big.Rat) (*big.Rat, error) {
+	step := override
 	if s.present(attrStep) {
 		ha, ok := s.number(attrStep)
 		switch {
 		case !ok || ha.Sign() <= 0:
-			return nil, nil, nil, fmt.Errorf("%w: %s must be a positive number", ErrMetadata, attrStep)
+			return nil, fmt.Errorf("%w: %s must be a positive number", ErrMetadata, attrStep)
 		case override == nil:
 			step = ha
 		case !multiple(override, ha):
-			return nil, nil, nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
+			return nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
 		}
 	}
 	if step == nil {
-		return nil, nil, nil, fmt.Errorf("%w: %s is missing and no device-verified step is configured", ErrMetadata, attrStep)
+		return nil, fmt.Errorf("%w: %s is missing and no device-verified step is configured", ErrMetadata, attrStep)
 	}
-	return lo, hi, step, nil
+	return step, nil
 }
 
 // grid is a validated effective range: every multiple of step from min to

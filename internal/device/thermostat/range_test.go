@@ -594,6 +594,29 @@ func TestRetainedAndPersistedApprovals(t *testing.T) {
 	}
 }
 
+func TestIncompatibleStepKeepsBounds(t *testing.T) {
+	for _, override := range []string{"", "0.5"} {
+		l := limits("16", "24", override)
+		last := Approval{l, rng("17", "23", "0.5")}
+		want := Approval{l, rng("18", "21", "0.5")}
+		heat := fixture(t, "heat")
+		narrow := with(heat, "min_temp", "17.8", "max_temp", "21.2", "target_temp_step", "0.3")
+		got, err := Evaluate(l, last, narrow)
+		if !errors.Is(err, ErrMetadata) || got != want {
+			t.Errorf("override %q: retained %+v, error %v", override, got, err)
+		}
+		if a, err := last.RestrictHardware(narrow); !errors.Is(err, ErrMetadata) || a != want {
+			t.Errorf("hardware restriction: %+v, error %v", a, err)
+		}
+		if restored, err := Evaluate(l, got, heat); err != nil || restored != want {
+			t.Errorf("after recovery: %+v, error %v", restored, err)
+		}
+		if a, err := Evaluate(l, last, with(narrow, "temperature_unit", `"°F"`)); !errors.Is(err, ErrMetadata) || a != last {
+			t.Errorf("used conflicting units: %+v, error %v", a, err)
+		}
+	}
+}
+
 func TestRestrictHardware(t *testing.T) {
 	prior := Approval{limits("16", "24", ""), rng("17", "23", "0.5")}
 	off := with(fixture(t, "off"), "max_temp", "21", "target_temp_step", "1")
