@@ -3,6 +3,7 @@ package homeassistant
 import (
 	"context"
 	"encoding/json"
+	"maps"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
@@ -95,6 +96,25 @@ func reports(e *climate.Entity, target json.Number) bool {
 	return e != nil && (thermostat.Snapshot{State: e.State, Attributes: e.Attributes}).ReportsTarget(target)
 }
 
+// HA may omit metadata in a service result or readback. Only fill omissions
+// from the live snapshot. An explicit contradiction invalidates the evidence.
+func restObservation(live thermostat.Snapshot, e *climate.Entity) (thermostat.Snapshot, error) {
+	if e.State != live.State {
+		return thermostat.Snapshot{}, thermostat.ErrMode
+	}
+	live.Attributes = maps.Clone(live.Attributes)
+	maps.Copy(live.Attributes, e.Attributes)
+	return live, nil
+}
+
+func checkEvidence(plan thermostat.Plan, live thermostat.Snapshot, e *climate.Entity) error {
+	observed, err := restObservation(live, e)
+	if err != nil {
+		return err
+	}
+	return plan.CheckTarget(observed)
+}
+
 // Prefer a newer target observation over either REST response. A matching
 // stream event can finish the action even if the single GET is stalled.
 func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, plan thermostat.Plan, changed *climate.Entity, w *targetWrite) (Confirmation, error) {
@@ -119,10 +139,16 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 		if current.State != basis.entities[entity].State {
 			return Uncertain, thermostat.ErrUnavailable
 		}
-		if err := plan.CheckTarget(thermostat.Snapshot{
+		view := thermostat.Snapshot{
 			Current: true, Unit: device.Temperature.Unit().HA, State: current.State, Attributes: current.Attributes,
-		}); err != nil {
+		}
+		if err := plan.CheckTarget(view); err != nil {
 			return Uncertain, err
+		}
+		if changed != nil {
+			if err := checkEvidence(plan, view, changed); err != nil {
+				return Uncertain, err
+			}
 		}
 		if !c.Current(live.Snapshot, entity) || ctx.Err() != nil {
 			continue
@@ -159,8 +185,14 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 			if readErr != nil {
 				return Uncertain, readErr
 			}
+			if err := checkEvidence(plan, view, &read); err != nil {
+				return Uncertain, err
+			}
 			if !reports(&read, target) {
 				return Uncertain, thermostat.ErrUnconfirmed
+			}
+			if !c.Current(live.Snapshot, entity) || ctx.Err() != nil {
+				continue
 			}
 			return Readback, nil
 		}
