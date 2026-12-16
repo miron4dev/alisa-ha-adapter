@@ -77,6 +77,9 @@ type writeGuard struct {
 }
 
 func (g *writeGuard) permitted(current thermostat.Approval) bool {
+	if g.client.stream.targets.needsRead(g.entity) {
+		return false
+	}
 	a, err := g.approval.Restrict(current)
 	return err == nil && a == g.approval
 }

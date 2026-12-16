@@ -93,6 +93,60 @@ func TestContradictoryREST(t *testing.T) {
 	}
 }
 
+func TestStreamMatchBeforeContradictoryPOST(t *testing.T) {
+	for name, denied := range map[string]string{
+		"off":      `{"entity_id":"climate.heater","state":"off","attributes":{"temperature":20.5}}`,
+		"features": `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20.5,"supported_features":0}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts, reads atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "POST" && posts.Add(1) == 1:
+					io.WriteString(w, "["+denied+"]")
+				case r.Method == "GET" && r.RequestURI == "/api/states/climate.heater":
+					switch reads.Add(1) {
+					case 1:
+						io.WriteString(w, denied)
+					case 2:
+						io.WriteString(w, matching) // target alone cannot restore eligibility
+					default:
+						io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":19,"supported_features":1,"hvac_modes":["heat"],"min_temp":17,"max_temp":23,"target_temp_step":0.5}}`)
+					}
+				default:
+					t.Error("unexpected request")
+				}
+			})
+			p, basis := planned(t, c)
+			// Publish only the target before the client sees the contradictory mode or features.
+			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+				GotFirstResponseByte: func() { publishTarget(t, c, "20.5") },
+			})
+			if got, err := c.ExecuteTemperature(ctx, "heater", p, basis); got != Uncertain || err != thermostat.ErrMode {
+				t.Fatal(got, err)
+			}
+			current := c.Snapshot()
+			next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, current, "°C", delta)
+			if err != thermostat.ErrMode || next.Write != nil || reads.Load() != 1 {
+				t.Fatalf("unsafe plan: %+v, error %v, reads %d", next, err, reads.Load())
+			}
+			publishTarget(t, c, "21")
+			current = c.Snapshot()
+			if _, err := c.SetTemperature(t.Context(), "heater", p, current); err != thermostat.ErrUnconfirmed {
+				t.Fatal("transport accepted an unresolved conflict", err)
+			}
+			next, err = c.PrepareTemperature(t.Context(), "heater", next.Approval, current, "°C", delta)
+			if err == nil || next.Write != nil || reads.Load() != 2 {
+				t.Fatalf("partial recovery: %+v, error %v, reads %d", next, err, reads.Load())
+			}
+			next, err = c.PrepareTemperature(t.Context(), "heater", next.Approval, current, "°C", delta)
+			if err != nil || next.Target != "20" || next.Write == nil || reads.Load() != 3 || posts.Load() != 1 {
+				t.Fatalf("recovery: %+v, error %v, reads %d, posts %d", next, err, reads.Load(), posts.Load())
+			}
+		})
+	}
+}
+
 func TestRecoverUnappliedWrite(t *testing.T) {
 	var calls atomic.Int32
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {

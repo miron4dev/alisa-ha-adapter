@@ -56,6 +56,7 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 		return rejected, thermostat.ErrUnconfirmed
 	}
 	prior := h.latest
+	verify := prior.needsRead
 	t.Unlock()
 
 	ctx, cancel := WithBudget(ctx)
@@ -67,15 +68,24 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 		return rejected, err
 	}
 	observed := restObservation(live, &e)
-	// The target itself must come from this read, never from the fallback
-	// metadata. Prepare validates its numeric value and the merged grid.
-	observed.Attributes["temperature"] = e.Attributes["temperature"]
+	if verify {
+		// After a contradiction the stream's cached metadata cannot
+		// establish eligibility. Still retain any partial restriction.
+		slot.retainHardware(basis.generation, observed)
+		observed = celsiusView(&e)
+	} else {
+		// Only the target itself must come from an ordinary readback.
+		observed.Attributes["temperature"] = e.Attributes["temperature"]
+	}
 	observed.Confirmed = true
 	plan, err = thermostat.Prepare(d, plan.Approval, observed, request)
 	// Target freshness and a tighter safety range are independent. Retain
 	// valid restrictions even if the target is missing or superseded.
 	retained, saveErr = slot.retain(plan.Approval)
 	rejected.Approval = retained
+	if observed.State != live.State || err != nil && err != thermostat.ErrUnconfirmed {
+		t.requireRead(basis, entity, prior)
+	}
 	if saveErr != nil {
 		return rejected, saveErr
 	}

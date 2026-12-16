@@ -157,8 +157,13 @@ func TestRejectedEvidenceRetainsLimits(t *testing.T) {
 				response = `{"entity_id":"climate.heater",` + tc.rest + "}"
 			}
 			var posts, reads atomic.Int32
+			var recoveryRead atomic.Bool
 			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" {
+					if recoveryRead.CompareAndSwap(true, false) {
+						io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":18,"supported_features":1,"hvac_modes":["heat"],"min_temp":17,"max_temp":23,"target_temp_step":0.5}}`)
+						return
+					}
 					if reads.Add(1) != 1 || tc.source == "POST" {
 						t.Error("unexpected GET")
 					}
@@ -227,9 +232,12 @@ func TestRejectedEvidenceRetainsLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.stream.publish(&liveSnapshot{Snapshot: *heat})
+			// A REST eligibility conflict requires a fresh read. A valid
+			// narrower maximum alone already constrains the next plan.
+			recoveryRead.Store(tc.rest != "" && tc.name != "tighter REST limit")
 			request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
 			next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, *heat, "°C", request)
-			if err != nil || string(next.Target) != tc.want {
+			if err != nil || string(next.Target) != tc.want || recoveryRead.Load() {
 				t.Errorf("target after heating resumed: %q, %v", next.Target, err)
 			}
 			if _, err := c.ExecuteTemperature(t.Context(), "heater", next, *heat); err != nil || posts.Load() != 2 {

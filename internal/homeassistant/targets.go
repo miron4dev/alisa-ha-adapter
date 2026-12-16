@@ -22,9 +22,33 @@ type targetHistory struct {
 type targetWrite struct {
 	target    json.Number
 	confirmed bool // the POST or a targeted GET confirmed this value
+	needsRead bool // REST contradicted write eligibility on this subscription
 	overlap   bool // older writes may still precede this target on the stream
 	mayRepeat bool // an earlier unresolved write could have the same target
 	report    targetReport
+}
+
+// A target report alone cannot resolve contradictory REST metadata. A
+// report during reconciliation may already have cleared the prior write.
+// Restore it only on the same subscription, under the per-device guard.
+func (t *targetTracker) requireRead(basis Snapshot, entity string, w *targetWrite) {
+	t.Lock()
+	defer t.Unlock()
+	h := t.byEntity[entity]
+	if t.generation != basis.generation || h == nil {
+		return
+	}
+	w.needsRead = true
+	if h.active == nil && h.latest == nil {
+		h.latest = w
+	}
+}
+
+func (t *targetTracker) needsRead(entity string) bool {
+	t.Lock()
+	defer t.Unlock()
+	h := t.byEntity[entity]
+	return h != nil && h.latest != nil && h.latest.needsRead
 }
 
 type targetReport uint8
@@ -82,7 +106,7 @@ func (t *targetTracker) finish(entity string, w *targetWrite, result Confirmatio
 // writes need independent evidence before relative commands can resume.
 func (h *targetHistory) syncStream() {
 	w := h.latest
-	if w == nil || w.report == noReport {
+	if w == nil || w.needsRead || w.report == noReport {
 		return
 	}
 	aligned := w.confirmed && w.report == matchingReport && !w.mayRepeat
