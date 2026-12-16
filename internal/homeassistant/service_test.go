@@ -4,13 +4,16 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sync/atomic"
 	"testing"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
-func planned(t *testing.T, c *Client) thermostat.Plan {
+// Seed the REST-only tests with the exact entity used for planning.
+func planned(t *testing.T, c *Client) (thermostat.Plan, Snapshot) {
 	t.Helper()
 	d, err := c.registry.Lookup("heater")
 	if err != nil {
@@ -26,7 +29,46 @@ func planned(t *testing.T, c *Client) thermostat.Plan {
 	if err != nil || p.Write == nil {
 		t.Fatalf("plan failed: %v", err)
 	}
-	return p
+	basis := Snapshot{generation: 1, entities: map[string]*climate.Entity{
+		heater: {State: s.State, Attributes: s.Attributes},
+	}}
+	c.stream.publish(&liveSnapshot{Snapshot: basis})
+	return p, basis
+}
+
+func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
+	for name, patch := range map[string]string{
+		"off":        `{"s":"off"}`,
+		"narrowed":   `{"a":{"max_temp":20}}`,
+		"disconnect": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				io.WriteString(w, "[]")
+			})
+			plan, basis := planned(t, c)
+			var next *liveSnapshot
+			if patch != "" {
+				data := `{"c":{"climate.heater":{"+":` + patch + `}}}`
+				updated, _, err := apply(c.registry, &basis, basis.Generation(), []byte(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				next = &liveSnapshot{Snapshot: *updated}
+			}
+			// Pause after TLS setup, before net/http writes the request.
+			trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+				c.stream.publish(next)
+			}}
+			ctx := httptrace.WithClientTrace(t.Context(), trace)
+			_, err := c.SetTemperature(ctx, "heater", plan, basis)
+			if c.Current(basis, heater) || err != thermostat.ErrUnavailable || posts.Load() != 0 {
+				t.Fatalf("current=%v error=%v posts=%d", c.Current(basis, heater), err, posts.Load())
+			}
+		})
+	}
 }
 
 func TestService(t *testing.T) {
@@ -56,7 +98,8 @@ func TestService(t *testing.T) {
 				}
 				io.WriteString(w, tc.body)
 			})
-			got, err := c.SetTemperature(t.Context(), "heater", planned(t, c))
+			p, basis := planned(t, c)
+			got, err := c.SetTemperature(t.Context(), "heater", p, basis)
 			if calls.Load() != 1 || err != tc.want || (got.Changed != nil) != tc.matched {
 				t.Fatalf("%d requests, result %+v, error %v", calls.Load(), got, err)
 			}
@@ -70,7 +113,8 @@ func TestService(t *testing.T) {
 func TestServiceBindings(t *testing.T) {
 	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected network call") })
 	for _, id := range []string{"room", "unknown"} {
-		if _, err := c.SetTemperature(t.Context(), id, planned(t, c)); err != ErrDenied {
+		p, basis := planned(t, c)
+		if _, err := c.SetTemperature(t.Context(), id, p, basis); err != ErrDenied {
 			t.Errorf("%s: %v", id, err)
 		}
 	}
@@ -84,16 +128,16 @@ func TestServiceBindings(t *testing.T) {
 		"limits":       func(p *thermostat.Plan) { p.Approval.Limits.Min = "15" },
 		"grid":         func(p *thermostat.Plan) { p.Approval.Range.Precision = "0" },
 	} {
-		p := planned(t, c)
+		p, basis := planned(t, c)
 		edit(&p)
-		if _, err := c.SetTemperature(t.Context(), "heater", p); err != ErrDenied {
+		if _, err := c.SetTemperature(t.Context(), "heater", p, basis); err != ErrDenied {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	for _, n := range []json.Number{"", "NaN", "1e999", "20.25", "16", "24", "10000000000000000"} {
-		p := planned(t, c)
+		p, basis := planned(t, c)
 		p.Target, p.Write.Temperature = n, n
-		if _, err := c.SetTemperature(t.Context(), "heater", p); err != ErrDenied {
+		if _, err := c.SetTemperature(t.Context(), "heater", p, basis); err != ErrDenied {
 			t.Errorf("%s: %v", n, err)
 		}
 	}

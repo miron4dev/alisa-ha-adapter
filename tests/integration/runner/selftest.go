@@ -24,13 +24,10 @@ func simulate(public, backend mock) error {
 	if err != nil {
 		return err
 	}
-	first := []simulator.Frame{
-		{Event: json.RawMessage(`{"a":{"climate.zone_7":{"s":"heat","a":{"temperature":21}}}}`)},
-		{Event: json.RawMessage(`{"c":{"climate.zone_7":{"-":{"a":["temperature"]}}}}`), Delay: 20 * time.Millisecond},
-		{Event: json.RawMessage(`{"r":["climate.zone_7"]}`)},
-		{Event: json.RawMessage(`{"a":{"climate.zone_7":{"s":"off"}}}`), Interrupt: true},
-	}
-	next := []simulator.Frame{{Event: json.RawMessage(`{"a":{"climate.zone_7":{"s":"heat","a":{"temperature":19}}}}`)}}
+	first := simulator.EntityChanges(zone)
+	first[1].Delay = 20 * time.Millisecond
+	first = append(first, simulator.Frame{Event: json.RawMessage(`{"r":["climate.zone_7"]}`), Interrupt: true})
+	next := []simulator.Frame{simulator.ThermostatSnapshot(zone, 19)}
 	if err := program(simulator.Session{Frames: first}, simulator.Session{Frames: next}); err != nil {
 		return err
 	}

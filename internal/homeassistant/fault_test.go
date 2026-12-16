@@ -22,8 +22,23 @@ func checkBoth(t *testing.T, c *Client, read, write error) {
 	if _, err := c.Read(t.Context(), heater); err != read {
 		t.Errorf("read: %v, want %v", err, read)
 	}
-	if _, err := c.SetTemperature(t.Context(), "heater", planned(t, c)); err != write {
+	p, basis := planned(t, c)
+	if _, err := c.SetTemperature(t.Context(), "heater", p, basis); err != write {
 		t.Errorf("write: %v, want %v", err, write)
+	}
+}
+
+func checkUpgradeFailure(t *testing.T, c *Client, want error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, err := c.dial(ctx)
+	if conn != nil {
+		conn.CloseNow()
+		t.Fatal("unexpected upgrade")
+	}
+	if err != want {
+		t.Fatalf("upgrade: %v, want %v", err, want)
 	}
 }
 
@@ -93,7 +108,8 @@ func TestRedirects(t *testing.T) {
 					return new(net.Dialer).DialContext(ctx, network, target)
 				}
 				checkBoth(t, c, ErrRedirect, ErrRedirect)
-				if calls.Load() != 2 || destinations.Load() != 0 {
+				checkUpgradeFailure(t, c, ErrRedirect)
+				if calls.Load() != 3 || destinations.Load() != 0 {
 					t.Errorf("%d initial requests and %d redirected", calls.Load(), destinations.Load())
 				}
 			})
@@ -108,7 +124,8 @@ func TestCanceledBeforeDispatch(t *testing.T) {
 	if _, err := c.Read(ctx, sensor); err != context.Canceled {
 		t.Errorf("read: %v", err)
 	}
-	if _, err := c.SetTemperature(ctx, "heater", planned(t, c)); err != context.Canceled {
+	p, basis := planned(t, c)
+	if _, err := c.SetTemperature(ctx, "heater", p, basis); err != context.Canceled {
 		t.Errorf("write: %v", err)
 	}
 }
@@ -145,11 +162,13 @@ func TestScopedTrust(t *testing.T) {
 	}
 	untrusted := newClient(server.URL, nil)
 	checkBoth(t, untrusted, ErrTLS, ErrTLS)
+	checkUpgradeFailure(t, untrusted, ErrTLS)
 	mismatch := newClient("https://mismatch.invalid", roots)
 	mismatch.http.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return new(net.Dialer).DialContext(ctx, network, server.Listener.Addr().String())
 	}
 	checkBoth(t, mismatch, ErrTLS, ErrTLS)
+	checkUpgradeFailure(t, mismatch, ErrTLS)
 	// Ordinary HTTPS clients must still reject this server.
 	client := http.Client{Transport: &http.Transport{}, Timeout: time.Second}
 	defer client.CloseIdleConnections()
@@ -186,7 +205,7 @@ func TestInFlightCancellation(t *testing.T) {
 					t.Error("connection stayed open")
 				}
 			})
-			plan := planned(t, c)
+			plan, basis := planned(t, c)
 			parent, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 			defer cancel()
 			ctx, stop := WithBudget(parent)
@@ -203,7 +222,7 @@ func TestInFlightCancellation(t *testing.T) {
 				}()
 			}
 			start := time.Now()
-			_, err := c.SetTemperature(ctx, "heater", plan)
+			_, err := c.SetTemperature(ctx, "heater", plan, basis)
 			if err != want || time.Since(start) > time.Second {
 				t.Fatalf("write: %v after %v", err, time.Since(start))
 			}
@@ -230,7 +249,8 @@ func TestTruncatedServiceResponse(t *testing.T) {
 	if _, err := c.Read(t.Context(), heater); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.SetTemperature(t.Context(), "heater", planned(t, c)); err != ErrTransport || calls.Load() != 1 {
+	p, basis := planned(t, c)
+	if _, err := c.SetTemperature(t.Context(), "heater", p, basis); err != ErrTransport || calls.Load() != 1 {
 		t.Fatalf("write: %v, %d calls", err, calls.Load())
 	}
 }

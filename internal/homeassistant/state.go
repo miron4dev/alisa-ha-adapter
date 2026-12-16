@@ -31,7 +31,7 @@ func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {
 		return climate.Entity{}, ErrDenied
 	}
 	var s state
-	if err := c.request(ctx, http.MethodGet, "/api/states/"+id, nil, &s); err != nil {
+	if err := c.request(ctx, http.MethodGet, "/api/states/"+id, nil, &s, nil); err != nil {
 		return climate.Entity{}, err
 	}
 	if !s.valid() || s.EntityID != id {

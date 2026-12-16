@@ -39,7 +39,11 @@ func bindings(t *testing.T) *device.Registry {
 func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
+		want := "Bearer " + token
+		if r.URL.Path == "/api/websocket" {
+			want = ""
+		}
+		if r.Header.Get("Authorization") != want {
 			t.Error("wrong credential")
 		}
 		handler(w, r)
