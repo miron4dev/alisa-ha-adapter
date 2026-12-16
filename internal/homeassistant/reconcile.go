@@ -20,18 +20,10 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	if err != nil {
 		return thermostat.Plan{}, err
 	}
-	entity, limits, ok := d.Thermostat()
+	entity, _, ok := d.Thermostat()
 	slot := c.stream.approvals[entity]
-	if ok {
-		// Restore the persisted approval and verify the unit in one step
-		// before planning. A restriction published from then on narrows the
-		// approval, so it is either in this view or makes the plan stale.
-		// Planning reports an unusable approval.
-		var verified int64
-		if unit == device.Temperature.Unit().HA {
-			verified = basis.generation
-		}
-		slot.keep(limits, last, verified)
+	if ok && unit == device.Temperature.Unit().HA && basis.generation != 0 {
+		c.trackApproval(entity, last, basis.generation)
 	}
 	live := c.Thermostat(basis, entity, unit)
 	plan, err := thermostat.Prepare(d, last, live, request)
@@ -42,7 +34,7 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	// Availability, eligibility, the range and the target are independent.
 	// Keep every validated restriction, and track the stream while a read
 	// is in flight.
-	retained, saveErr := slot.keep(limits, plan.Approval, 0)
+	retained, saveErr := slot.keep(plan.Approval, 0, nil)
 	rejected := thermostat.Plan{Approval: retained}
 	if !live.Current || err != nil && err != thermostat.ErrUnconfirmed {
 		return rejected, err

@@ -12,6 +12,7 @@ import (
 // Updates are ordered against the first HTTP write for this thermostat only.
 type approvalSlot struct {
 	sync.Mutex
+	limits   device.Limits
 	value    thermostat.Approval
 	verified int64 // latest subscription with a verified Celsius installation unit
 }
@@ -37,27 +38,67 @@ func (s *approvalSlot) restrict(a thermostat.Approval) (thermostat.Approval, err
 	return s.value, err
 }
 
-// keep retains an approval in its configured form and, for a nonzero
-// generation, applies that subscription's later stream restrictions. One
-// lock covers both, so a restriction published once the unit is verified
-// always finds the approval to narrow. The unit belongs to the installation,
-// so the approval does not affect its verification. An unusable approval is
-// returned unchanged and never retained: the caller keeps persisting it, and
-// writes stay blocked until the operator approves a new range.
-func (s *approvalSlot) keep(limits device.Limits, a thermostat.Approval, generation int64) (thermostat.Approval, error) {
-	valid, err := a.Validate(limits)
-	s.Lock()
-	defer s.Unlock()
-	s.verified = max(s.verified, generation)
+// keep returns a corrupt approval unchanged so the caller keeps persisting
+// it and writes stay blocked. Only a valid or absent approval can start
+// tracking a verified subscription.
+func (s *approvalSlot) keep(a thermostat.Approval, generation int64, initial *climate.Entity) (thermostat.Approval, error) {
+	valid, err := a.Validate(s.limits)
 	if err != nil {
 		return a, err
 	}
-	return s.restrict(valid)
+	s.Lock()
+	defer s.Unlock()
+	if _, err := s.restrict(valid); err != nil {
+		return s.value, err
+	}
+	if generation > s.verified {
+		if initial != nil {
+			s.observe(initial)
+		}
+		s.verified = generation
+	}
+	return s.value, nil
+}
+
+// Start with the latest observation on the verified subscription. Publication
+// takes the same locks in the same order, so no change can fall between
+// reading the current limits and tracking the next event.
+func (c *Client) trackApproval(entity string, last thermostat.Approval, generation int64) {
+	c.stream.dispatch.RLock()
+	defer c.stream.dispatch.RUnlock()
+	live := c.live()
+	if live == nil || live.generation != generation {
+		return
+	}
+	// Prepare reports invalid approvals in the normal request error order.
+	c.stream.approvals[entity].keep(last, generation, live.entities[entity])
 }
 
 func celsiusView(e *climate.Entity) thermostat.Snapshot {
 	return thermostat.Snapshot{
 		Current: true, Unit: device.Temperature.Unit().HA, State: e.State, Attributes: e.Attributes,
+	}
+}
+
+// Only a fully validated live observation can establish a first approval.
+// Once one exists, even hardware in an unsupported mode can narrow it.
+// The caller holds the slot lock.
+func (s *approvalSlot) observe(e *climate.Entity) {
+	view := celsiusView(e)
+	if s.value == (thermostat.Approval{}) {
+		if a, err := thermostat.Evaluate(s.limits, s.value, view); err == nil {
+			s.value = a
+		}
+		return
+	}
+	s.value, _ = s.value.RestrictHardware(view)
+}
+
+func (s *approvalSlot) observeStream(generation int64, e *climate.Entity) {
+	s.Lock()
+	defer s.Unlock()
+	if generation == s.verified {
+		s.observe(e)
 	}
 }
 

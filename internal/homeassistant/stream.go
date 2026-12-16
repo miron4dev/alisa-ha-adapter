@@ -48,7 +48,7 @@ func (s *stream) publish(next *liveSnapshot) {
 		if old := s.latest.Load(); old != nil && old.generation == next.generation {
 			for id, slot := range s.approvals {
 				if e := next.entities[id]; e != nil && e != old.entities[id] {
-					slot.retainHardware(next.generation, celsiusView(e))
+					slot.observeStream(next.generation, e)
 				}
 			}
 		}

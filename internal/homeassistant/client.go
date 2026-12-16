@@ -91,8 +91,8 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	}
 	approvals := make(map[string]*approvalSlot)
 	for _, d := range registry.Devices() {
-		if entity, _, ok := d.Thermostat(); ok {
-			approvals[entity] = new(approvalSlot)
+		if entity, limits, ok := d.Thermostat(); ok {
+			approvals[entity] = &approvalSlot{limits: limits}
 		}
 	}
 	return &Client{origin, ha.Token, client, registry, &stream{approvals: approvals}}, nil

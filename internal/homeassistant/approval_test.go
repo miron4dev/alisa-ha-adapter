@@ -532,16 +532,36 @@ func TestPrepareTemperatureRetainsOnlyValidApprovals(t *testing.T) {
 		t.Fatalf("retained an unusable approval: %+v", saved)
 	}
 	heat := publishChange(t, c, `{"s":"heat","a":{"temperature":18}}`)
+	if saved, ok := c.ThermostatApproval("heater"); ok {
+		t.Fatalf("stream replaced a corrupt approval: %+v", saved)
+	}
 	plan, err = c.PrepareTemperature(t.Context(), "heater", corrupt, heat, "°C", absolute)
 	if err != thermostat.ErrApproval || plan.Write != nil || plan.Approval != corrupt || posts.Load() != 0 {
 		t.Fatalf("heat: %+v, %v", plan, err)
 	}
 }
 
-// The persisted approval must be in place before the subscription is
-// verified. Otherwise a restriction published while the first command after
-// a restart is planned finds nothing to narrow and is lost.
+// The first plan must track restrictions even when no persisted approval
+// applies. A numeric change to the household limits starts a new approval.
 func TestRestartRestrictionDuringPlanning(t *testing.T) {
+	revised := persisted
+	revised.Limits.Max = "25"
+	for _, tc := range []struct {
+		name string
+		last thermostat.Approval
+	}{
+		{"restart", persisted},
+		{"first deployment", thermostat.Approval{}},
+		{"revised limits", revised},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkRestrictionDuringPlanning(t, tc.last)
+		})
+	}
+}
+
+func checkRestrictionDuringPlanning(t *testing.T, last thermostat.Approval) {
+	t.Helper()
 	const heat = `{"a":{"climate.heater":{"s":"heat","a":{"min_temp":17,"max_temp":23,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1,"temperature":18}}}}`
 	c, basis, posts := restarted(t, "21", heat)
 	request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
@@ -570,15 +590,18 @@ func TestRestartRestrictionDuringPlanning(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		plan, err := c.PrepareTemperature(t.Context(), "heater", persisted, basis, "°C", request)
+		plan, err := c.PrepareTemperature(t.Context(), "heater", last, basis, "°C", request)
 		done <- result{plan, err}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		slot.Lock()
-		verified := slot.verified
+		verified, initial := slot.verified, slot.value
 		slot.Unlock()
 		if verified == basis.Generation() {
+			if initial != persisted {
+				t.Fatalf("verified before establishing the initial range: %+v", initial)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -587,8 +610,8 @@ func TestRestartRestrictionDuringPlanning(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	// Apply both reports exactly as publication does for this subscription.
-	slot.retainHardware(basis.Generation(), celsiusView(narrow.entities[heater]))
-	slot.retainHardware(basis.Generation(), celsiusView(wide.entities[heater]))
+	slot.observeStream(basis.Generation(), narrow.entities[heater])
+	slot.observeStream(basis.Generation(), wide.entities[heater])
 	c.stream.targets.Unlock()
 	locked = false
 
@@ -602,11 +625,55 @@ func TestRestartRestrictionDuringPlanning(t *testing.T) {
 	if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "21" {
 		t.Errorf("lost restriction published during planning: %+v", saved)
 	}
-	next, err := c.PrepareTemperature(t.Context(), "heater", persisted, basis, "°C", request)
+	next, err := c.PrepareTemperature(t.Context(), "heater", last, basis, "°C", request)
 	if err != nil || next.Target != "21" {
 		t.Errorf("next target: %q, %v", next.Target, err)
 	}
 	if _, err := c.ExecuteTemperature(t.Context(), "heater", next, basis); err != nil || posts.Load() != 1 {
 		t.Fatal(err, posts.Load())
+	}
+}
+
+// A missing thermostat can first supply usable metadata on the stream.
+// Only a complete, supported observation may establish the initial approval.
+func TestFirstApprovalAfterMissingEntity(t *testing.T) {
+	c, basis, posts := restarted(t, "21", `{"a":{}}`)
+	request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
+	plan, err := c.PrepareTemperature(t.Context(), "heater", thermostat.Approval{}, basis, "°C", request)
+	if err != thermostat.ErrUnavailable || plan.Approval != (thermostat.Approval{}) {
+		t.Fatal(plan, err)
+	}
+	const event = `{"a":{"climate.heater":{"s":"heat","a":{"min_temp":17,"max_temp":19,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":0,"temperature":18}}}}`
+	added, _, err := apply(c.registry, &basis, basis.Generation(), []byte(event))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(&liveSnapshot{Snapshot: *added})
+	if _, ok := c.ThermostatApproval("heater"); ok {
+		t.Fatal("unsupported hardware established an approval")
+	}
+	publishChange(t, c, `{"a":{"supported_features":1,"max_temp":21}}`)
+	wide := publishChange(t, c, `{"a":{"max_temp":23}}`)
+	if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "21" {
+		t.Errorf("lost first valid range: %+v", saved)
+	}
+	next, err := c.PrepareTemperature(t.Context(), "heater", plan.Approval, wide, "°C", request)
+	if err != nil || next.Target != "21" {
+		t.Fatalf("next target: %q, %v", next.Target, err)
+	}
+	if _, err := c.ExecuteTemperature(t.Context(), "heater", next, wide); err != nil || posts.Load() != 1 {
+		t.Fatal(err, posts.Load())
+	}
+}
+
+func TestFirstApprovalRequiresVerifiedCelsius(t *testing.T) {
+	const heat = `{"a":{"climate.heater":{"s":"heat","a":{"min_temp":17,"max_temp":23,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1,"temperature":18}}}}`
+	c, basis, posts := restarted(t, "21", heat)
+	if _, err := c.PrepareTemperature(t.Context(), "heater", thermostat.Approval{}, basis, "°F", delta); err == nil {
+		t.Fatal("accepted a non-Celsius installation")
+	}
+	publishChange(t, c, `{"a":{"max_temp":21}}`)
+	if saved, ok := c.ThermostatApproval("heater"); ok || posts.Load() != 0 {
+		t.Fatalf("unverified subscription established an approval: %+v", saved)
 	}
 }
