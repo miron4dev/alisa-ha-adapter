@@ -125,6 +125,9 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	if !slices.ContainsFunc(modes, singleTargetMode) {
 		return grid{}, last, fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
 	}
+	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
+		return grid{}, last, fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {
 		return grid{}, last, err

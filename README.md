@@ -61,7 +61,7 @@ Compare each thermostat's effective range and step with the configured bounds. T
 
 `internal/device/thermostat` uses exact decimals for discovery and write planning. `Evaluate` intersects household and HA bounds and rounds both ends inward to multiples of the step. A verified `step` can replace a missing HA step or coarsen it by a whole multiple. Save the returned approval by logical device ID and supply it on subsequent evaluations and restarts. Narrower bounds and coarser steps take effect immediately. Widening or refining the grid requires changing the configured bounds or step. Reformatting a number keeps the prior restrictions.
 
-`Ranges` supplies approved descriptors to discovery. Both `check` and new approvals require HA's `supported_features` to include single-target temperature control and `hvac_modes` to list `heat` or `cool`, even while the thermostat is off. Only those two active modes accept writes. Both absolute and relative commands require a current numeric target. Relative changes and no-ops also require confirmation.
+`Ranges` supplies approved descriptors to discovery. Both `check` and new approvals require HA's `supported_features` to include single-target temperature control and `hvac_modes` to list `heat` or `cool`, even while the thermostat is off. When heating or cooling is active, `hvac_modes` must include that exact mode. Only those two active modes accept writes. Both absolute and relative commands require a current numeric target. Relative changes and no-ops also require confirmation.
 
 HA temperature bounds, steps, targets and incoming action values are limited to 64 bytes per JSON number before exact arithmetic. Step errors describe the failed rule without printing the supplied numbers.
 

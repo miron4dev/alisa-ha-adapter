@@ -131,6 +131,8 @@ func TestCheck(t *testing.T) {
 		{name: "unverified fallback", path: humBackup, old: `"45","attributes":{"unit_of_measurement":"%"`, replacement: `"unavailable","attributes":{"other":"%"`, code: 1, want: []string{"humidity fallback sensor.switchbot_humidity incompatible unit"}},
 		{name: "wrong class", path: humidity, old: `"device_class":"humidity"`, replacement: `"device_class":"private-marker"`, code: 1, want: []string{"sensor.tado_humidity incompatible device class", "sensor.switchbot_humidity (selected)"}},
 		{name: "dual target", path: heater, old: "heat", replacement: "heat_cool", code: 1, want: []string{"dual-target or unsupported operation", "current_temperature (selected)"}},
+		{name: "unadvertised active mode", path: heater, old: `["off","heat"]`, replacement: `["off","cool"]`,
+			code: 1, want: []string{"living-heat target", "hvac_modes does not include active mode heat", "current_temperature (selected)"}},
 		{name: "off with auto only", path: heater, old: `"state":"heat","attributes":{"hvac_modes":["off","heat"]`, replacement: `"state":"off","attributes":{"hvac_modes":["off","auto"]`,
 			code: 1, want: []string{"living-heat target", "hvac_modes must include heat or cool", "current_temperature (selected)"}},
 		{name: "missing step", path: heater, old: "target_temp_step", replacement: "other", code: 1, want: []string{"target_temp_step is missing"}},
