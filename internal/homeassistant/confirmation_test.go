@@ -439,7 +439,8 @@ func TestDelayedTarget(t *testing.T) {
 					if r.Method != "GET" || r.RequestURI != "/api/states/climate.heater" {
 						t.Error("expected reconciliation without another write")
 					}
-					io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21.5}}`)
+					// Equivalent decimal spellings must preserve ordering.
+					io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21.50}}`)
 				default:
 					t.Error("unexpected request")
 				}

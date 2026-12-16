@@ -41,9 +41,10 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	if err != nil {
 		return rejected, err
 	}
-	observed, err := restObservation(live, &e)
-	if err != nil {
-		return rejected, err
+	observed := restObservation(live, &e)
+	if observed.State != live.State {
+		rejected.Approval = c.approvals[entity].retainHardware(plan.Approval, observed)
+		return rejected, thermostat.ErrMode
 	}
 	// The target itself must come from this read, never from the fallback
 	// metadata. Prepare validates its numeric value and the merged grid.
@@ -74,9 +75,13 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	}
 	// The stream value may predate every outstanding write, even if it
 	// equals this GET. Only a subsequent explicit report can show progress.
+	// If the GET changed the target, a matching report could belong to
+	// any earlier overlapping write. Keep that ambiguity across reads.
+	changed := !observed.ReportsTarget(prior.target)
 	h.latest = &targetWrite{
 		target: target, confirmed: true,
-		overlap: prior.overlap, mayRepeat: prior.mayRepeat,
+		overlap:   prior.overlap || changed,
+		mayRepeat: prior.mayRepeat || changed && prior.overlap,
 	}
 	return plan, nil
 }

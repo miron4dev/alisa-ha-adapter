@@ -105,19 +105,18 @@ func reports(e *climate.Entity, target json.Number) bool {
 
 // HA may omit metadata in a service result or readback. Only fill omissions
 // from the live snapshot. An explicit contradiction invalidates the evidence.
-func restObservation(live thermostat.Snapshot, e *climate.Entity) (thermostat.Snapshot, error) {
-	if e.State != live.State {
-		return thermostat.Snapshot{}, thermostat.ErrMode
-	}
+func restObservation(live thermostat.Snapshot, e *climate.Entity) thermostat.Snapshot {
+	live.State = e.State
 	live.Attributes = maps.Clone(live.Attributes)
 	maps.Copy(live.Attributes, e.Attributes)
-	return live, nil
+	return live
 }
 
 func (c *Client) checkEvidence(entity string, plan thermostat.Plan, live thermostat.Snapshot, e *climate.Entity) error {
-	observed, err := restObservation(live, e)
-	if err != nil {
-		return err
+	observed := restObservation(live, e)
+	if observed.State != live.State {
+		c.approvals[entity].retainHardware(plan.Approval, observed)
+		return thermostat.ErrMode
 	}
 	return c.checkTarget(entity, plan, observed)
 }
@@ -143,11 +142,16 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 			return Uncertain, thermostat.ErrUnavailable
 		}
 		current := live.entities[entity]
-		if current.State != basis.entities[entity].State {
-			return Uncertain, thermostat.ErrUnavailable
-		}
 		view := thermostat.Snapshot{
 			Current: true, Unit: device.Temperature.Unit().HA, State: current.State, Attributes: current.Attributes,
+		}
+		if current.State != basis.entities[entity].State {
+			slot := c.approvals[entity]
+			slot.retainHardware(plan.Approval, view)
+			if changed != nil {
+				slot.retainHardware(plan.Approval, restObservation(view, changed))
+			}
+			return Uncertain, thermostat.ErrUnavailable
 		}
 		if err := c.checkTarget(entity, plan, view); err != nil {
 			return Uncertain, err

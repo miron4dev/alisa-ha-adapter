@@ -236,3 +236,47 @@ func TestReconciliationBeforeDelayedReport(t *testing.T) {
 		}
 	}
 }
+
+func TestReconciliationRepeatsEarlierWrite(t *testing.T) {
+	var posts, reads atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			reads.Add(1)
+			io.WriteString(w, matching)
+			return
+		}
+		switch posts.Add(1) {
+		case 1:
+			io.WriteString(w, "["+matching+"]")
+		case 2:
+			w.WriteHeader(504)
+		default:
+			t.Error("unexpected retry")
+		}
+	})
+	p, basis := planned(t, c)
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); got != ServiceChange || err != nil {
+		t.Fatal(got, err)
+	}
+	second, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, basis, "°C", delta)
+	if err != nil || second.Target != "21.5" {
+		t.Fatal(second, err)
+	}
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", second, basis); got != Uncertain || err != ErrStatus {
+		t.Fatal(got, err)
+	}
+	for i := range 3 {
+		if i > 0 {
+			// The first report can belong to the first write, even though
+			// it also agrees with the reconciliation GET.
+			publishTarget(t, c, "20.5")
+			if i == 1 {
+				publishTarget(t, c, "21.5")
+			}
+		}
+		next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, c.Snapshot(), "°C", delta)
+		if err != nil || next.Target != "21.5" || reads.Load() != int32(i+1) || posts.Load() != 2 {
+			t.Fatalf("step %d: target %q, error %v, GETs %d, POSTs %d", i, next.Target, err, reads.Load(), posts.Load())
+		}
+	}
+}

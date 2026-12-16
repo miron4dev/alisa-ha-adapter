@@ -22,7 +22,7 @@ type targetHistory struct {
 type targetWrite struct {
 	target    json.Number
 	confirmed bool // the POST or a targeted GET confirmed this value
-	overlap   bool // a previous write was still unresolved at dispatch
+	overlap   bool // older writes may still precede this target on the stream
 	mayRepeat bool // an earlier unresolved write could have the same target
 	report    targetReport
 }

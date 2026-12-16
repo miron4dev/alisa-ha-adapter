@@ -29,6 +29,14 @@ func (s *approvalSlot) retain(a thermostat.Approval) (thermostat.Approval, error
 	return s.value, err
 }
 
+// A mode mismatch already blocks the action. Keep the prior approval if
+// the hardware data is invalid, and retain any valid restriction.
+func (s *approvalSlot) retainHardware(prior thermostat.Approval, view thermostat.Snapshot) thermostat.Approval {
+	narrowed, _ := prior.RestrictHardware(view)
+	retained, _ := s.retain(narrowed)
+	return retained
+}
+
 // ThermostatApproval returns the latest effective approval for persistence
 // and discovery. Read it under the per-device action guard after execution,
 // including on failure. A disconnected stream does not clear an approval.

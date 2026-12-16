@@ -121,3 +121,80 @@ func TestRejectedTargetRetainsNarrowerGrid(t *testing.T) {
 		t.Fatal(saved)
 	}
 }
+
+func TestModeChangeRetainsLimits(t *testing.T) {
+	for _, source := range []string{"POST", "readback", "reconciliation", "stream", "unadvertised mode"} {
+		t.Run(source, func(t *testing.T) {
+			mode := "off"
+			if source == "unadvertised mode" {
+				mode = "cool"
+			}
+			narrow := fmt.Sprintf(`{"entity_id":"climate.heater","state":%q,"attributes":{"temperature":20.5,"max_temp":21}}`, mode)
+			var posts atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					if source != "readback" && source != "reconciliation" {
+						t.Error("unexpected GET")
+					}
+					io.WriteString(w, narrow)
+					return
+				}
+				if posts.Add(1) == 1 {
+					switch source {
+					case "reconciliation":
+						w.WriteHeader(504)
+					case "readback":
+						io.WriteString(w, "[]")
+					case "stream":
+						io.WriteString(w, "["+matching+"]")
+					default:
+						io.WriteString(w, "["+narrow+"]")
+					}
+					return
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil || string(data) != `{"entity_id":"climate.heater","temperature":21}` {
+					t.Errorf("unsafe dispatch: %s (%v)", data, err)
+				}
+				io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21}}]`)
+			})
+			p, basis := planned(t, c)
+			ctx := t.Context()
+			if source == "stream" {
+				off, _, err := apply(c.registry, &basis, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"off","a":{"max_temp":21}}}}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+					GotFirstResponseByte: func() { c.stream.publish(&liveSnapshot{Snapshot: *off}) },
+				})
+			}
+			if got, err := c.ExecuteTemperature(ctx, "heater", p, basis); got != Uncertain || err == nil {
+				t.Fatal(got, err)
+			}
+			if source == "reconciliation" {
+				rejected, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, basis, "°C", delta)
+				if err != thermostat.ErrMode || rejected.Write != nil || rejected.Approval.Range.Max != "21" {
+					t.Errorf("reconciliation: %+v, %v", rejected, err)
+				}
+			}
+			if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "21" {
+				t.Errorf("retained approval: %+v", saved)
+			}
+			before := c.Snapshot()
+			heat, _, err := apply(c.registry, &before, before.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"heat","a":{"temperature":19,"max_temp":23}}}}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.stream.publish(&liveSnapshot{Snapshot: *heat})
+			request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
+			next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, *heat, "°C", request)
+			if err != nil || next.Target != "21" {
+				t.Fatalf("target after heating resumed: %q, %v", next.Target, err)
+			}
+			if _, err := c.ExecuteTemperature(t.Context(), "heater", next, *heat); err != nil || posts.Load() != 2 {
+				t.Fatal(err, posts.Load())
+			}
+		})
+	}
+}

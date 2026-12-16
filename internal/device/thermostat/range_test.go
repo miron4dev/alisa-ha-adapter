@@ -561,3 +561,36 @@ func TestRetainedAndPersistedApprovals(t *testing.T) {
 		}
 	}
 }
+
+func TestRestrictHardware(t *testing.T) {
+	prior := Approval{limits("16", "24", ""), rng("17", "23", "0.5")}
+	off := with(fixture(t, "off"), "max_temp", "21", "target_temp_step", "1")
+	narrow, err := prior.RestrictHardware(off)
+	if err != nil || narrow != (Approval{prior.Limits, rng("17", "21", "1")}) {
+		t.Fatalf("narrowed approval = %+v, %v", narrow, err)
+	}
+	if got, err := narrow.RestrictHardware(fixture(t, "heat")); err != nil || got != narrow {
+		t.Fatalf("wider metadata changed approval: %+v, %v", got, err)
+	}
+	stale := off
+	stale.Current = false
+	for _, tc := range []struct {
+		name string
+		a    Approval
+		s    Snapshot
+		want error
+	}{
+		{"no approval", Approval{}, off, ErrApproval},
+		{"invalid approval", Approval{prior.Limits, rng("15", "23", "1")}, off, ErrApproval},
+		{"stale", prior, stale, ErrUnavailable},
+		{"conflicting unit", prior, with(off, "temperature_unit", `"°F"`), ErrMetadata},
+		{"invalid limit", prior, with(off, "max_temp", "null"), ErrMetadata},
+		{"disjoint", prior, with(off, "max_temp", "15"), ErrMetadata},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := tc.a.RestrictHardware(tc.s); !errors.Is(err, tc.want) || got != tc.a {
+				t.Fatalf("approval = %+v, %v", got, err)
+			}
+		})
+	}
+}

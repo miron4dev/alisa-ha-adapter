@@ -76,6 +76,30 @@ func (a Approval) Restrict(other Approval) (Approval, error) {
 	return narrowed, err
 }
 
+// RestrictHardware applies valid hardware limits to an existing approval
+// even when a mode change prevents confirmation. It cannot grant an initial
+// approval or establish whether the thermostat is writable.
+func (a Approval) RestrictHardware(s Snapshot) (Approval, error) {
+	if !s.Current {
+		return a, ErrUnavailable
+	}
+	lo, hi, override, err := parseLimits(a.Limits)
+	if err != nil {
+		return a, ErrApproval
+	}
+	prev, err := a.restore(lo, hi, override)
+	if err != nil {
+		return a, err
+	}
+	minimum, maximum, step, err := s.hardware(override)
+	if err != nil {
+		return a, err
+	}
+	// prev is already inside the configured bounds.
+	_, narrowed, err := effectiveRange(a.Limits, a, grid{minimum, maximum, step}, prev)
+	return narrowed, err
+}
+
 // Preview checks a fresh REST observation against the proposed configuration.
 // It returns no approval or write. ErrUnavailable with a range means that
 // the hardware metadata could be verified despite a temporary outage.
