@@ -41,7 +41,10 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 	var changes []state
-	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID}
+	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID, approval: plan.Approval}
+	if !guard.permitted(c.approvals[write.EntityID].current()) {
+		return ServiceResult{}, thermostat.ErrUnconfirmed
+	}
 	if err := c.request(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes, guard); err != nil {
 		return ServiceResult{uncertain: guard.handedOff.Load() && !guard.rejected}, err
 	}
@@ -68,8 +71,14 @@ type writeGuard struct {
 	client    *Client
 	basis     Snapshot
 	entity    string
+	approval  thermostat.Approval
 	handedOff atomic.Bool
 	rejected  bool
+}
+
+func (g *writeGuard) permitted(current thermostat.Approval) bool {
+	a, err := g.approval.Restrict(current)
+	return err == nil && a == g.approval
 }
 
 // Each POST uses a fresh connection. Wrap the verified TLS connection so
@@ -115,11 +124,17 @@ func (conn *serviceConn) Write(data []byte) (int, error) {
 	}
 	g.client.stream.dispatch.RLock()
 	defer g.client.stream.dispatch.RUnlock()
+	slot := g.client.approvals[g.entity]
+	slot.Lock()
+	defer slot.Unlock()
 	if err := conn.ctx.Err(); err != nil {
 		return 0, err
 	}
 	if !g.client.Current(g.basis, g.entity) {
 		return 0, thermostat.ErrUnavailable
+	}
+	if !g.permitted(slot.value) {
+		return 0, thermostat.ErrUnconfirmed
 	}
 	// Mark the handoff before the last cancellation check. If Do returns
 	// while this goroutine is still running, either the outcome is uncertain

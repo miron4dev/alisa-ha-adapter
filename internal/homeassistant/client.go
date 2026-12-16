@@ -45,11 +45,12 @@ func WithBudget(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // Client is bound to one configuration revision and safe for concurrent use.
 type Client struct {
-	origin   string
-	token    config.Secret
-	http     *http.Client
-	registry *device.Registry
-	stream   *stream
+	origin    string
+	token     config.Secret
+	http      *http.Client
+	registry  *device.Registry
+	stream    *stream
+	approvals map[string]*approvalSlot
 }
 
 func (Client) String() string   { return "[redacted]" }
@@ -89,7 +90,13 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Client{origin, ha.Token, client, registry, new(stream)}, nil
+	approvals := make(map[string]*approvalSlot)
+	for _, d := range registry.Devices() {
+		if entity, _, ok := d.Thermostat(); ok {
+			approvals[entity] = new(approvalSlot)
+		}
+	}
+	return &Client{origin, ha.Token, client, registry, new(stream), approvals}, nil
 }
 
 func statusError(method string, code int) error {
@@ -141,6 +148,9 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		}
 		if errors.Is(err, thermostat.ErrUnavailable) {
 			return thermostat.ErrUnavailable
+		}
+		if errors.Is(err, thermostat.ErrUnconfirmed) {
+			return thermostat.ErrUnconfirmed
 		}
 		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 			return ErrTLS

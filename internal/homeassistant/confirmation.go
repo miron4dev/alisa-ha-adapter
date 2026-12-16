@@ -28,13 +28,17 @@ const (
 // bridge stream lag for subsequent plans without publishing synthetic events.
 func (c *Client) Thermostat(basis Snapshot, entity, unit string) thermostat.Snapshot {
 	e, ok := basis.Entity(entity)
+	var retained thermostat.Approval
+	if slot := c.approvals[entity]; slot != nil {
+		retained = slot.current()
+	}
 	t := &c.stream.targets
 	t.Lock()
 	defer t.Unlock()
 	if !ok || !c.Current(basis, entity) {
-		return thermostat.Snapshot{}
+		return thermostat.Snapshot{Retained: retained}
 	}
-	s := thermostat.Snapshot{Current: true, Confirmed: true, Unit: unit, State: e.State, Attributes: e.Attributes}
+	s := thermostat.Snapshot{Current: true, Confirmed: true, Retained: retained, Unit: unit, State: e.State, Attributes: e.Attributes}
 	if h := t.byEntity[entity]; h != nil {
 		if h.active != nil {
 			s.Confirmed = false
@@ -69,6 +73,9 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 	s := c.Thermostat(basis, entity, device.Temperature.Unit().HA)
 	if err := plan.Recheck(d, s); err != nil {
 		return Rejected, err
+	}
+	if retained, err := c.approvals[entity].retain(plan.Approval); err != nil || retained != plan.Approval {
+		return Rejected, thermostat.ErrUnconfirmed
 	}
 	if plan.NoOp() {
 		if !c.Current(basis, entity) {
@@ -107,12 +114,12 @@ func restObservation(live thermostat.Snapshot, e *climate.Entity) (thermostat.Sn
 	return live, nil
 }
 
-func checkEvidence(plan thermostat.Plan, live thermostat.Snapshot, e *climate.Entity) error {
+func (c *Client) checkEvidence(entity string, plan thermostat.Plan, live thermostat.Snapshot, e *climate.Entity) error {
 	observed, err := restObservation(live, e)
 	if err != nil {
 		return err
 	}
-	return plan.CheckTarget(observed)
+	return c.checkTarget(entity, plan, observed)
 }
 
 // Prefer a newer target observation over either REST response. A matching
@@ -142,11 +149,11 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 		view := thermostat.Snapshot{
 			Current: true, Unit: device.Temperature.Unit().HA, State: current.State, Attributes: current.Attributes,
 		}
-		if err := plan.CheckTarget(view); err != nil {
+		if err := c.checkTarget(entity, plan, view); err != nil {
 			return Uncertain, err
 		}
 		if changed != nil {
-			if err := checkEvidence(plan, view, changed); err != nil {
+			if err := c.checkEvidence(entity, plan, view, changed); err != nil {
 				return Uncertain, err
 			}
 		}
@@ -189,7 +196,7 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 			if readErr != nil {
 				return Uncertain, readErr
 			}
-			if err := checkEvidence(plan, view, &read); err != nil {
+			if err := c.checkEvidence(entity, plan, view, &read); err != nil {
 				return Uncertain, err
 			}
 			if !reports(&read, target) {

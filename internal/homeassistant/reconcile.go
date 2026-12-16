@@ -50,8 +50,18 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	observed.Attributes["temperature"] = e.Attributes["temperature"]
 	observed.Confirmed = true
 	plan, err = thermostat.Prepare(d, plan.Approval, observed, request)
+	// Target freshness and a tighter safety range are independent. Retain
+	// valid restrictions even if the target is missing or superseded.
+	retained, saveErr := c.approvals[entity].retain(plan.Approval)
+	rejected.Approval = retained
+	if saveErr != nil {
+		return rejected, saveErr
+	}
 	if err != nil {
-		return plan, err
+		return rejected, err
+	}
+	if retained != plan.Approval {
+		return rejected, thermostat.ErrUnconfirmed
 	}
 	target := json.Number(e.Attributes["temperature"])
 	t.Lock()

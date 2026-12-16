@@ -58,6 +58,24 @@ func Evaluate(limits device.Limits, last Approval, s Snapshot) (Approval, error)
 	return a, err
 }
 
+// Restrict intersects two approvals under the same configuration. Either
+// may be absent. Neither can widen the other or refine its grid.
+func (a Approval) Restrict(other Approval) (Approval, error) {
+	if other == (Approval{}) || a == other {
+		return a, nil
+	}
+	if a == (Approval{}) {
+		return other, nil
+	}
+	g, ok := parseRange(a.Range)
+	prev, valid := parseRange(other.Range)
+	if a.Limits != other.Limits || !ok || !valid {
+		return a, ErrApproval
+	}
+	_, narrowed, err := effectiveRange(a.Limits, a, g, prev)
+	return narrowed, err
+}
+
 // Preview checks a fresh REST observation against the proposed configuration.
 // It returns no approval or write. ErrUnavailable with a range means that
 // the hardware metadata could be verified despite a temporary outage.
@@ -101,6 +119,20 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	if prev.step == nil {
 		last = Approval{}
 	}
+	if s.Retained != (Approval{}) && s.Retained != last {
+		if last != (Approval{}) {
+			last.Limits = limits // restore already verified numeric equality
+		}
+		combined, err := last.Restrict(s.Retained)
+		if err != nil {
+			return grid{}, last, err
+		}
+		prev, err = combined.restore(lo, hi, override)
+		if err != nil || prev.step == nil {
+			return grid{}, last, ErrApproval
+		}
+		last = combined
+	}
 	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
 		return grid{}, last, ErrUnavailable
 	}
@@ -132,7 +164,11 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	if err != nil {
 		return grid{}, last, err
 	}
-	lo, hi = maxRat(lo, hlo), minRat(hi, hhi)
+	return effectiveRange(limits, last, grid{maxRat(lo, hlo), minRat(hi, hhi), step}, prev)
+}
+
+func effectiveRange(limits device.Limits, last Approval, current, prev grid) (grid, Approval, error) {
+	lo, hi, step := current.min, current.max, current.step
 	if prev.step != nil {
 		switch {
 		case multiple(prev.step, step):

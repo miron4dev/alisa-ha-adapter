@@ -79,6 +79,9 @@ type Snapshot struct {
 	// Confirmed reports that no earlier write on this thermostat awaits
 	// confirmation, so the temperature attribute is the latest confirmed target.
 	Confirmed bool
+	// Retained is the latest restriction learned by this HA client. The
+	// caller's persisted approval and the live metadata also apply.
+	Retained Approval
 	// Unit is HA's configured temperature unit, which climate attributes use.
 	Unit string
 	// State is the entity state: the HVAC mode, unavailable or unknown.
@@ -253,21 +256,22 @@ func (p Plan) Recheck(d *device.Device, s Snapshot) error {
 	return nil
 }
 
-// CheckTarget checks the dispatched setpoint against current HA metadata.
+// CheckTarget returns the approval to retain even when updated limits
+// exclude the dispatched setpoint.
 // Reapplying a relative request here would add the delta a second time.
-func (p Plan) CheckTarget(s Snapshot) error {
+func (p Plan) CheckTarget(s Snapshot) (Approval, error) {
+	g, approval, err := evaluate(p.Approval.Limits, p.Approval, s, runtimeRange)
 	if !singleTargetMode(s.State) {
-		return ErrUnavailable
+		return approval, ErrUnavailable
 	}
-	g, _, err := evaluate(p.Approval.Limits, p.Approval, s, runtimeRange)
 	if err != nil {
-		return err
+		return approval, err
 	}
 	target, ok := parse([]byte(p.Target))
 	if !ok || g.setpoint(target).Cmp(target) != 0 {
-		return ErrUnconfirmed
+		return approval, ErrUnconfirmed
 	}
-	return nil
+	return approval, nil
 }
 
 // WriteFor returns a copy of the service data only if the plan still matches

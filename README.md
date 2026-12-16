@@ -79,13 +79,15 @@ Start one `WithBudget` context per batch and pass it to every HA call, including
 
 For each authorized thermostat action, serialize planning and execution per device. Call `Client.PrepareTemperature` with the current snapshot, the verified installation unit and the previous approval. Save the returned approval even on failure. Pass the same snapshot and approved plan to `Client.ExecuteTemperature`. Both calls share the batch context. Admission, authorization and duplicate suppression belong to the dispatcher.
 
+Confirmation can further tighten the effective range, including when HA reports a limit that excludes the dispatched target. Before releasing the device guard, read `Client.ThermostatApproval(deviceID)` after execution, including on failure. Persist any tighter approval for discovery and restart. The client enforces these restrictions during planning and at transport handoff, even while the stream lags or reconnects. The caller owns durable storage.
+
 `ExecuteTemperature` rechecks the plan and skips satisfied targets. The underlying `SetTemperature` checks freshness before dialing and again at the first HTTP write after TLS setup. The first write and snapshot publication share a lock. A change to another entity leaves the plan valid. Replacement, removal or disconnect invalidates it. A request already handed off may still complete.
 
 After HA accepts the POST, a matching service change, a fresh stream target or one targeted GET can confirm the result. The current mode, features, units and grid must still support the dispatched target. REST evidence must preserve the dispatched mode. Any metadata it supplies must also permit that target. Missing optional fields inherit the live metadata. Only a nil error means success. A redirect after dispatch leaves the outcome uncertain even though the client refuses to follow it. Never retry automatically.
 
 After a single uncertain call, a fresh target report can restore relative control even if the command never took effect. A room reading alone cannot. Once the stream catches up with the latest REST confirmation, subsequent reports on that subscription take precedence. Someone can manually return to an earlier setpoint.
 
-If overlapping writes or conflicting observations leave the target ambiguous, `Client.Thermostat` marks it unconfirmed. The next valid `PrepareTemperature` call can reconcile it with one bounded GET for that entity. A failed or superseded read yields no executable plan. This recovery never retries the previous POST, changes the live snapshot or generates callbacks. The tracker keeps only the current call and the last unresolved result per thermostat.
+If overlapping writes or conflicting observations leave the target ambiguous, `Client.Thermostat` marks it unconfirmed. The next valid `PrepareTemperature` call can reconcile it with one bounded GET for that entity. A GET matching the preexisting stream value still leaves earlier events outstanding. A later conflicting report requires a fresh read before planning. A failed or superseded read yields no executable plan. This recovery never retries the previous POST, changes the live snapshot or generates callbacks. The tracker keeps only the current call and the last unresolved result per thermostat.
 
 ## Home Assistant state stream
 

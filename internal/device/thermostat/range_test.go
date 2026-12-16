@@ -530,3 +530,34 @@ func TestPreview(t *testing.T) {
 		t.Fatalf("offline runtime approval = %v, %v", a, err)
 	}
 }
+
+func TestRetainedAndPersistedApprovals(t *testing.T) {
+	household := limits("16", "24", "")
+	persisted := Approval{limits("16.00", "24.0", ""), rng("18", "23", "0.5")}
+	s := fixture(t, "heat")
+	s.Retained = Approval{household, rng("17", "21", "1")}
+	want := Approval{household, rng("18", "21", "1")}
+	got, err := Evaluate(household, persisted, s)
+	if err != nil || got != want {
+		t.Fatalf("intersection = %+v, %v", got, err)
+	}
+	s.Current = false
+	if got, err := Evaluate(household, persisted, s); err != ErrUnavailable || got != want {
+		t.Fatalf("lost restriction on outage: %+v, %v", got, err)
+	}
+	s.Current = true
+	s.Retained = Approval{}
+	if afterRestart, err := Evaluate(household, got, s); err != nil || afterRestart != want {
+		t.Fatalf("widened after restore: %+v, %v", afterRestart, err)
+	}
+	for _, bad := range []Approval{
+		{household, rng("23", "24", "1")},
+		{household, rng("17", "21", "0")},
+		{limits("15", "24", ""), rng("17", "21", "1")},
+	} {
+		s.Retained = bad
+		if _, err := Evaluate(household, persisted, s); err == nil {
+			t.Errorf("accepted incompatible restriction %+v", bad)
+		}
+	}
+}

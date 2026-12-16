@@ -474,8 +474,12 @@ func TestCheckDispatchedTarget(t *testing.T) {
 		{"dual target", with(s, "target_temp_high", "23"), ErrMode},
 		{"off", fixture(t, "off"), ErrUnavailable},
 	} {
-		if err := p.CheckTarget(tc.live); !errors.Is(err, tc.want) {
+		a, err := p.CheckTarget(tc.live)
+		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if tc.name == "above new limit" && a.Range.Max != "22" {
+			t.Errorf("lost narrower approval on failure: %+v", a)
 		}
 	}
 }
