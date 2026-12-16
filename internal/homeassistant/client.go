@@ -13,6 +13,7 @@ import (
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
 const (
@@ -108,7 +109,7 @@ func statusError(method string, code int) error {
 	}
 }
 
-func (c *Client) request(ctx context.Context, method, path string, body io.Reader, dst any) error {
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader, dst any, guard *writeGuard) error {
 	ctx, cancel := WithBudget(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -119,15 +120,27 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		return ErrConfig
 	}
 	req.Header.Set("Authorization", "Bearer "+string(c.token))
-	if body != nil {
+	client := *c.http
+	if method == http.MethodPost {
+		base, ok := client.Transport.(*http.Transport)
+		if !ok || guard == nil {
+			return ErrDenied
+		}
+		if !c.Current(guard.basis, guard.entity) {
+			return thermostat.ErrUnavailable
+		}
+		client.Transport = guard.transport(base, req)
 		req.Header.Set("Content-Type", "application/json")
 		// A service body must never be rewindable, even on a stale connection.
 		req.GetBody = nil
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, thermostat.ErrUnavailable) {
+			return thermostat.ErrUnavailable
 		}
 		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 			return ErrTLS

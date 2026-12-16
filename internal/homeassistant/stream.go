@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,16 @@ type StreamUpdate struct {
 type stream struct {
 	running    atomic.Bool
 	generation int64 // owned by the single RunStream loop
+	dispatch   sync.RWMutex
 	latest     atomic.Pointer[liveSnapshot]
+}
+
+// Order every publication and invalidation against the first HTTP write.
+// Snapshot readers remain independent of requests in flight.
+func (s *stream) publish(next *liveSnapshot) {
+	s.dispatch.Lock()
+	s.latest.Store(next)
+	s.dispatch.Unlock()
 }
 
 type liveSnapshot struct {
@@ -135,7 +145,7 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 		heartbeat(ctx, stop, conn, timing)
 	}()
 	defer func() { stop(nil); <-done }()
-	defer c.stream.latest.Store(nil)
+	defer c.stream.publish(nil)
 	var previous *Snapshot
 	for {
 		next, devices, err := apply(c.registry, previous, id, event)
@@ -146,7 +156,7 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 			return previous != nil, context.Cause(ctx)
 		}
 		if next != previous {
-			c.stream.latest.Store(&liveSnapshot{*next, ctx.Done()})
+			c.stream.publish(&liveSnapshot{*next, ctx.Done()})
 			previous = next
 			if observe != nil {
 				observe(StreamUpdate{At: time.Now(), Snapshot: *next, Devices: devices})
