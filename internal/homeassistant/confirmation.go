@@ -39,7 +39,7 @@ func (c *Client) Thermostat(basis Snapshot, entity, unit string) thermostat.Snap
 		if h.active != nil {
 			s.Confirmed = false
 		} else if w := h.latest; w != nil {
-			s.Confirmed = w.confirmed
+			s.Confirmed = w.confirmed && w.report == noReport
 			if s.Confirmed {
 				s.Attributes["temperature"] = []byte(w.target)
 			}
@@ -154,10 +154,14 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 			continue
 		}
 		switch report {
-		case independentReport, ambiguousReport:
+		case conflictingReport:
 			return Uncertain, thermostat.ErrUnconfirmed
 		case matchingReport:
-			return StreamChange, nil
+			// With overlapping writes this may be an earlier report of
+			// the same value. Require independent REST confirmation.
+			if !w.overlap {
+				return StreamChange, nil
+			}
 		}
 		if reports(changed, target) {
 			return ServiceChange, nil

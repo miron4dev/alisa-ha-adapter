@@ -435,6 +435,11 @@ func TestDelayedTarget(t *testing.T) {
 						panic(http.ErrAbortHandler)
 					}
 					io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21.5}}]`)
+				case 3:
+					if r.Method != "GET" || r.RequestURI != "/api/states/climate.heater" {
+						t.Error("expected reconciliation without another write")
+					}
+					io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21.5}}`)
 				default:
 					t.Error("unexpected request")
 				}
@@ -456,9 +461,15 @@ func TestDelayedTarget(t *testing.T) {
 				t.Fatal(got, err)
 			}
 			publishTarget(t, c, "20.500")
-			next, err := nextDelta()
-			if uncertain && err != thermostat.ErrUnconfirmed || !uncertain && (err != nil || next.Target != "22.5") {
-				t.Errorf("after delayed echo: target %q, error %v", next.Target, err)
+			if next, err := nextDelta(); err != thermostat.ErrUnconfirmed {
+				t.Fatalf("used ambiguous target %q, error %v", next.Target, err)
+			}
+			next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, c.Snapshot(), "°C", delta)
+			if err != nil || next.Target != "22.5" || calls.Load() != 3 {
+				t.Fatalf("reconciled target %q, error %v, calls %d", next.Target, err, calls.Load())
+			}
+			if view := c.Thermostat(c.Snapshot(), heater, "°C"); next.Recheck(d, view) != nil {
+				t.Fatal("fresh target missing from dispatch recheck")
 			}
 			publishTarget(t, c, "21.5")
 			if next, err := nextDelta(); err != nil || next.Target != "22.5" {

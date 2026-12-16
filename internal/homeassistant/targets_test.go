@@ -16,12 +16,14 @@ func TestTargetHistory(t *testing.T) {
 		reports []string
 		want    []string // empty means the next relative plan must be blocked
 	}{
-		{"reversed", []json.Number{"20.5", "21.5"}, Readback,
-			[]string{"21.50", "20.5", "22"}, []string{"22.5", "22.5", "23"}},
+		{"manual after sync", []json.Number{"20.5", "21.5"}, Readback,
+			[]string{"21.50", "20.5", "22"}, []string{"22.5", "21.5", "23"}},
 		{"repeated", []json.Number{"20.5", "21.5", "20.5"}, Uncertain,
-			[]string{"20.50", "21.5", "2.05e1"}, []string{"", "", "21.5"}},
+			[]string{"20.50", "21.5", "2.05e1"}, []string{"", "", ""}},
+		{"repeated confirmed", []json.Number{"20.5", "21.5", "20.5"}, ServiceChange,
+			[]string{"20.50", "21.5"}, []string{"", ""}},
 		{"ambiguous", []json.Number{"20.5", "21.5"}, Uncertain,
-			[]string{"22", "20.5", "21.5"}, []string{"", "", "22.5"}},
+			[]string{"22", "20.5", "21.5"}, []string{"", "", ""}},
 		{"denied", []json.Number{"20.5", "21.5"}, Rejected,
 			[]string{"20.5", "19"}, []string{"21.5", "20"}},
 	} {
@@ -57,27 +59,24 @@ func TestTargetHistory(t *testing.T) {
 	}
 }
 
-func TestPendingTargetsBoundAndReconnect(t *testing.T) {
+func TestOverlappingTargetsAndReconnect(t *testing.T) {
 	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })
 	p, basis := planned(t, c)
 	tracker := &c.stream.targets
-	for range maxPendingTargets {
+	for range 100 {
 		w, ok := tracker.begin(basis, heater, p.Target)
 		if !ok {
-			t.Fatal("write refused before bound")
+			t.Fatal("write refused")
 		}
 		tracker.finish(heater, w, Uncertain)
 	}
-	if _, ok := tracker.begin(basis, heater, p.Target); ok {
-		t.Fatal("evicted outstanding write")
-	}
 	publishTarget(t, c, "20.5")
 	if c.Thermostat(c.Snapshot(), heater, "°C").Confirmed {
-		t.Fatal("oldest report resolved the latest write")
+		t.Fatal("uncorrelated report resolved overlapping writes")
 	}
 	w, ok := tracker.begin(c.Snapshot(), heater, "21.5")
 	if !ok {
-		t.Fatal("write refused after space became available")
+		t.Fatal("absolute write refused")
 	}
 	next, _, err := apply(c.registry, nil, 2, []byte(initial))
 	if err != nil {
@@ -97,8 +96,8 @@ func TestPriorReportDuringDispatch(t *testing.T) {
 		conflict bool
 		want     targetReport
 	}{
-		{"prior report only", false, noReport},
-		{"conflict then prior report", true, ambiguousReport},
+		{"prior report only", false, conflictingReport},
+		{"conflict then prior report", true, conflictingReport},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })

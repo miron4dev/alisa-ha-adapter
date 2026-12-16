@@ -1,0 +1,197 @@
+package homeassistant
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptrace"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
+)
+
+func TestManualChangeAfterUnappliedWrite(t *testing.T) {
+	var posts atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			t.Error("unexpected read")
+			return
+		}
+		switch posts.Add(1) {
+		case 1:
+			w.WriteHeader(504)
+		case 2, 3:
+			io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21.5}}]`)
+		default:
+			t.Error("unexpected write")
+		}
+	})
+	p, basis := planned(t, c)
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); got != Uncertain || err != ErrStatus {
+		t.Fatal(got, err)
+	}
+	d, _ := c.registry.Lookup("heater")
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("21.5")}
+	second, err := thermostat.Prepare(d, p.Approval, c.Thermostat(basis, heater, "°C"), absolute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", second, basis); got != ServiceChange || err != nil {
+		t.Fatal(got, err)
+	}
+	publishTarget(t, c, "21.5")
+	publishTarget(t, c, "20.5")
+	current := c.Snapshot()
+	next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, current, "°C", delta)
+	if err != nil || next.Target != "21.5" {
+		t.Errorf("relative target %q, %v", next.Target, err)
+	}
+	next, err = c.PrepareTemperature(t.Context(), "heater", p.Approval, current, "°C", absolute)
+	if err != nil || next.NoOp() {
+		t.Fatalf("absolute command skipped: %v, %v", next.NoOp(), err)
+	}
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", next, current); err != nil || got != ServiceChange || posts.Load() != 3 {
+		t.Fatal(got, err, posts.Load())
+	}
+}
+
+func TestContradictoryREST(t *testing.T) {
+	for name, body := range map[string]string{
+		"mode":     `{"entity_id":"climate.heater","state":"cool","attributes":{"temperature":20.5}}`,
+		"bounds":   `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20.5,"max_temp":20}}`,
+		"features": `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20.5,"supported_features":0}}`,
+		"grid":     `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20.5,"target_temp_step":1}}`,
+	} {
+		for _, stage := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("%s/response=%d", name, stage), func(t *testing.T) {
+				var calls atomic.Int32
+				c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+					if calls.Add(1) > stage {
+						t.Error("unexpected extra request")
+						return
+					}
+					if r.Method == "POST" {
+						if stage == 1 {
+							io.WriteString(w, "["+body+"]")
+						} else {
+							io.WriteString(w, "[]")
+						}
+						return
+					}
+					io.WriteString(w, body)
+				})
+				p, basis := planned(t, c)
+				got, err := c.ExecuteTemperature(t.Context(), "heater", p, basis)
+				if got != Uncertain || err == nil || calls.Load() != stage || c.Thermostat(basis, heater, "°C").Confirmed {
+					t.Fatalf("contradictory evidence: %v, %v", got, err)
+				}
+			})
+		}
+	}
+}
+
+func TestRecoverUnappliedWrite(t *testing.T) {
+	var calls atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) != 1 || r.Method != "POST" {
+			t.Error("unexpected request")
+		}
+		w.WriteHeader(504)
+	})
+	p, basis := planned(t, c)
+	if got, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); got != Uncertain || err != ErrStatus {
+		t.Fatal(got, err)
+	}
+	for _, target := range []string{"21", "22", "19"} {
+		publishTarget(t, c, target)
+	}
+	d, _ := c.registry.Lookup("heater")
+	next, err := thermostat.Prepare(d, p.Approval, c.Thermostat(c.Snapshot(), heater, "°C"), delta)
+	if err != nil || next.Target != "20" {
+		t.Fatal(next.Target, err)
+	}
+}
+
+func TestBoundedReconciliation(t *testing.T) {
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("20.5")}
+	for _, tc := range []struct {
+		name, body string
+		want       error
+	}{
+		{"current target", matching, nil},
+		{"missing target", `{"entity_id":"climate.heater","state":"heat","attributes":{}}`, thermostat.ErrUnconfirmed},
+		{"conflicting mode", `{"entity_id":"climate.heater","state":"cool","attributes":{"temperature":20.5}}`, thermostat.ErrMode},
+		{"malformed", "{", ErrResponse},
+		{"newer stream", matching, thermostat.ErrUnavailable},
+		{"stalled", "", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch calls.Add(1) {
+				case 1:
+					if r.Method != "POST" {
+						t.Error("missing service request")
+					}
+					w.WriteHeader(504)
+				case 2:
+					if r.Method != "GET" || r.RequestURI != "/api/states/climate.heater" {
+						t.Error("unexpected read or retry")
+					}
+					if tc.name == "stalled" {
+						select {
+						case <-r.Context().Done():
+						case <-time.After(2 * time.Second):
+							t.Error("read stayed open")
+						}
+						return
+					}
+					io.WriteString(w, tc.body)
+				default:
+					t.Error("unexpected additional request")
+				}
+			})
+			p, basis := planned(t, c)
+			if got, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); got != Uncertain || err != ErrStatus {
+				t.Fatal(got, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			if tc.name == "newer stream" {
+				next, _, err := apply(c.registry, &basis, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"a":{"temperature":22}}}}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+					GotFirstResponseByte: func() { c.stream.publish(&liveSnapshot{Snapshot: *next}) },
+				})
+			}
+			plan, err := c.PrepareTemperature(ctx, "heater", p.Approval, basis, "°C", absolute)
+			if err != tc.want || calls.Load() != 2 || plan.Approval != p.Approval || plan.NoOp() != (tc.want == nil) || plan.Write != nil {
+				t.Fatalf("plan %v, error %v, calls %d", plan, err, calls.Load())
+			}
+			switch tc.name {
+			case "current target":
+				if got, err := c.ExecuteTemperature(ctx, "heater", plan, basis); got != AlreadySatisfied || err != nil {
+					t.Fatal(got, err)
+				}
+				current, _ := c.Snapshot().Entity(heater)
+				if string(current.Attributes["temperature"]) != "19" {
+					t.Fatal("read changed live state")
+				}
+			case "newer stream":
+				live := c.Thermostat(c.Snapshot(), heater, "°C")
+				if !live.Confirmed || !live.ReportsTarget("22") {
+					t.Fatal("newer stream lost")
+				}
+			default:
+				if c.Thermostat(basis, heater, "°C").Confirmed {
+					t.Fatal("failed read cleared uncertainty")
+				}
+			}
+		})
+	}
+}

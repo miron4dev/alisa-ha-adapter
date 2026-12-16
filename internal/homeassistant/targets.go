@@ -2,13 +2,12 @@ package homeassistant
 
 import (
 	"encoding/json"
-	"slices"
 	"sync"
 )
 
-// The stream can lag several completed REST calls. Keep the outstanding
-// targets in dispatch order, separately from the immutable HA snapshots.
-// A new subscription supplies a fresh full snapshot and resets this history.
+// Track the last REST result separately from the ordered stream. A target
+// value is never a write ID. If the two sources disagree, neither an older
+// command nor a manual change can be inferred from that value alone.
 type targetTracker struct {
 	sync.Mutex
 	generation int64
@@ -16,14 +15,15 @@ type targetTracker struct {
 }
 
 type targetHistory struct {
-	pending []*targetWrite // completed writes still awaiting a stream report
-	latest  *targetWrite   // planning override until the stream catches up
-	active  *targetWrite   // current call, including any readback
+	latest *targetWrite // nil when planning can use the ordered stream directly
+	active *targetWrite
 }
 
 type targetWrite struct {
 	target    json.Number
-	confirmed bool
+	confirmed bool // the POST or a targeted GET confirmed this value
+	overlap   bool // a previous write was still unresolved at dispatch
+	mayRepeat bool // an earlier unresolved write could have the same target
 	report    targetReport
 }
 
@@ -32,13 +32,8 @@ type targetReport uint8
 const (
 	noReport targetReport = iota
 	matchingReport
-	independentReport // conflict with no older writes outstanding
-	ambiguousReport   // conflict while earlier reports are still pending
+	conflictingReport
 )
-
-// Never discard an outstanding write to make room for a new one. An
-// eviction would let its delayed echo masquerade as a fresh observation.
-const maxPendingTargets = 64
 
 func (t *targetTracker) begin(basis Snapshot, entity string, target json.Number) (*targetWrite, bool) {
 	t.Lock()
@@ -51,10 +46,16 @@ func (t *targetTracker) begin(basis Snapshot, entity string, target json.Number)
 		h = new(targetHistory)
 		t.byEntity[entity] = h
 	}
-	if h.active != nil || len(h.pending) >= maxPendingTargets {
+	if h.active != nil {
 		return nil, false
 	}
 	h.active = &targetWrite{target: target}
+	if prior := h.latest; prior != nil {
+		h.active.overlap = true
+		// Once several writes overlap we no longer know all older targets.
+		// Require a fresh read instead of retaining a growing history.
+		h.active.mayRepeat = prior.overlap || prior.target == target
+	}
 	return h.active, true
 }
 
@@ -69,21 +70,29 @@ func (t *targetTracker) finish(entity string, w *targetWrite, result Confirmatio
 	if result == Rejected {
 		return
 	}
-	if w.report != matchingReport {
-		h.pending = append(h.pending, w)
-	}
-	if w.report == independentReport {
-		// Use the independent live target, but keep this write in the
-		// queue in case its echo arrives during a subsequent command.
-		h.latest = nil
-		return
-	}
-	w.confirmed = w.report == matchingReport || w.report == noReport && (result == ServiceChange || result == Readback)
+	w.confirmed = result == ServiceChange || result == Readback
 	h.latest = w
+	h.syncStream()
 }
 
-// observe runs under the same lock as publication. Match the oldest
-// outstanding occurrence first, including when a setpoint is reused.
+// Once the stream and the latest REST confirmation agree, every subsequent
+// target on this subscription is later, even if it equals an older request.
+// With a single uncertain call, a fresh explicit observation supplies the
+// current target independently of whether that call took effect. Overlapping
+// writes need independent evidence before relative commands can resume.
+func (h *targetHistory) syncStream() {
+	w := h.latest
+	if w == nil || w.report == noReport {
+		return
+	}
+	aligned := w.confirmed && w.report == matchingReport && !w.mayRepeat
+	if aligned || !w.confirmed && !w.overlap {
+		h.latest = nil
+	}
+}
+
+// observe runs under the same lock as publication. Only explicit target
+// events participate. A room reading cannot establish a fresh setpoint.
 func (t *targetTracker) observe(next *liveSnapshot) {
 	if next == nil {
 		t.generation, t.byEntity = 0, nil
@@ -99,30 +108,14 @@ func (t *targetTracker) observe(next *liveSnapshot) {
 		if h == nil {
 			continue
 		}
-		e := next.entities[id]
-		i := slices.IndexFunc(h.pending, func(w *targetWrite) bool { return reports(e, w.target) })
-		if i >= 0 {
-			w := h.pending[i]
-			h.pending = slices.Delete(h.pending, i, i+1)
-			w.report, w.confirmed = matchingReport, true
-			continue
-		}
-		if w := h.active; w != nil {
-			switch {
-			case reports(e, w.target):
-				w.report = matchingReport
-			case len(h.pending) == 0:
-				w.report = independentReport
-			default:
-				w.report = ambiguousReport
+		for _, w := range []*targetWrite{h.latest, h.active} {
+			if w != nil {
+				w.report = conflictingReport
+				if reports(next.entities[id], w.target) {
+					w.report = matchingReport
+				}
 			}
 		}
-		if len(h.pending) == 0 {
-			h.latest = nil
-		} else if h.latest != nil {
-			// A target unrelated to any outstanding write has no reliable
-			// ordering against a still-pending REST result.
-			h.latest.confirmed = reports(e, h.latest.target)
-		}
+		h.syncStream()
 	}
 }
