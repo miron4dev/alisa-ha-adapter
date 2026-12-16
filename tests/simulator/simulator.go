@@ -35,6 +35,7 @@ type Frame struct {
 	ID        int // zero echoes the subscription ID
 	Raw       string
 	Interrupt bool // drop the connection before the final fragment
+	Stall     bool // withhold the final fragment while still answering pings
 }
 
 type Record struct {
@@ -283,11 +284,12 @@ func (f Frame) send(ctx context.Context, c *websocket.Conn, id int) bool {
 			return false
 		}
 	}
-	if f.Interrupt {
-		// Force a non-final fragment through the buffered writer. The caller
-		// closes the transport without sending the continuation.
+	if f.Interrupt || f.Stall {
+		// Force a non-final fragment through the buffered writer.
 		if writer, err := c.Writer(ctx, websocket.MessageText); err == nil {
-			_, _ = writer.Write(append(data[:len(data)/2], strings.Repeat(" ", 8192)...))
+			if _, err := writer.Write(append(data[:len(data)/2], strings.Repeat(" ", 8192)...)); err == nil && f.Stall {
+				<-ctx.Done()
+			}
 		}
 		return false
 	}

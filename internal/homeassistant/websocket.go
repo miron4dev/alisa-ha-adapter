@@ -8,12 +8,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
 
-var ErrSubscription = errors.New("HA subscription refused")
+const messageTimeout = 3 * time.Second
+
+var (
+	ErrSubscription   = errors.New("HA subscription refused")
+	ErrMessageTimeout = errors.New("HA message completion timed out")
+)
 
 // A dropped transport is never a successful WebSocket message boundary.
 // With coder/websocket a bare EOF while waiting for a continuation can
@@ -72,7 +78,20 @@ type message struct {
 
 func receive(ctx context.Context, conn *websocket.Conn) (message, error) {
 	var msg message
-	kind, data, err := conn.Read(ctx)
+	// Reader waits for the first data frame. Idle connections may keep
+	// answering heartbeats indefinitely. Once a message starts, pongs and
+	// continuation frames must never extend its completion deadline.
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	kind, reader, err := conn.Reader(readCtx)
+	var data []byte
+	if err == nil {
+		timer := time.AfterFunc(messageTimeout, cancel)
+		data, err = io.ReadAll(reader)
+		if !timer.Stop() && ctx.Err() == nil {
+			return msg, ErrMessageTimeout
+		}
+	}
 	switch {
 	case ctx.Err() != nil:
 		return msg, context.Cause(ctx)

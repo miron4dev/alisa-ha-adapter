@@ -197,3 +197,45 @@ func TestStreamHeartbeatAndBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamIncompleteMessageWithHealthyPongs(t *testing.T) {
+	t.Parallel()
+	// Leave the connection idle longer than the message deadline before
+	// starting the incomplete update. Only the latter should time out.
+	const idle = messageTimeout + 500*time.Millisecond
+	stalled := simulator.ThermostatSnapshot(heater, 23)
+	stalled.Delay, stalled.Stall = idle, true
+	c, s := streamClient(t,
+		simulator.Session{Frames: []simulator.Frame{simulator.ThermostatSnapshot(heater, 21), stalled}},
+		simulator.Session{Frames: []simulator.Frame{simulator.ThermostatSnapshot(heater, 19)}},
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	timing := streamTiming{setup: time.Second, interval: 100 * time.Millisecond, timeout: time.Second, retry: func(time.Duration) time.Duration { return 0 }}
+	var events []StreamUpdate
+	err := c.runStream(ctx, func(u StreamUpdate) {
+		events = append(events, u)
+		if u.Fault != nil && c.Snapshot().Generation() != 0 {
+			t.Fatal("stale snapshot after message timeout")
+		}
+		if len(events) == 3 {
+			cancel()
+		}
+	}, timing)
+	if err != context.Canceled || len(events) != 3 {
+		t.Fatalf("stream returned %v after %d events, journal %+v", err, len(events), s.Journal())
+	}
+	lost := events[1]
+	elapsed := lost.At.Sub(events[0].At)
+	if lost.Fault != ErrMessageTimeout || elapsed < idle+messageTimeout-200*time.Millisecond || elapsed > idle+messageTimeout+time.Second || len(lost.Devices) == 0 {
+		t.Fatalf("unexpected disconnect after %v: %v", lost.At.Sub(events[0].At), lost.Fault)
+	}
+	journal := s.Journal()
+	if len(journal) != 2 || journal[0].Pings < 50 {
+		t.Fatalf("expected heartbeats during incomplete message: %+v", journal)
+	}
+	e, ok := events[2].Snapshot.Entity(heater)
+	if !ok || string(e.Attributes["temperature"]) != "19" || events[2].Snapshot.Generation() != 2 {
+		t.Fatal("missing replacement snapshot")
+	}
+}
