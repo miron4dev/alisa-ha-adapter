@@ -1,0 +1,274 @@
+# Architecture: Alisa Home Assistant Adapter
+
+This document explains how Yandex Smart Home, the HA Adapter, and Home Assistant (HA) talk to each other, the key nuances of webhooks, REST, and WebSockets, and every field involved in thermostat control.
+
+---
+
+## 1. High-Level System Overview
+
+The adapter runs as a single Go binary inside a private network that can reach Home Assistant while exposing only its public HTTPS routes to Yandex Smart Home and the linking browser.
+
+```mermaid
+flowchart LR
+    User["Family Speaker or App"] --> Yandex["Yandex Smart Home"]
+    Yandex -->|"Sync HTTPS Webhook (REST)\ndiscovery, query, action, unlink"| Adapter["HA Adapter (Go)"]
+    Adapter -->|"Async HTTPS Callbacks (REST)\nstate & discovery notifications"| Dialogs["Yandex Dialogs API"]
+    Adapter -->|"Private HTTPS REST\n/api/config, /api/states, /api/services"| HA["Home Assistant"]
+    HA -->|"Private WSS Stream\n/api/websocket (subscribe_entities)"| Adapter
+```
+
+### Trust Boundaries and Credentials
+
+The adapter keeps three credentials and two HTTP transports completely separate:
+
+| Credential | Where it is sent | TLS trust |
+| --- | --- | --- |
+| Adapter OAuth access & refresh tokens | Received from Yandex on public HTTPS routes | Public HTTPS server TLS |
+| HA long-lived access token | Sent only to the configured HA origin (`Authorization: Bearer` on REST, `auth` message on WebSocket) | Optional private `home_assistant.ca_file` scoped only to HA |
+| Yandex Dialogs notification token | Sent only to `dialogs.yandex.net` (`Authorization: OAuth`) | Standard public system roots (never trusts `home_assistant.ca_file`) |
+
+- **No HTTP redirects**: Both HA REST, HA WebSocket upgrade, and Yandex callbacks disable redirects (`http.ErrUseLastResponse`). Any `3xx` response is treated as an error so tokens can never be forwarded to another host.
+- **Closed allowlist**: Only devices and entities declared in the validated YAML config can be subscribed to, read, or written. Caller `custom_data` never changes routing, target entities, or limits.
+
+---
+
+## 2. Communication Nuances: Webhook, REST, and WebSocket
+
+### 2.1 Yandex <-> Adapter (Synchronous Webhook REST)
+
+Yandex Smart Home calls the adapter's public HTTPS endpoint synchronously:
+
+| Endpoint | Purpose | Auth |
+| --- | --- | --- |
+| `HEAD /v1.0`, `HEAD /v1.0/` | Availability probe (200, empty body, no redirect) | None |
+| `GET /v1.0/user/devices` | Discovery: returns device descriptors and effective thermostat ranges | Bearer token |
+| `POST /v1.0/user/devices/query` | Reads current live state from the synchronized HA WebSocket snapshot | Bearer token |
+| `POST /v1.0/user/devices/action` | Executes temperature commands and returns per-capability `DONE` or `ERROR` | Bearer token |
+| `POST /v1.0/user/unlink` | Revokes the local link and cancels queued outbound work | Bearer token |
+
+Key webhook and REST nuances:
+
+- **Strict latency budgets**:
+  - Yandex gives **3 seconds** total including network transit.
+  - The adapter enforces a **2-second** budget for the whole request batch.
+  - All Home Assistant work for a batch shares a single **1.5-second** deadline (`WithBudget`), covering per-thermostat lock wait, optional pre-read `G₀`, `POST`, optional confirming read `G`, and optional WebSocket wait. No phase gets a fresh 1.5-second timer.
+  - If Yandex or the client disconnects early, the adapter cancels in-flight HA calls right away.
+- **No blind retries**:
+  - A thermostat write (`POST /api/services/climate/set_temperature`) is sent **at most once** per accepted logical request.
+  - If a write fails before the first HTTP bytes reach HA, it is `OutcomeNotSent` (safe).
+  - If HA explicitly returns `401`, `403`, or `404` on `POST`, it is `OutcomeRejected` (HA refused the call; the previous confirmed target stays valid).
+  - If HA returns `5xx`, `204`, `3xx`, malformed JSON, a TCP reset, or times out after bytes were sent, the result is `OutcomeUncertain`: the adapter never retries automatically, returns an error (`DEVICE_UNREACHABLE` for timeout/reset/unconfirmed, `INTERNAL_ERROR` for unexpected status/format/redirect/auth), and marks the thermostat target ambiguous.
+- **Per-thermostat serialization**:
+  - Commands for the same thermostat run one at a time. If the wait exceeds the caller budget, the waiting command returns `DEVICE_BUSY` without touching HA.
+  - Commands for different thermostats run in parallel without blocking each other.
+
+### 2.2 Adapter -> Yandex (Asynchronous Callbacks)
+
+When real device state or discovery ranges change in Home Assistant, the adapter pushes updates asynchronously to Yandex Dialogs:
+
+- **State callback**: `POST https://dialogs.yandex.net/api/v1/skills/{skill_id}/callback/state`
+- **Discovery callback**: `POST https://dialogs.yandex.net/api/v1/skills/{skill_id}/callback/discovery`
+
+Key callback nuances:
+
+- **Live WebSocket source of truth**: Query and callbacks always follow the live HA WebSocket stream. Confirming a command over REST does **not** invent a fake WebSocket update or sensor measurement. If REST confirmed `20.5 °C` while WebSocket still shows `19 °C`, a query may briefly return `19 °C` until the real HA event arrives, while the next relative command (`+1 °C`) still uses the confirmed `20.5 °C` base.
+- **Event ordering and batching**: Callbacks keep non-decreasing per-device `ts` timestamps, group up to 5 devices per request, suppress unchanged repeats, and require HTTP `202` with `status: ok` before advancing the accepted projection.
+- **Revocation on `UNKNOWN_USER`**: A verified HTTP `400` with `error_code: UNKNOWN_USER` for the active link stops callbacks and revokes the local link.
+
+### 2.3 Adapter <-> Home Assistant (WebSocket + Scoped REST)
+
+The adapter combines a single live WebSocket stream with narrowly scoped REST calls:
+
+1. **WebSocket stream (`/api/websocket`) — primary state channel**:
+   - Connects once, completes `auth_required -> auth -> auth_ok`, and sends `subscribe_entities` with a non-empty deduplicated list of configured entities (an empty list in HA would subscribe to every entity in the house).
+   - Waits for both `result: {success: true}` and the initial full `"a"` snapshot before marking the stream current.
+   - Applies compact incremental events (`a` add, `c` change with `+` additions and `-` attribute removals, `r` remove) atomically before notifying observers.
+   - Runs periodic heartbeats. On disconnect, heartbeat timeout, or malformed frame, invalidates the current snapshot immediately and reconnects with exponential backoff (`1s` to `8s` with jitter).
+   - **Generation isolation**: Each connection gets a new monotonic `subGen`. State is never merged across connections, and late REST responses from an old generation are discarded. There is no periodic REST polling fallback.
+
+2. **Scoped REST calls — validation, writes, and bounded readback only**:
+   - `GET /api/config`: Called once per new WebSocket subscription to verify that HA's installation temperature unit is `°C`. Until verified for the current `subGen`, thermostat writes are blocked and WS frames cannot narrow saved limits.
+   - `POST /api/services/climate/set_temperature`: The only write endpoint in v1. The JSON body contains **only** `entity_id` and numeric `temperature` (never `hvac_mode`, so HA preserves the current `heat`/`cool` mode).
+   - `GET /api/states/{entity_id}`: Used only for targeted per-entity reads:
+     - **`G₀` (pre-planning read)**: Executed before planning (for both relative and absolute commands) whenever the thermostat is in `targetAmbiguous` or `eligibilityRevoked` state, up to the next full WebSocket reconnect.
+     - **`G` (post-write readback)**: Executed at most once after an accepted HTTP `200` `POST` when neither the `POST` body nor a qualifying WebSocket event already confirmed the requested target.
+
+### 2.4 Thermostat Write Sequence
+
+```mermaid
+sequenceDiagram
+    participant Y as Yandex
+    participant A as HA Adapter
+    participant REST as HA REST
+    participant WS as HA WebSocket
+
+    Y->>A: POST /v1.0/user/devices/action (within 2s / 1.5s HA budget)
+    Note over A: 1. Validate device, capability, value (no HA call on error)
+    Note over A: 2. Acquire per-thermostat lock (DEVICE_BUSY on timeout)
+
+    opt targetAmbiguous OR eligibilityRevoked
+        A->>REST: G0: GET /api/states/{entity_id}
+        REST-->>A: 200 state (or 404 -> eligibilityRevoked)
+        Note over A: Retain valid bounds; reject if controlRev changed during G0
+    end
+
+    Note over A: 3. Plan target on exact decimal grid (no-op -> DONE, 0 POST)
+
+    A->>REST: TLS connect -> pre-wire check (subGen, controlRev, limits)
+    A->>REST: P: POST /api/services/climate/set_temperature {"entity_id", "temperature"}
+    REST-->>A: 200 [] or [changed_states]
+
+    alt Confirmed by POST or qualifying WS event
+        A-->>Y: 200 DONE
+    else Accepted but not yet confirmed
+        A->>REST: G: GET /api/states/{entity_id} (canceled early if qualifying WS arrives)
+        REST-->>A: 200 state
+        alt Exact target match in G
+            A-->>Y: 200 DONE
+        else Valid differing target in G
+            WS-->>A: Wait for qualifying WS match until original 1.5s deadline
+            A-->>Y: 200 DONE (if matched in time) or DEVICE_UNREACHABLE (Uncertain)
+        end
+    end
+```
+
+### 2.5 Why Confirmation Needs Orthogonal State
+
+A temperature number in HA is **not** a unique command ID. If command 1 (`20.5 °C`) timed out with `504` and command 2 (`20.5 °C`) later runs, a WebSocket event reporting `20.5 °C` might be a delayed echo of command 1.
+
+To handle all interleavings cleanly without a growing ledger and without trusting HA timestamps, the adapter separates thermostat state into five orthogonal layers:
+
+1. **Subscription generation (`subGen`)**: Resets per-subscription target ambiguity and eligibility flags when a fresh full WebSocket snapshot arrives after reconnect, while keeping persisted safety limits.
+2. **Monotonic control revision (`controlRev`)**: Incremented on every change to control fields (`state`, target, bounds, step, features, modes, unit, removal, or reconnect), but **not** incremented when only room measurements (`current_temperature` or `current_humidity`) update. Checked right before the first HTTP bytes leave the TLS socket, catching ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
+3. **Target certainty (`restAhead`, `targetAmbiguous`, bounded echo marker)**:
+   - A single REST-confirmed write ahead of WebSocket sets `restAhead`. If the matching WS target arrives first, it syncs cleanly without ambiguity.
+   - An uncertain write, a second write before WS catches up, or an unexpected WS target while `restAhead` switches the thermostat to `targetAmbiguous` for the rest of that subscription.
+   - In `targetAmbiguous` mode, every valid command (relative or absolute) runs `G₀` first, and a fixed-capacity replay-echo marker blocks WS confirmation for targets that could be delayed echoes of earlier writes (requiring REST `POST` or `G` confirmation instead).
+4. **Eligibility revocation (`eligibilityRevoked`)**: Set on `GET 404`, explicit `off`, lost single-target support, dual-target mode, mode switch, or incompatible metadata. A partial temperature-only patch cannot clear it; only a strictly full valid `G₀`, a full valid WS state, or a fresh subscription clears it.
+5. **Safety limits (`approved`, `gridBlocked`, `verifiedGen`, `corruptApproval`)**: Restored at startup before live data, verified per subscription for `°C`, narrowed immediately by every valid Celsius observation (from WS, `POST`, `G₀`, or `G` — even during `off`, lost support, or failed commands), and never widened automatically. Incompatible steps narrow bounds onto the last allowed grid while setting `gridBlocked`; degenerate intersections (`< 2` points) keep the last valid discovery descriptor while blocking writes until a valid `>= 2`-point intersection returns.
+
+---
+
+## 3. Complete Thermostat Fields Reference
+
+### 3.1 Operator Configuration Fields (`config.yaml`)
+
+Declared by the operator under `devices[]` in the strict YAML configuration file:
+
+| Field | Type | Required | Purpose |
+| --- | --- | --- | --- |
+| `id` | string | Yes | Stable Yandex logical device ID (unique within the skill; never reused for another device or type). |
+| `type` | string | Yes | Must be `thermostat` for writable heating/cooling control. |
+| `name` | string | Yes | Display name shown in Yandex Smart Home (operator text; changing it does not widen saved limits). |
+| `room` | string | Yes | Room name shown in Yandex Smart Home (operator text; changing it does not widen saved limits). |
+| `entity` | string | Yes | Single HA `climate.*` entity ID. Only one thermostat device may write to a given HA entity. |
+| `min` | decimal string | Yes | Household-approved minimum target temperature in °C. Must be strictly less than `max`. |
+| `max` | decimal string | Yes | Household-approved maximum target temperature in °C. Changing `min`, `max`, or `step` in config is the operator's explicit approval of a new range. |
+| `step` | decimal string | No | Optional device-verified temperature step in °C. Used when HA omits `target_temp_step`, or to coarsen HA's step by a positive whole multiple. |
+
+---
+
+### 3.2 Home Assistant `climate.*` Entity Fields
+
+Read from HA WebSocket (`subscribe_entities`) and scoped REST (`/api/states/{entity_id}` and `/api/services/climate/set_temperature`):
+
+| HA Field | JSON Type | Control Rev? | Purpose and Rules |
+| --- | --- | --- | --- |
+| `entity_id` | string | N/A | Must exactly match the configured `climate.*` entity. Mismatches fail with `INTERNAL_ERROR`. |
+| `state` | string | Yes | Current HVAC mode (`heat`, `cool`, `off`, `heat_cool`, `unavailable`, `unknown`, etc.). V1 allows writes only when active mode is `heat` or `cool`. `off` -> `DEVICE_OFF`; `unavailable`/`unknown`/missing -> `DEVICE_UNREACHABLE`; other modes -> `INVALID_ACTION`. Switching `heat <-> cool` mid-write blocks `DONE`. |
+| `attributes.temperature` | JSON number | Yes | **Target setpoint** in °C (never a room measurement). Must be finite and numeric. Used as base for relative commands and checked with exact decimal equality (no rounding) for confirmation. |
+| `attributes.current_temperature` | JSON number | **No** | Measured room temperature. Exposed only via `sensor.climate` if configured. Never used as target base or confirmation proof. Updating it alone does **not** increment `controlRev` and does **not** cancel an in-flight plan. |
+| `attributes.current_humidity` | JSON number | **No** | Measured room humidity. Exposed only via `sensor.climate` if configured. Updating it alone does **not** increment `controlRev`. |
+| `attributes.min_temp` | JSON number | Yes | Hardware minimum target temperature in °C. Intersected with configured `min` and persisted `approved.Range.Min`, rounded inward to the step grid. Must satisfy `min_temp <= max_temp`. |
+| `attributes.max_temp` | JSON number | Yes | Hardware maximum target temperature in °C. Intersected with configured `max` and persisted `approved.Range.Max`, rounded inward to the step grid. |
+| `attributes.target_temp_step` | JSON number | Yes | Hardware setpoint step in °C (positive). If absent, configured `step` is required. Incompatible steps block writes while still narrowing valid bounds onto the last allowed grid. |
+| `attributes.supported_features` | unsigned integer | Yes | HA `ClimateEntityFeature` bitmask. Bit `1` (`TARGET_TEMPERATURE`) is required for single-target writes. Missing/malformed -> `INTERNAL_ERROR`; bit `1` unset -> `INVALID_ACTION`. |
+| `attributes.hvac_modes` | array of strings | Yes | Non-empty strings listing modes supported by the device. Must contain `heat` or `cool`, and must include the current active mode when active. |
+| `attributes.target_temp_low` | JSON number or `null` | Yes | Dual-target lower bound. Must be absent or `null` in v1; a numeric value rejects writes with `INVALID_ACTION`. |
+| `attributes.target_temp_high` | JSON number or `null` | Yes | Dual-target upper bound. Must be absent or `null` in v1; a numeric value rejects writes with `INVALID_ACTION`. |
+| `attributes.temperature_unit` | string (optional) | Yes | Optional per-entity unit override. When present, must equal `"°C"` (matching HA's `/api/config` `unit_system.temperature`). Any mismatch rejects the observation without corrupting saved limits. |
+
+#### HA Compact WebSocket Envelope Fields (`subscribe_entities`)
+
+| Wire Key | Meaning |
+| --- | --- |
+| `a` (top-level) | Entity additions (full state snapshot for each entity). Required for the initial event. |
+| `c` (top-level) | Incremental entity changes containing `+` (added/updated fields) and/or `-` (removed attribute names under `a`). |
+| `r` (top-level) | List of removed entity IDs (deletes the entity from the live snapshot and increments `controlRev`). |
+| `s` (inside entity) | Entity `state` string. |
+| `a` (inside entity) | Entity `attributes` map (merged on `+`, deleted by key on `-`). |
+| `c`, `lc`, `lu` | HA context and last-changed/last-updated timestamps. Accepted on the wire and intentionally ignored — confirmation and ordering never depend on HA timestamps. |
+
+---
+
+### 3.3 Yandex Smart Home Thermostat Fields
+
+#### Discovery (`GET /v1.0/user/devices`)
+
+| Field | Value / Type | Meaning |
+| --- | --- | --- |
+| `id` | string | Configured logical device ID. |
+| `name`, `room` | string | Configured device name and room. |
+| `type` | `"devices.types.thermostat"` | Yandex device type for thermostats. |
+| `status_info.reportable` | `true` | Adapter sends asynchronous availability callbacks. |
+| `capabilities[0].type` | `"devices.capabilities.range"` | Single writable capability in v1. |
+| `capabilities[0].retrievable` | `true` | Current target can be queried. |
+| `capabilities[0].reportable` | `true` | Target changes are reported via callbacks. |
+| `capabilities[0].parameters.instance` | `"temperature"` | Target temperature instance. |
+| `capabilities[0].parameters.unit` | `"unit.temperature.celsius"` | Always Celsius in v1. |
+| `capabilities[0].parameters.random_access` | `true` | Supports setting an exact temperature directly. |
+| `capabilities[0].parameters.range.min` | number | Effective approved minimum on the grid (`approved.Range.Min`). |
+| `capabilities[0].parameters.range.max` | number | Effective approved maximum on the grid (`approved.Range.Max`). |
+| `capabilities[0].parameters.range.precision` | number | Effective approved step (`approved.Range.Precision`). |
+
+#### Query (`POST /v1.0/user/devices/query`) & State Callbacks
+
+| Field | Value / Type | Meaning |
+| --- | --- | --- |
+| `capabilities[0].state.instance` | `"temperature"` | Target temperature instance. |
+| `capabilities[0].state.value` | number | Live HA `attributes.temperature` from the WebSocket snapshot (never room temperature). |
+| `error_code` | string (on device error) | Set when the thermostat is unavailable/offline; capability state is omitted. |
+
+#### Action Request & Response (`POST /v1.0/user/devices/action`)
+
+| Field | Direction | Type / Values | Meaning |
+| --- | --- | --- | --- |
+| `capabilities[0].type` | Request & Response | `"devices.capabilities.range"` | Must match the thermostat's single supported capability (`INVALID_ACTION` otherwise). |
+| `state.instance` | Request & Response | `"temperature"` | Must be `temperature` (`INVALID_ACTION` otherwise). |
+| `state.value` | Request | finite JSON number | Requested absolute target or relative delta (`INVALID_VALUE` for strings, `null`, booleans, overflow, etc.). |
+| `state.relative` | Request (optional) | boolean (default `false`) | `true` adds `value` to the latest confirmed target; `false` or omitted sets an absolute target. Non-boolean -> `INVALID_VALUE`. |
+| `state.action_result.status` | Response | `"DONE"` or `"ERROR"` | Result of executing and confirming the command. |
+| `state.action_result.error_code` | Response (on error) | `DEVICE_NOT_FOUND`, `INVALID_ACTION`, `INVALID_VALUE`, `DEVICE_OFF`, `DEVICE_BUSY`, `DEVICE_UNREACHABLE`, `INTERNAL_ERROR` | Standardized Yandex error code (raw HA errors are never exposed). |
+
+---
+
+### 3.4 Adapter Internal Thermostat State & Component Result Fields
+
+#### Internal Orthogonal State (`internal/homeassistant`, per writable entity)
+
+| Field | Layer | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `execLock` | Concurrency | Process | Size-1 channel serializing actions on this thermostat while keeping other thermostats parallel. |
+| `subGen` | WebSocket | Current WS session | Active subscription generation ID. Resets target certainty and eligibility flags on reconnect. |
+| `controlRev` (`Snapshot.revs[entity]`) | WebSocket | Monotonic in session | Increments on any control-field change or removal; ignores room-only `current_temperature` / `current_humidity`. Used by the pre-wire guard to catch ABA changes. |
+| `restAhead` | Target certainty | Current WS session | `true` when one REST-confirmed write has not yet appeared on the WebSocket stream. |
+| `restTarget` | Target certainty | Current WS session | Canonical decimal target of that single ahead write (used as base for the next delta without overwriting query). |
+| `targetAmbiguous` | Target certainty | Until reconnect | `true` after any uncertain write, second write while `restAhead`, or unexpected WS target while `restAhead`. Forces a fresh `G₀` before every valid command until a new subscription's full snapshot arrives. |
+| `replayTargets` / `replayOverflow` | Target certainty | Until reconnect | Bounded set (max 64 canonical targets + overflow flag) of targets previously sent or uncertain on this `subGen`. Blocks WS confirmation of potential delayed echoes in ambiguous mode. |
+| `inFlight` (`activeWrite`) | Execution | Single action | Tracks the active POST's `gen`, `plan`, `target`, `mode`, `allowWS`, live WS status (`wsNone`/`wsMatched`/`wsConflicted`), `wsRevoked`, and wakeup channel `notify`. |
+| `eligibilityRevoked` | Eligibility | Until full recovery / reconnect | `true` after `GET 404`, explicit `off`, lost support, dual-target, mode switch, or contradictory metadata. Cleared only by a strictly full valid `G₀`, full valid WS state, or reconnect. |
+| `limits` | Limits | Config revision | Immutable household-approved `min`, `max`, `step` from compiled config. |
+| `approved` | Limits | Persisted across restarts | Last valid effective `thermostat.Approval` (`Limits` + aligned `Range`). Tightens monotonically; preserved during outages and temporary `< 2`-point intersections. |
+| `corruptApproval` | Limits | Until operator fix | `true` when restored persisted approval failed validation (blocks writes with `INTERNAL_ERROR` and never self-heals from a wide snapshot). |
+| `verifiedGen` | Limits | Current WS session | Latest `subGen` for which `/api/config` confirmed `"°C"`. Blocks writes and limit narrowing on unverified or non-°C connections. |
+| `gridBlocked` | Limits | Until compatible grid | `true` when HA reports invalid bounds, an incompatible step, or `< 2` points in the intersection; clears automatically when a valid compatible intersection returns. |
+
+#### Public Component Result (`homeassistant.ActionResult`)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `Outcome` | `ActionOutcome` | Separates write certainty from error codes: `OutcomeDone`, `OutcomeNotSent` (0 POST), `OutcomeRejected` (POST 401/403/404), or `OutcomeUncertain` (sent to HA, final state unknown). |
+| `Code` | string | Public Yandex error code (empty on `OutcomeDone`). |
+| `Target` | `json.Number` | Confirmed canonical target temperature on `OutcomeDone`. |
+| `Approval` | `thermostat.Approval` | Latest valid effective approval to persist and advertise in discovery (returned even on error). |
+| `Err` | error | Sanitized internal error (never contains tokens, raw URLs, or upstream response dumps). |

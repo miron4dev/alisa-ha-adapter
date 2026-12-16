@@ -110,6 +110,54 @@ func singleTargetMode(mode string) bool {
 	return mode == "heat" || mode == "cool"
 }
 
+// ValidateRequest checks that the raw JSON value is a finite number and the
+// optional relative flag is a boolean.
+func ValidateRequest(r Request) error {
+	_, _, err := r.parse()
+	return err
+}
+
+// CanonicalTarget returns the exact canonical decimal representation of
+// attributes.temperature when present and finite.
+func (s Snapshot) CanonicalTarget() (json.Number, bool) {
+	v, ok := s.number(attrTarget)
+	if !ok {
+		return "", false
+	}
+	return json.Number(decimal(v)), true
+}
+
+// ReportsTarget checks whether s explicitly reports an active single-target
+// setpoint exactly equal to target with no conflicting unit or dual-target
+// attributes.
+func (s Snapshot) ReportsTarget(target json.Number) bool {
+	if !singleTargetMode(s.State) || s.dualTarget() {
+		return false
+	}
+	if raw, present := s.Attributes["temperature_unit"]; present {
+		var unit string
+		if json.Unmarshal(raw, &unit) != nil || unit != device.Temperature.Unit().HA {
+			return false
+		}
+	}
+	got, ok := s.number(attrTarget)
+	want, valid := parse([]byte(target))
+	return ok && valid && got.Cmp(want) == 0
+}
+
+// TargetAllowed reports whether p.Target lies on the approved grid of a.
+func (p Plan) TargetAllowed(a Approval) bool {
+	if p.Target == "" || a == (Approval{}) {
+		return false
+	}
+	g, ok := parseRange(a.Range)
+	if !ok {
+		return false
+	}
+	target, valid := parsePlain(string(p.Target))
+	return valid && g.setpoint(target).Cmp(target) == 0
+}
+
 // Request is one range capability from a Yandex action. Value and Relative
 // keep their raw JSON so that wrong types map to INVALID_VALUE.
 type Request struct {

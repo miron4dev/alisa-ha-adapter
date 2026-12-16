@@ -15,6 +15,8 @@ import (
 type Snapshot struct {
 	generation int64
 	entities   map[string]*climate.Entity
+	revs       map[string]uint64      // monotonic control-field revision per entity
+	events     map[string]entityEvent // semantic summary of entities touched in this event
 }
 
 // Generation identifies the subscription, or zero when no snapshot is current.
@@ -54,7 +56,12 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 	if jsonv2.Unmarshal(data, &event) != nil || len(event) == 0 {
 		return nil, nil, ErrResponse
 	}
-	next := &Snapshot{generation, make(map[string]*climate.Entity)}
+	next := &Snapshot{
+		generation: generation,
+		entities:   make(map[string]*climate.Entity),
+		revs:       make(map[string]uint64),
+		events:     make(map[string]entityEvent),
+	}
 	if previous == nil {
 		if len(event) != 1 || event["a"] == nil {
 			return nil, nil, ErrResponse
@@ -64,6 +71,7 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 			return nil, nil, ErrResponse
 		}
 		maps.Copy(next.entities, previous.entities)
+		maps.Copy(next.revs, previous.revs)
 	}
 
 	touched := make(map[string]bool)
@@ -87,6 +95,8 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 			}
 			if op == "r" {
 				delete(next.entities, id)
+				next.revs[id]++
+				next.events[id] = entityEvent{controlChanged: true, targetReported: true}
 				continue
 			}
 			var base *climate.Entity
@@ -96,11 +106,15 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 					return nil, nil, ErrResponse
 				}
 			}
-			entity, err := compact(data, base)
+			entity, ev, err := compact(data, base)
 			if err != nil {
 				return nil, nil, err
 			}
 			next.entities[id] = entity
+			if ev.controlChanged {
+				next.revs[id]++
+			}
+			next.events[id] = ev
 		}
 	}
 	if previous != nil && len(touched) == 0 {
