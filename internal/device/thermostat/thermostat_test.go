@@ -417,3 +417,40 @@ func TestWriteForPreciseTarget(t *testing.T) {
 		t.Errorf("precise write = %+v, %v", w, ok)
 	}
 }
+
+func TestReportsTarget(t *testing.T) {
+	s := fixture(t, "heat")
+	for _, raw := range []string{"21", "21.00", "2.1e1"} {
+		if !target(s, raw).ReportsTarget("21") {
+			t.Errorf("rejected equivalent target %s", raw)
+		}
+	}
+	for _, observed := range []Snapshot{
+		target(s, "21.000000000000001"), target(s, `"21"`), target(s, "null"),
+		target(s, "1e999"), with(s, "temperature_unit", `"°F"`),
+		with(s, "target_temp_low", "20"), {State: "unavailable", Attributes: s.Attributes},
+	} {
+		if observed.ReportsTarget("21") {
+			t.Error("accepted incompatible target")
+		}
+	}
+}
+
+func TestRecheckPlan(t *testing.T) {
+	d := lookup(t, load(t, "household"), "living-heat")
+	s := fixture(t, "heat")
+	for _, r := range []Request{relative("2"), absolute("21")} {
+		p, err := Prepare(d, Approval{}, s, r)
+		if err != nil || p.Recheck(d, s) != nil {
+			t.Fatalf("rejected original plan: %v", err)
+		}
+		if err := p.Recheck(d, target(s, "20")); err != ErrUnconfirmed {
+			t.Fatalf("rechecked with changed target: %v", err)
+		}
+		uncertain := s
+		uncertain.Confirmed = false
+		if err := p.Recheck(d, uncertain); err != ErrUnconfirmed {
+			t.Fatalf("rechecked with uncertain target: %v", err)
+		}
+	}
+}

@@ -110,6 +110,23 @@ func singleTargetMode(mode string) bool {
 	return mode == "heat" || mode == "cool"
 }
 
+// ReportsTarget compares an observed single setpoint with a planned target.
+// REST change lists may omit the range metadata used during planning.
+func (s Snapshot) ReportsTarget(target json.Number) bool {
+	if !singleTargetMode(s.State) || s.dualTarget() {
+		return false
+	}
+	if raw, present := s.Attributes["temperature_unit"]; present {
+		var unit string
+		if json.Unmarshal(raw, &unit) != nil || unit != device.Temperature.Unit().HA {
+			return false
+		}
+	}
+	got, ok := s.number(attrTarget)
+	want, valid := parse([]byte(target))
+	return ok && valid && got.Cmp(want) == 0
+}
+
 // Request is one range capability from a Yandex action. Value and Relative
 // keep their raw JSON so that wrong types map to INVALID_VALUE.
 type Request struct {
@@ -142,6 +159,10 @@ type Plan struct {
 	Target json.Number
 	// Write is nil on errors and successful no-ops.
 	Write *Write
+	// Retain the bounded, validated input for a final check against the
+	// latest confirmed target, which can change before the stream catches up.
+	value    string
+	relative bool
 }
 
 // NoOp reports a successful request that needs no HA call.
@@ -202,12 +223,34 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 		value.Add(value, target)
 	}
 	t := g.setpoint(value)
+	p.value, p.relative = string(r.Value), relative
 	p.Target = json.Number(decimal(t))
 	if s.Confirmed && t.Cmp(target) == 0 {
 		return p, nil
 	}
 	p.Write = &Write{action.Operation, action.Entity, p.Target}
 	return p, nil
+}
+
+// Recheck rejects stale or modified plans, including apparent no-ops.
+// It never substitutes a new target for an already authorized one.
+func (p Plan) Recheck(d *device.Device, s Snapshot) error {
+	if p.value == "" {
+		return ErrInvalidValue
+	}
+	r := Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte(p.value)}
+	if p.relative {
+		r.Relative = []byte("true")
+	}
+	current, err := Prepare(d, p.Approval, s, r)
+	if err != nil {
+		return err
+	}
+	if current.Approval != p.Approval || current.Target != p.Target || current.NoOp() != p.NoOp() ||
+		p.Write != nil && *current.Write != *p.Write {
+		return ErrUnconfirmed
+	}
+	return nil
 }
 
 // WriteFor returns a copy of the service data only if the plan still matches
