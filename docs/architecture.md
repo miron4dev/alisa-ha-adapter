@@ -107,21 +107,21 @@ sequenceDiagram
     Note over A: 2. Acquire per-thermostat lock (DEVICE_BUSY on timeout)
 
     opt targetAmbiguous OR eligibilityRevoked
-        A->>REST: G0: GET /api/states/{entity_id}
-        REST-->>A: 200 state (or 404 -> eligibilityRevoked)
-        Note over A: Retain valid bounds; reject if controlRev changed during G0
+        A->>REST: G0 GET /api/states/{entity_id}
+        REST-->>A: 200 state (or 404 sets eligibilityRevoked)
+        Note over A: Retain valid bounds and reject if controlRev changed during G0
     end
 
-    Note over A: 3. Plan target on exact decimal grid (no-op -> DONE, 0 POST)
+    Note over A: 3. Plan target on exact decimal grid (no-op returns DONE with 0 POST)
 
-    A->>REST: TLS connect -> pre-wire check (subGen, controlRev, limits)
-    A->>REST: P: POST /api/services/climate/set_temperature {"entity_id", "temperature"}
-    REST-->>A: 200 [] or [changed_states]
+    A->>REST: TLS connect and pre-wire check (subGen, controlRev, limits)
+    A->>REST: P POST /api/services/climate/set_temperature (entity_id, temperature)
+    REST-->>A: 200 empty list or changed states
 
     alt Confirmed by POST or qualifying WS event
         A-->>Y: 200 DONE
     else Accepted but not yet confirmed
-        A->>REST: G: GET /api/states/{entity_id} (canceled early if qualifying WS arrives)
+        A->>REST: G GET /api/states/{entity_id} (canceled early if qualifying WS arrives)
         REST-->>A: 200 state
         alt Exact target match in G
             A-->>Y: 200 DONE
