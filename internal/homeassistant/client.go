@@ -48,6 +48,7 @@ type Client struct {
 	token    config.Secret
 	http     *http.Client
 	registry *device.Registry
+	stream   *stream
 }
 
 func (Client) String() string   { return "[redacted]" }
@@ -87,7 +88,7 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Client{origin, ha.Token, client, registry}, nil
+	return &Client{origin, ha.Token, client, registry, new(stream)}, nil
 }
 
 func statusError(method string, code int) error {
