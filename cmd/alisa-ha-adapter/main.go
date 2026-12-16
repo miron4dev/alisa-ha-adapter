@@ -14,7 +14,7 @@ const usage = `Usage: alisa-ha-adapter [command]
   help, -h, --help    Show this help
   version, --version  Print the adapter version
 
-  check --config <file>  Validate local inputs (live checks pending)
+  check --config <file>  Validate local inputs and read live HA metadata
   serve --config <file>  Validate local inputs (server pending)
 `
 
@@ -38,15 +38,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) == 3 && (args[0] == "check" || args[0] == "serve") && args[1] == "--config" && args[2] != "" {
 		c, err := config.Load(args[2])
-		if err == nil {
-			_, err = device.Compile(c.Devices)
-		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		// Local validation alone cannot establish readiness or a successful live check.
-		fmt.Fprintln(stderr, "Local configuration passed. Live HA checks and HTTPS serving are not implemented yet.")
+		registry, err := device.Compile(c.Devices)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if args[0] == "check" {
+			return check(c.HomeAssistant, registry, stdout, stderr)
+		}
+		fmt.Fprintln(stderr, "Local configuration passed. HTTPS serving is not implemented yet.")
 		return 1
 	}
 	fmt.Fprintln(stderr, "Invalid command or arguments.")

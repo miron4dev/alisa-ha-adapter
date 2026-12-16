@@ -24,6 +24,7 @@ const (
 	attrLow      = "target_temp_low"
 	attrHigh     = "target_temp_high"
 	attrFeatures = "supported_features"
+	attrModes    = "hvac_modes"
 
 	// Home Assistant ClimateEntityFeature.TARGET_TEMPERATURE.
 	featureTargetTemperature = 1
@@ -94,7 +95,7 @@ func (s Snapshot) present(name string) bool {
 
 // number returns a numeric attribute exactly.
 func (s Snapshot) number(name string) (v *big.Rat, ok bool) {
-	return parse(string(s.Attributes[name]))
+	return parse(s.Attributes[name])
 }
 
 func available(state string) bool {
@@ -103,6 +104,10 @@ func available(state string) bool {
 
 func (s Snapshot) dualTarget() bool {
 	return s.State == "heat_cool" || s.present(attrLow) || s.present(attrHigh)
+}
+
+func singleTargetMode(mode string) bool {
+	return mode == "heat" || mode == "cool"
 }
 
 // Request is one range capability from a Yandex action. Value and Relative
@@ -116,7 +121,7 @@ type Request struct {
 
 // parse accepts only a JSON number value and an optional boolean flag.
 func (r Request) parse() (value *big.Rat, relative bool, err error) {
-	value, ok := parse(string(r.Value))
+	value, ok := parse(r.Value)
 	if !ok {
 		return nil, false, ErrInvalidValue
 	}
@@ -167,7 +172,7 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 	if !ok {
 		return Plan{}, device.ErrInvalidAction
 	}
-	g, approval, rangeErr := evaluate(limits, last, s)
+	g, approval, rangeErr := evaluate(limits, last, s, runtimeRange)
 	p := Plan{Approval: approval}
 	action, err := d.Resolve(r.Capability, r.Instance)
 	if err != nil {
@@ -183,7 +188,7 @@ func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, erro
 	if s.State == "off" {
 		return p, ErrOff
 	}
-	if s.State != "heat" && s.State != "cool" {
+	if !singleTargetMode(s.State) {
 		return p, ErrMode
 	}
 	if rangeErr != nil {

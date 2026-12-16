@@ -142,3 +142,24 @@ func (m mock) delayedWrite(backend mock, token string) error {
 	}
 	return nil
 }
+
+// Prepare the two authenticated reads allowed by the smoke configuration.
+// Leave callbacks and the WebSocket journal for the independent final check.
+func (m mock) prepareCheck() error {
+	token, err := os.ReadFile("/roots/ha_token")
+	if err != nil {
+		return err
+	}
+	for path, body := range map[string]string{
+		"/api/config": `{"unit_system":{"temperature":"°C"}}`,
+		"/api/states/" + zone: `{"entity_id":"climate.zone_7","state":"heat","attributes":{
+			"hvac_modes":["off","heat"],"supported_features":385,"temperature":20,"target_temp_step":0.5,"min_temp":18,"max_temp":22}}`,
+	} {
+		mapping := fmt.Sprintf(`{"request":{"method":"GET","url":%q,"headers":{"Authorization":{"equalTo":%q}}},
+			"response":{"status":200,"jsonBody":%s}}`, path, "Bearer "+string(token), body)
+		if err := m.admin("POST", "mappings", mapping, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -69,6 +69,7 @@ func rat(s string) *big.Rat {
 func (sc scenario) snapshot(min, max int32, step string, target int32) Snapshot {
 	attrs := map[string]json.RawMessage{
 		"supported_features": json.RawMessage("1"),
+		"hvac_modes":         json.RawMessage(`["heat"]`),
 		"min_temp":           json.RawMessage(hundredths(min)),
 		"max_temp":           json.RawMessage(hundredths(max)),
 		"temperature":        json.RawMessage(hundredths(target)),

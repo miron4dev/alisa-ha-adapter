@@ -58,6 +58,33 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 	return c
 }
 
+func TestTemperatureUnit(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		body, want string
+		err        error
+	}{
+		{200, `{"location_name":"private","unit_system":{"temperature":"°C","length":"km"}}`, "°C", nil},
+		{200, `{"unit_system":{"temperature":"°F"}}`, "°F", nil},
+		{200, `{"temperature":"°C"}`, "", ErrResponse},
+		{200, `{"unit_system":{"temperature":null}}`, "", ErrResponse},
+		{200, `{"unit_system":{"temperature":"°C","temperature":"°F"}}`, "", ErrResponse},
+		{401, "private", "", ErrUnauthorized},
+		{404, "private", "", ErrStatus},
+	} {
+		c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" || r.RequestURI != "/api/config" {
+				t.Error("unexpected configuration request")
+			}
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.body)
+		})
+		if got, err := c.TemperatureUnit(t.Context()); got != tc.want || err != tc.err {
+			t.Errorf("unit = %q, %v, want %q, %v", got, err, tc.want, tc.err)
+		}
+	}
+}
+
 func TestRead(t *testing.T) {
 	for _, tc := range []struct{ name, state, unit string }{
 		{"valid", "21.5", "°C"}, {"unavailable", "unavailable", "°C"}, {"incompatible", "70", "°F"},

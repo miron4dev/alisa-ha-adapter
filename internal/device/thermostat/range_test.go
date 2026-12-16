@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/big"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
@@ -429,13 +430,103 @@ func TestDecimal(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"0", "21", "-0.5", "1e3", "1.5E-2", "2e+1", "1e308", "1e-999"} {
-		if _, ok := parse(s); !ok {
+		if _, ok := parse([]byte(s)); !ok {
 			t.Errorf("parse(%q) failed", s)
 		}
 	}
 	for _, s := range []string{"", " 1", "1 ", "+1", "01", "1.", ".5", "0x10", "1/2", "NaN", "Inf", "-", "1e", "1e999", "1e1000", `"1"`, "null", "true"} {
-		if _, ok := parse(s); ok {
+		if _, ok := parse([]byte(s)); ok {
 			t.Errorf("parse(%q) succeeded", s)
 		}
+	}
+}
+
+func TestThermostatNumberLimit(t *testing.T) {
+	heat := fixture(t, "heat")
+	household := limits("16", "24", "")
+	for name, value := range map[string]string{
+		"min_temp": "5.", "max_temp": "25.", "target_temp_step": "0.5", "temperature": "21.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Extra trailing zeros change only the input length, not the grid.
+			atLimit := value + strings.Repeat("0", 64-len(value))
+			if _, err := Preview(household, with(heat, name, atLimit)); err != nil {
+				t.Fatalf("64 bytes: %v", err)
+			}
+			for _, raw := range []string{atLimit + "0", value + strings.Repeat("0", 256)} {
+				if got, err := Preview(household, with(heat, name, raw)); err == nil || got != (device.Range{}) {
+					t.Errorf("accepted %d bytes", len(raw))
+				}
+			}
+		})
+	}
+}
+
+func TestStepDiagnostics(t *testing.T) {
+	heat := fixture(t, "heat")
+	household := limits("16", "24", "")
+	last := Approval{household, rng("16", "24", "0.5")}
+	for _, tc := range []struct {
+		step   string
+		limits device.Limits
+		last   Approval
+	}{
+		{"1e308", household, Approval{}},
+		{"3e-999", household, last},
+		{"3e-999", limits("16", "24", "0.5"), Approval{}},
+		{"0." + strings.Repeat("3", 256), limits("16", "24", "0.5"), Approval{}},
+	} {
+		a, err := Evaluate(tc.limits, tc.last, with(heat, "target_temp_step", tc.step))
+		if !errors.Is(err, ErrMetadata) || a != tc.last {
+			t.Fatal("expected metadata error preserving the old approval")
+		}
+		if len(err.Error()) > 160 || strings.Contains(err.Error(), tc.step) {
+			t.Errorf("diagnostic exposed a step or exceeded 160 bytes (length %d)", len(err.Error()))
+		}
+	}
+}
+
+func TestPreview(t *testing.T) {
+	heat := fixture(t, "heat")
+	off := fixture(t, "off")
+	heat.Current = false // A REST observation is never a synchronized stream.
+	limits := limits("16", "24", "")
+	full := rng("16", "24", "0.5")
+	offline := with(heat, "min_temp", "17", "max_temp", "23", "temperature", "")
+	offline.State = "unavailable"
+	auto := heat
+	auto.State = "auto"
+	for _, tc := range []struct {
+		name string
+		s    Snapshot
+		want device.Range
+		err  error
+	}{
+		{"active", heat, full, nil},
+		{"off", off, full, nil},
+		{"off with cooling", with(off, "hvac_modes", `["off","auto","cool"]`), full, nil},
+		{"off with auto only", with(off, "hvac_modes", `["off","auto"]`), device.Range{}, ErrMode},
+		{"empty modes", with(off, "hvac_modes", `[]`), device.Range{}, ErrMode},
+		{"missing modes", with(off, "hvac_modes", ""), device.Range{}, ErrMetadata},
+		{"null modes", with(off, "hvac_modes", "null"), device.Range{}, ErrMetadata},
+		{"malformed modes", with(off, "hvac_modes", `"heat"`), device.Range{}, ErrMetadata},
+		{"invalid mode entry", with(off, "hvac_modes", `["heat",null]`), device.Range{}, ErrMetadata},
+		{"unsupported outage", with(offline, "hvac_modes", `["heat_cool","off"]`), device.Range{}, ErrMode},
+		{"unsupported", auto, device.Range{}, ErrMode},
+		{"dual", fixture(t, "heat_cool"), device.Range{}, ErrMode},
+		{"no target", with(heat, "temperature", "null"), device.Range{}, ErrUnconfirmed},
+		{"verified outage", offline, rng("17", "23", "0.5"), ErrUnavailable},
+		{"unverified outage", fixture(t, "unavailable"), device.Range{}, ErrMetadata},
+		{"missing support", with(offline, "supported_features", ""), device.Range{}, ErrMetadata},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Preview(limits, tc.s)
+			if got != tc.want || !errors.Is(err, tc.err) {
+				t.Fatalf("preview = %v, %v, want %v, %v", got, err, tc.want, tc.err)
+			}
+		})
+	}
+	if a, err := Evaluate(limits, Approval{}, offline); err != ErrUnavailable || a != (Approval{}) {
+		t.Fatalf("offline runtime approval = %v, %v", a, err)
 	}
 }

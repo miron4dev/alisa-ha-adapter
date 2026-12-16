@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strconv"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 )
 
-// maxDecimal is the discovery limit on each range number.
-const maxDecimal = 16
+const (
+	// Match the climate mapper's input bound before parsing exact numbers.
+	maxText = 64
+	// maxDecimal is the discovery limit on each range number.
+	maxDecimal = 16
+)
 
 var (
 	// number is a JSON number. Its exponent may have at most three digits,
@@ -49,11 +54,42 @@ type Approval struct {
 // still applies: last when it was approved under the same limits, otherwise
 // the zero Approval, which has no descriptor.
 func Evaluate(limits device.Limits, last Approval, s Snapshot) (Approval, error) {
-	_, a, err := evaluate(limits, last, s)
+	_, a, err := evaluate(limits, last, s, runtimeRange)
 	return a, err
 }
 
-func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, error) {
+// Preview checks a fresh REST observation against the proposed configuration.
+// It returns no approval or write. ErrUnavailable with a range means that
+// the hardware metadata could be verified despite a temporary outage.
+func Preview(limits device.Limits, s Snapshot) (device.Range, error) {
+	_, a, err := evaluate(limits, Approval{}, s, previewRange)
+	if err != nil {
+		return device.Range{}, err
+	}
+	switch {
+	case s.State == "":
+		return device.Range{}, fmt.Errorf("%w: missing HVAC state", ErrMetadata)
+	case !available(s.State):
+		return a.Range, ErrUnavailable
+	case s.State == "off":
+		return a.Range, nil
+	case !singleTargetMode(s.State):
+		return device.Range{}, ErrMode
+	}
+	if _, ok := s.number(attrTarget); !ok {
+		return device.Range{}, ErrUnconfirmed
+	}
+	return a.Range, nil
+}
+
+type rangePurpose int
+
+const (
+	runtimeRange rangePurpose = iota
+	previewRange
+)
+
+func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurpose) (grid, Approval, error) {
 	lo, hi, override, err := parseLimits(limits)
 	if err != nil {
 		return grid{}, last, err
@@ -65,7 +101,7 @@ func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, 
 	if prev.step == nil {
 		last = Approval{}
 	}
-	if !s.Current || !available(s.State) {
+	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
 		return grid{}, last, ErrUnavailable
 	}
 	if s.dualTarget() {
@@ -80,6 +116,18 @@ func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, 
 	if features&featureTargetTemperature == 0 {
 		return grid{}, last, ErrMode
 	}
+	// The feature bit alone does not guarantee a mode the planner can use.
+	// Check the advertised modes even while off or previewing an outage.
+	var modes []string
+	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
+		return grid{}, last, fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
+	}
+	if !slices.ContainsFunc(modes, singleTargetMode) {
+		return grid{}, last, fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
+	}
+	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
+		return grid{}, last, fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {
 		return grid{}, last, err
@@ -90,14 +138,13 @@ func evaluate(limits device.Limits, last Approval, s Snapshot) (grid, Approval, 
 		case multiple(prev.step, step):
 			step = prev.step
 		case !multiple(step, prev.step):
-			return grid{}, last, fmt.Errorf("%w: step %s is incompatible with the approved step %s",
-				ErrMetadata, decimal(step), last.Range.Precision)
+			return grid{}, last, fmt.Errorf("%w: HA step is incompatible with the approved step", ErrMetadata)
 		}
 		lo, hi = maxRat(lo, prev.min), minRat(hi, prev.max)
 	}
 	g, ok := align(lo, hi, step)
 	if !ok {
-		return grid{}, last, fmt.Errorf("%w: fewer than two setpoints on a %s grid", ErrMetadata, decimal(step))
+		return grid{}, last, fmt.Errorf("%w: fewer than two setpoints on the effective grid", ErrMetadata)
 	}
 	r, ok := g.describe()
 	if !ok {
@@ -192,8 +239,7 @@ func (s Snapshot) hardware(override *big.Rat) (lo, hi, step *big.Rat, err error)
 		case override == nil:
 			step = ha
 		case !multiple(override, ha):
-			return nil, nil, nil, fmt.Errorf("%w: configured step %s does not coarsen %s %s by a whole multiple",
-				ErrMetadata, decimal(override), attrStep, decimal(ha))
+			return nil, nil, nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
 		}
 	}
 	if step == nil {
@@ -254,10 +300,11 @@ func parseRange(r device.Range) (grid, bool) {
 }
 
 // parse reads a JSON number exactly.
-func parse(s string) (*big.Rat, bool) {
-	if !number.MatchString(s) {
+func parse(raw []byte) (*big.Rat, bool) {
+	if len(raw) > maxText || !number.Match(raw) {
 		return nil, false
 	}
+	s := string(raw)
 	// Reject overflow for JSON peers using binary64. Discard the rounded
 	// result and use the original decimal for all comparisons and arithmetic.
 	if _, err := strconv.ParseFloat(s, 64); err != nil {

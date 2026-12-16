@@ -184,20 +184,27 @@ func read(p device.Property, src device.Selector, s *Snapshot) (json.Number, err
 	if err != nil {
 		return "", err
 	}
-	return normalize(r, text)
+	value, err := normalize(r, text)
+	if err != nil {
+		return "", err
+	}
+	if e.State == "unavailable" || e.State == "" {
+		return "", ErrUnavailable
+	}
+	return value, nil
 }
 
 // sensorText validates a sensor and returns its state. The unit must match
 // exactly and a supplied device class must be the property's own.
 func sensorText(p device.Property, r rule, e Entity) (string, error) {
-	if e.State == "unavailable" || e.State == "unknown" {
-		return "", ErrUnavailable
-	}
 	if raw, ok := attribute(e, "unit_of_measurement"); !ok || !isString(raw, p.Unit().HA) {
 		return "", ErrUnit
 	}
 	if raw, ok := attribute(e, "device_class"); ok && !isString(raw, r.class) {
 		return "", ErrDeviceClass
+	}
+	if e.State == "unavailable" || e.State == "unknown" {
+		return "", ErrUnavailable
 	}
 	return e.State, nil
 }
@@ -206,9 +213,6 @@ func sensorText(p device.Property, r rule, e Entity) (string, error) {
 // HVAC mode, so only unavailability voids the attributes. A declared
 // temperature unit must agree with HA's configuration. Humidity is a percentage.
 func climateText(p device.Property, name string, e Entity, haUnit string) (string, error) {
-	if e.State == "" || e.State == "unavailable" {
-		return "", ErrUnavailable
-	}
 	if p == device.Temperature {
 		if haUnit != p.Unit().HA {
 			return "", ErrUnit
@@ -219,6 +223,11 @@ func climateText(p device.Property, name string, e Entity, haUnit string) (strin
 	}
 	raw, ok := attribute(e, name)
 	if !ok {
+		// An explicit null during an outage still identifies the attribute.
+		// An absent key gives no evidence that the binding is supported.
+		if _, present := e.Attributes[name]; present && e.State == "unavailable" {
+			return "", ErrUnavailable
+		}
 		return "", ErrNoValue
 	}
 	// A JSON string supplies its contents. Any other value supplies its

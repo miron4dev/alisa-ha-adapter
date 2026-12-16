@@ -88,7 +88,7 @@ func TestLocalFailureBeforeHA(t *testing.T) {
 
 // localInputs writes a complete synthetic environment so that only the
 // device mapping decides whether local validation passes.
-func localInputs(t *testing.T) (string, string) {
+func localInputs(t *testing.T, example string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
@@ -121,7 +121,7 @@ func localInputs(t *testing.T) (string, string) {
 			t.Fatal(err)
 		}
 	}
-	data, err := os.ReadFile("../../examples/household.yaml")
+	data, err := os.ReadFile("../../examples/" + example + ".yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,21 +133,21 @@ func localInputs(t *testing.T) (string, string) {
 }
 
 func TestDiscoveryPreflight(t *testing.T) {
-	dir, base := localInputs(t)
+	dir, base := localInputs(t, "household")
 	path := filepath.Join(dir, "test.yaml")
-	for _, cmd := range []string{"check", "serve"} {
-		for _, tc := range []struct{ doc, want string }{
-			{base, "Local configuration passed"},
-			{strings.Replace(base, "name: Room climate", "name: "+strings.Repeat("x", 5000), 1), "discovery response could exceed"},
-		} {
-			if err := os.WriteFile(path, []byte(tc.doc), 0600); err != nil {
-				t.Fatal(err)
-			}
-			var stdout, stderr bytes.Buffer
-			code := run([]string{cmd, "--config", path}, &stdout, &stderr)
-			if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), "xxx") {
-				t.Errorf("%s returned %d, stdout %q, stderr %q", cmd, code, stdout.String(), stderr.String())
-			}
+	oversized := strings.Replace(base, "name: Room climate", "name: "+strings.Repeat("x", 5000), 1)
+	for _, tc := range []struct{ cmd, doc, want string }{
+		{"serve", base, "Local configuration passed"},
+		{"serve", oversized, "discovery response could exceed"},
+		{"check", oversized, "discovery response could exceed"},
+	} {
+		if err := os.WriteFile(path, []byte(tc.doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{tc.cmd, "--config", path}, &stdout, &stderr)
+		if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), "xxx") {
+			t.Errorf("%s returned %d, stdout %q, stderr %q", tc.cmd, code, stdout.String(), stderr.String())
 		}
 	}
 }

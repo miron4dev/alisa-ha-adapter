@@ -24,6 +24,27 @@ func (s state) entity() climate.Entity {
 	return climate.Entity{State: *s.State, Attributes: s.Attributes}
 }
 
+// TemperatureUnit reads only the installation unit used by climate entities.
+// The rest of /api/config can include private installation details.
+func (c *Client) TemperatureUnit(ctx context.Context) (string, error) {
+	var cfg struct {
+		Units struct {
+			Temperature string `json:"temperature"`
+		} `json:"unit_system"`
+	}
+	err := c.request(ctx, http.MethodGet, "/api/config", nil, &cfg, nil)
+	if err == ErrMissing {
+		return "", ErrStatus // No entity was requested.
+	}
+	if err != nil {
+		return "", err
+	}
+	if cfg.Units.Temperature == "" {
+		return "", ErrResponse
+	}
+	return cfg.Units.Temperature, nil
+}
+
 // Read fetches one configured entity for validation or targeted readback.
 // A successful read says nothing about stream freshness or compatibility.
 func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {

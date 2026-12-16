@@ -179,6 +179,30 @@ func TestFailedRequestKeepsNarrowerApproval(t *testing.T) {
 	}
 }
 
+func TestUnadvertisedActiveMode(t *testing.T) {
+	d := lookup(t, load(t, "household"), "living-heat")
+	_, limits, _ := d.Thermostat()
+	last := Approval{limits, rng("16", "24", "0.5")}
+	for _, tc := range []struct{ active, modes string }{
+		{"heat", `["off","cool"]`},
+		{"cool", `["off","heat"]`},
+	} {
+		t.Run(tc.active, func(t *testing.T) {
+			s := with(fixture(t, "heat"), "hvac_modes", tc.modes, "min_temp", "17")
+			s.State = tc.active
+			if r, err := Preview(limits, s); !errors.Is(err, ErrMetadata) || r != (device.Range{}) {
+				t.Errorf("preview = %v, %v", r, err)
+			}
+			for _, req := range []Request{absolute("22"), relative("1"), relative("0")} {
+				p, err := Prepare(d, last, s, req)
+				if !errors.Is(err, ErrMetadata) || p != (Plan{Approval: last}) {
+					t.Errorf("plan = %+v, %v", p, err)
+				}
+			}
+		})
+	}
+}
+
 func TestWritableModes(t *testing.T) {
 	d := lookup(t, load(t, "household"), "living-heat")
 	s := with(fixture(t, "heat"), "hvac_modes", `["heat","cool","auto","dry","fan_only","off"]`)
@@ -254,6 +278,7 @@ func TestPrepareErrors(t *testing.T) {
 		{"range target only", heat, fixture(t, "range_only"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"range only with numeric target", heat, with(ok, "supported_features", "386"), absolute("22"), ErrMode, "INVALID_ACTION"},
 		{"missing features", heat, with(ok, "supported_features", ""), absolute("22"), ErrMetadata, "INTERNAL_ERROR"},
+		{"no writable modes", heat, with(ok, "hvac_modes", `["off","auto"]`), absolute("22"), ErrMode, "INVALID_ACTION"},
 		{"heat_cool mode", heat, state("heat_cool"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"low target", heat, with(ok, "target_temp_low", "19"), absolute("21"), ErrMode, "INVALID_ACTION"},
 		{"high target", heat, with(ok, "target_temp_high", "23"), absolute("21"), ErrMode, "INVALID_ACTION"},

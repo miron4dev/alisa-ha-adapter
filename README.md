@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — The CLI and Linux amd64 image validate local configuration. The public HTTPS transport is tested in isolation. Startup integration and live Home Assistant checks are still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+**Project status** — The CLI and Linux amd64 image validate local configuration and check live Home Assistant bindings. The public HTTPS transport is tested in isolation. Server startup integration is still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
 
 ## Build and check
 
@@ -41,7 +41,17 @@ Start with the [household example](examples/household.yaml) for independent fall
 - Use three distinct credentials for HA, Yandex notifications and the OAuth client. Store each in its own file as a single value without whitespace, with an optional final newline. Each input file is limited to 1 MiB.
 - Create `state_dir` and `installation_dir` before validation. Use absolute paths to separate directories. The loader checks the opened directories and rejects aliases and nesting in either direction.
 
-Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --config <file>`. Both perform the same local checks, including compiling the device mapping and rejecting a discovery response that could exceed 5,000 bytes with a 128-byte request ID. Both run these checks without contacting HA, changing state or opening a listener. **Both currently exit with status 1 even when local validation passes.** The diagnostic distinguishes a configuration error from the pending live check and server. Local validation alone cannot establish readiness.
+### Check a configuration against Home Assistant
+
+Run `./alisa-ha-adapter check --config <file>`. Both `check` and `serve` validate local inputs and compile the mapping before any network activity. They reject a discovery response that could exceed 5,000 bytes with a 128-byte request ID. The pending `serve` command still exits with status 1 after local validation.
+
+After local validation, `check` reads each distinct configured entity once with `GET /api/states/{entity_id}`. For thermostats or measured climate temperatures it first reads `unit_system.temperature` from [`GET /api/config`](https://contributors.home-assistant.io/core/internals/rest-api/#get-apiconfig). The reads share a 1.5-second deadline. An authentication rejection stops further requests. The command opens no listener, calls no services or callbacks and leaves authorization and stored records untouched.
+
+- Exit 0 means every binding has compatible metadata. A verified temporary outage produces a warning on stderr. Review each primary and fallback separately. The selected source is marked on stdout.
+- Exit 1 means local validation failed or a live check was incomplete or incompatible. A healthy fallback can still be selected when a primary fails. An unverified fallback fails the check even if the primary works.
+- Exit 2 indicates incorrect command arguments.
+
+Compare each thermostat's effective range and step with the configured bounds. This preview uses the proposed file and current HA metadata. It neither reads nor updates persisted approvals, so an earlier runtime restriction can remain tighter.
 
 ## Device mapping
 
@@ -51,7 +61,9 @@ Run `./alisa-ha-adapter check --config <file>` or `./alisa-ha-adapter serve --co
 
 `internal/device/thermostat` uses exact decimals for discovery and write planning. `Evaluate` intersects household and HA bounds and rounds both ends inward to multiples of the step. A verified `step` can replace a missing HA step or coarsen it by a whole multiple. Save the returned approval by logical device ID and supply it on subsequent evaluations and restarts. Narrower bounds and coarser steps take effect immediately. Widening or refining the grid requires changing the configured bounds or step. Reformatting a number keeps the prior restrictions.
 
-`Ranges` supplies approved descriptors to discovery. A new approval requires HA's `supported_features` to include single-target temperature control, even while the thermostat is off. Only `heat` and `cool` accept writes. Both absolute and relative commands require a current numeric target. Relative changes and no-ops also require confirmation.
+`Ranges` supplies approved descriptors to discovery. Both `check` and new approvals require HA's `supported_features` to include single-target temperature control and `hvac_modes` to list `heat` or `cool`, even while the thermostat is off. When heating or cooling is active, `hvac_modes` must include that exact mode. Only those two active modes accept writes. Both absolute and relative commands require a current numeric target. Relative changes and no-ops also require confirmation.
+
+HA temperature bounds, steps, targets and incoming action values are limited to 64 bytes per JSON number before exact arithmetic. Step errors describe the failed rule without printing the supplied numbers.
 
 Save `Plan.Approval` from every thermostat call to `Prepare`, including rejected requests. A failed command can still reveal tighter limits. On success, the plan is either a no-op or one `climate.set_temperature` call with only `entity_id` and `temperature`. The planner performs no I/O. Run `go test -race ./internal/device/thermostat/...` for the acceptance examples and generated grid checks.
 
@@ -79,7 +91,7 @@ The stream pings every five seconds and allows three seconds for a pong. A data 
 
 An HTTP 401 during upgrade or an HA `auth_invalid` message stops automatic reconnects. `RunStream` reports `ErrUnauthorized` and refuses further attempts on the same client. Check the credential and [HA IP ban settings](https://www.home-assistant.io/integrations/http/#ip-filtering-and-banning) before restarting. Create a fresh client after replacing the credential or on an explicit operator restart.
 
-Run `go test -race ./internal/homeassistant/...` for the synthetic REST and WebSocket tests. Live CLI validation, server startup, write confirmation and Yandex callback delivery are separate integration steps.
+Run `go test -race ./internal/homeassistant/...` for the synthetic REST and WebSocket tests. Run `go test -race ./cmd/...` for read-only CLI validation of both example files against synthetic HTTPS fixtures.
 
 ## Public HTTPS transport
 
@@ -130,7 +142,7 @@ make integration-check
 
 Both targets run uncached Go tests. The tests compile a separate [Linux runner](tests/integration/runner) and stream the binary into an offline fixture container. Go generates the certificates and the pinned Go image supplies OpenSSL to package WireMock's PKCS#12 keystores. The adapter image stays unchanged.
 
-Docker can download pinned helper images before the tests start. Each scenario gets internal networks, fresh certificate authorities, synthetic credentials and disposable volumes. The [Compose overlay](tests/integration/compose.yaml) replaces the production bind mounts. It publishes no ports. The runner checks both WireMock services over verified HTTPS, captures a redirect without following it and checks for unexpected requests. The adapter runs its production help and local configuration checks. Live adapter HTTPS is still pending.
+Docker can download pinned helper images before the tests start. Each scenario gets internal networks, fresh certificate authorities, synthetic credentials and disposable volumes. The [Compose overlay](tests/integration/compose.yaml) replaces the production bind mounts. It publishes no ports. The runner checks both WireMock services over verified HTTPS, captures a redirect without following it and checks for unexpected requests. The smoke scenario runs the production CLI against synthetic HA metadata, checks the narrowed thermostat range and verifies the two authenticated GETs and empty callback and WebSocket journals.
 
 Run `make integration SCENARIOS=simulator` to exercise the [HA simulator](tests/simulator) with a synthetic client. The client authenticates at `wss://ha.test/api/websocket`, subscribes to one entity, receives a snapshot and deletions, then reconnects after an interrupted update. It verifies the changed snapshot and a delayed REST failure at the same origin. The runner checks the exact subscription and the WireMock request count, method, path, headers and body.
 
