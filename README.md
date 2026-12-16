@@ -65,7 +65,19 @@ Each HA REST request opens a fresh TLS connection. This adds a handshake per cal
 
 Start one `WithBudget` context per batch and pass it to every HA call, including readback. The deadline is the earlier of the caller's deadline and 1.5 seconds. A successful POST with no matching change still needs confirmation. Keep service results separate from the live snapshot.
 
-Run `go test -race ./internal/homeassistant/...` for the synthetic TLS tests. Live CLI validation, WebSocket state and write confirmation are separate integration steps.
+Pass the snapshot used for planning to `SetTemperature`. The client checks that the thermostat observation is still current before dispatch. A change to another entity leaves this observation valid. A replacement, removal or disconnect invalidates it, even if the thermostat later returns to the same target.
+
+## Home Assistant state stream
+
+`Client.RunStream` opens one verified WebSocket connection to the configured HA origin. It sends the token only in the HA authentication message and subscribes once per connection with the registry's exact entity list. It allows five seconds for setup, including both the matching subscription result and the initial snapshot. Messages and retained state data are each limited to 1 MiB.
+
+Use `Client.Snapshot()` for a fresh read. While disconnected it returns a zero-generation snapshot that maps to nil through `Snapshot.Climate`. Supply the installation temperature unit verified for the connection when mapping a live snapshot. `Snapshot.Entity` returns an isolated copy. Retained snapshots describe past events. Check `Client.Current` before using a retained observation as live evidence.
+
+The observer receives complete events in order. Remap the listed devices from the supplied snapshot, then return promptly so the reader can process the next message. Hand off callback delivery to a separate worker. Stream loss produces one offline update for all bindings. Failed reconnects report faults with no devices to remap. A fresh subscription replaces the entire snapshot.
+
+The stream pings every five seconds and allows three seconds for a pong. On failure it reconnects with jittered exponential delays of one to ten seconds. There is no REST polling fallback.
+
+Run `go test -race ./internal/homeassistant/...` for the synthetic REST and WebSocket tests. Live CLI validation, server startup, write confirmation and Yandex callback delivery are separate integration steps.
 
 ## Public HTTPS transport
 
@@ -121,6 +133,8 @@ Docker can download pinned helper images before the tests start. Each scenario g
 Run `make integration SCENARIOS=simulator` to exercise the [HA simulator](tests/simulator) with a synthetic client. The client authenticates at `wss://ha.test/api/websocket`, subscribes to one entity, receives a snapshot and deletions, then reconnects after an interrupted update. It verifies the changed snapshot and a delayed REST failure at the same origin. The runner checks the exact subscription and the WireMock request count, method, path, headers and body.
 
 To script a scenario, pass one `simulator.Session` per connection to [`program`](tests/integration/runner/simulator.go). Use `Frame.Event` for compact payloads or `Frame.Raw` for malformed messages. An empty frame list withholds the snapshot. Use `journal()` to verify the observed filters before calling `program()` to close active connections and clear the script and journal. Verify and reset WireMock separately. The [self-test](tests/integration/runner/selftest.go) shows both steps.
+
+The [stream fixtures](tests/simulator/stream.go) are shared with the Go client tests. For B19, use `program(simulator.Session{Frames: simulator.EntityChanges(zone)})` to send partial changes, deletions, removals and a new entity. Set `OmitResult` or `ResultID` to test a missing or mismatched acknowledgment. For B20, `program(simulator.Recovery(zone)...)` interrupts an update, returns HTTP 503 on the next upgrade and restores a changed target. Set `StallHeartbeat` on a session to withhold pongs.
 
 The WebSocket journal flags query strings and credential headers without storing their values. Setup checks that the simulator blocks one admin request with dummy credentials. Any later blocked admin request fails verification, even across script resets.
 

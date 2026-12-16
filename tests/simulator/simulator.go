@@ -22,6 +22,8 @@ type Session struct {
 	Location           string
 	RejectAuth         bool
 	RejectSubscription bool
+	OmitResult         bool // send scripted frames without acknowledging
+	ResultID           int  // zero echoes the requested subscription ID
 	StallHeartbeat     bool
 	Frames             []Frame // omit to withhold the snapshot
 }
@@ -237,7 +239,14 @@ func (s *Server) subscribe(ctx context.Context, c *websocket.Conn, session Sessi
 		})
 		return 0
 	}
-	if wsjson.Write(ctx, c, map[string]any{"type": "result", "id": sub.ID, "success": true, "result": nil}) != nil {
+	if session.OmitResult {
+		return sub.ID
+	}
+	id := session.ResultID
+	if id == 0 {
+		id = sub.ID
+	}
+	if wsjson.Write(ctx, c, map[string]any{"type": "result", "id": id, "success": true, "result": nil}) != nil {
 		return 0
 	}
 

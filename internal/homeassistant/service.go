@@ -18,8 +18,10 @@ type ServiceResult struct {
 	Changed *climate.Entity
 }
 
-// SetTemperature submits one planned write. It never retries or reads back.
-func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan thermostat.Plan) (ServiceResult, error) {
+// SetTemperature submits one planned write. Pass the snapshot used to plan
+// it so a disconnect or a newer entity observation invalidates the plan
+// before dispatch. It never retries or reads back.
+func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
 		return ServiceResult{}, ErrDenied
@@ -33,6 +35,9 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 	var changes []state
+	if !c.Current(basis, write.EntityID) {
+		return ServiceResult{}, thermostat.ErrUnavailable
+	}
 	if err := c.request(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes); err != nil {
 		return ServiceResult{}, err
 	}

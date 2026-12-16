@@ -28,16 +28,29 @@ type StreamUpdate struct {
 type stream struct {
 	running    atomic.Bool
 	generation int64 // owned by the single RunStream loop
-	latest     atomic.Pointer[Snapshot]
+	latest     atomic.Pointer[liveSnapshot]
+}
+
+type liveSnapshot struct {
+	Snapshot
+	done <-chan struct{}
 }
 
 // Snapshot returns the latest complete event, or the zero value until
 // subscribed and whenever the stream loses synchronization.
 func (c *Client) Snapshot() Snapshot {
-	if latest := c.stream.latest.Load(); latest != nil {
-		return *latest
+	latest := c.stream.latest.Load()
+	if latest == nil {
+		return Snapshot{}
 	}
-	return Snapshot{}
+	// Cancellation and heartbeat expiry invalidate the observation even
+	// while an observer is still processing the last published update.
+	select {
+	case <-latest.done:
+		return Snapshot{}
+	default:
+		return latest.Snapshot
+	}
 }
 
 // Current checks a retained observation before using it as live evidence.
@@ -133,7 +146,7 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 			return previous != nil, context.Cause(ctx)
 		}
 		if next != previous {
-			c.stream.latest.Store(next)
+			c.stream.latest.Store(&liveSnapshot{*next, ctx.Done()})
 			previous = next
 			if observe != nil {
 				observe(StreamUpdate{At: time.Now(), Snapshot: *next, Devices: devices})

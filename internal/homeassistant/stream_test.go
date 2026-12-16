@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
 
@@ -61,6 +65,9 @@ func TestStreamChanges(t *testing.T) {
 		updates = append(updates, u)
 		if len(updates) == 5 {
 			cancel()
+			if c.Snapshot().Generation() != 0 || c.Current(u.Snapshot, heater) {
+				t.Fatal("canceled stream still current during observer")
+			}
 		}
 	})
 	if err != context.Canceled || len(updates) != 5 || c.Snapshot().Generation() != 0 {
@@ -130,5 +137,128 @@ func TestStreamRecovery(t *testing.T) {
 		t.Fatal("slow recovery")
 	} else {
 		t.Logf("recovered in %v including outage", elapsed)
+	}
+}
+
+func TestStreamRejectsStalePlans(t *testing.T) {
+	// The simulator fails the test on any REST request.
+	first := simulator.ThermostatSnapshot(heater, 19)
+	c, _ := streamClient(t,
+		simulator.Session{Frames: []simulator.Frame{
+			first,
+			{Event: json.RawMessage(`{"a":{"sensor.room":{"s":"20"}}}`)},
+			{Event: json.RawMessage(`{"c":{"climate.heater":{"+":{"a":{"temperature":22}}}}}`)},
+			{Raw: "{"},
+		}},
+		simulator.Session{Frames: []simulator.Frame{first}},
+	)
+	d, _ := c.registry.Lookup("heater")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	timing := streamTiming{time.Second, time.Second, time.Second, func(time.Duration) time.Duration { return 0 }}
+	var basis Snapshot
+	var plan thermostat.Plan
+	count := 0
+	err := c.runStream(ctx, func(u StreamUpdate) {
+		count++
+		switch count {
+		case 1:
+			basis = u.Snapshot
+			e, _ := basis.Entity(heater)
+			var err error
+			plan, err = thermostat.Prepare(d, thermostat.Approval{}, thermostat.Snapshot{
+				Current: c.Current(basis, heater), Confirmed: true, Unit: "°C", State: e.State, Attributes: e.Attributes,
+			}, thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("2"), Relative: []byte("true")})
+			if err != nil || plan.Write == nil || plan.Target != "21" {
+				t.Fatal("failed to prepare relative change", err)
+			}
+			return
+		case 2:
+			if !c.Current(basis, heater) {
+				t.Fatal("unrelated update invalidated thermostat")
+			}
+			return
+		case 3:
+			if u.Fault != nil || u.Snapshot.Generation() != 1 {
+				t.Fatal("expected changed target")
+			}
+		case 4:
+			if u.Fault != ErrResponse || c.Snapshot().Generation() != 0 {
+				t.Fatal("expected disconnect")
+			}
+		case 5:
+			if u.Snapshot.Generation() != 2 || !c.Current(u.Snapshot, heater) {
+				t.Fatal("expected restored connection")
+			}
+			defer cancel()
+		}
+		if _, err := c.SetTemperature(ctx, "heater", plan, basis); err != thermostat.ErrUnavailable {
+			t.Fatalf("stale dispatch at %d: %v", count, err)
+		}
+	}, timing)
+	if err != context.Canceled || count != 5 {
+		t.Fatal(err, count)
+	}
+}
+
+func TestStreamConcurrentReaders(t *testing.T) {
+	frames := []simulator.Frame{{Event: json.RawMessage(`{"a":{"sensor.room":{"s":"0"},"climate.heater":{"s":"heat","a":{"temperature":0}}}}`)}}
+	for i := 1; i <= 100; i++ {
+		data := fmt.Sprintf(`{"c":{"sensor.room":{"+":{"s":"%d"}},"climate.heater":{"+":{"a":{"temperature":%d}}}}}`, i, i)
+		frames = append(frames, simulator.Frame{Event: json.RawMessage(data)})
+	}
+	c, _ := streamClient(t, simulator.Session{Frames: frames})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var readers sync.WaitGroup
+	ready := make(chan struct{}, 4)
+	for range cap(ready) {
+		readers.Go(func() {
+			started := false
+			for ctx.Err() == nil {
+				runtime.Gosched()
+				view := c.Snapshot().Climate("°C")
+				if view == nil {
+					continue
+				}
+				target := view.Entities[heater].Attributes["temperature"]
+				if len(target) == 0 || view.Entities[sensor].State != string(target) {
+					t.Error("torn event or shared mutable data")
+					cancel()
+					return
+				}
+				target[0] = 'x'
+				if !started {
+					ready <- struct{}{}
+					started = true
+				}
+			}
+		})
+	}
+	seen := 0
+	err := c.RunStream(ctx, func(u StreamUpdate) {
+		if u.Fault != nil {
+			t.Errorf("stream failed: %v", u.Fault)
+			cancel()
+			return
+		}
+		if seen == 0 {
+			for range cap(ready) {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		seen++
+		if seen == len(frames) {
+			cancel()
+		}
+	})
+	cancel()
+	readers.Wait()
+	if err != context.Canceled || seen != len(frames) {
+		t.Fatal(err, seen)
 	}
 }
