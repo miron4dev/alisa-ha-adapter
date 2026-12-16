@@ -107,7 +107,10 @@ func (p *project) runner(ctx context.Context, action string) error {
 	_, err := p.compose(ctx, time.Minute, nil, "run", "--rm", "-T", "--no-deps", "runner", action)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
-		reason := map[int]string{10: "certificate", 12: "dns", 13: "refused", 14: "timeout", 15: "assertion"}[exit.ExitCode()]
+		reason := map[int]string{
+			10: "certificate", 12: "dns", 13: "refused", 14: "timeout", 15: "assertion",
+			16: "stream", 17: "subscription", 18: "response", 19: "journal",
+		}[exit.ExitCode()]
 		if reason != "" {
 			p.stage += "-" + reason
 		}
@@ -117,7 +120,7 @@ func (p *project) runner(ctx context.Context, action string) error {
 
 func (p *project) start(ctx context.Context, binary []byte) error {
 	p.stage = "dependencies"
-	if _, err := p.compose(ctx, 4*time.Minute, nil, "pull", "--policy", "missing", "fixtures", "runner", "ha-rest", "dialogs"); err != nil {
+	if _, err := p.compose(ctx, 4*time.Minute, nil, "pull", "--policy", "missing", "fixtures", "runner", "ha-rest", "simulator", "dialogs"); err != nil {
 		return err
 	}
 	p.stage = "fixtures"
@@ -125,7 +128,7 @@ func (p *project) start(ctx context.Context, binary []byte) error {
 		return err
 	}
 	p.stage = "startup"
-	if _, err := p.compose(ctx, time.Minute, nil, "up", "--detach", "--no-build", "ha-rest", "dialogs"); err != nil {
+	if _, err := p.compose(ctx, time.Minute, nil, "up", "--detach", "--no-build", "ha-rest", "simulator", "dialogs"); err != nil {
 		return err
 	}
 	return p.runner(ctx, "prepare")

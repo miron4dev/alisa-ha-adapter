@@ -26,7 +26,10 @@ func smoke(ctx context.Context, p *project) error {
 		"check", "--config", "/etc/alisa-ha-adapter/adapter.yaml")
 }
 
-var scenarios = map[string]scenario{"smoke": smoke}
+var scenarios = map[string]scenario{
+	"smoke":     smoke,
+	"simulator": func(ctx context.Context, p *project) error { return p.runner(ctx, "simulate") },
+}
 
 func selectScenarios(names string, registered map[string]scenario) ([]string, error) {
 	requested := strings.Split(names, ",")

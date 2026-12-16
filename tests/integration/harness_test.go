@@ -103,6 +103,9 @@ func TestHarness(t *testing.T) {
 	t.Run("unexpected request", func(t *testing.T) {
 		exercise(t, func(ctx context.Context, p *project) error { return p.runner(ctx, "unexpected") }, "verify-assertion failed")
 	})
+	t.Run("blocked admin", func(t *testing.T) {
+		exercise(t, func(ctx context.Context, p *project) error { return p.runner(ctx, "blocked-admin") }, "verify-assertion failed")
+	})
 	t.Run("timeout", func(t *testing.T) {
 		exercise(t, func(ctx context.Context, p *project) error {
 			_, err := p.compose(ctx, 2*time.Second, nil, "run", "--rm", "-T", "--no-deps", "--entrypoint", "sleep", "runner", "90")

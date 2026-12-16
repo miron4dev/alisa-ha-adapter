@@ -26,7 +26,7 @@ jobs:
       - name: Run focused integration smoke on the tested image
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
-        run: make integration SCENARIOS=smoke
+        run: make integration SCENARIOS=smoke,simulator
       - name: Check isolation and failure handling
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}

@@ -100,27 +100,35 @@ For an already loaded image, skip the build and set `image` to its full verified
 
 ### Isolated integration tests
 
-Use the Go toolchain from [Build and check](#build-and-check), Linux amd64 support and Docker Compose with [`!override` support](https://docs.docker.com/reference/compose-file/merge/#replace-value). Run the focused smoke from the repository root.
+Use the Go toolchain from [Build and check](#build-and-check), Linux amd64 support and Docker Compose with [`!override` support](https://docs.docker.com/reference/compose-file/merge/#replace-value). Run the smoke and simulator checks from the repository root.
 
 ```sh
-make integration SCENARIOS=smoke
+make integration SCENARIOS=smoke,simulator
 ```
 
 By default this builds the production image once and prints its ID. To reuse a local build, set `ADAPTER_IMAGE_ID` to that full ID, with or without the `sha256:` prefix. An empty, mutable, missing or incompatible image fails the run. CI reuses the image from `make container-check`.
 
 ```sh
 export ADAPTER_IMAGE_ID="$image"
-make integration SCENARIOS=smoke
+make integration SCENARIOS=smoke,simulator
 make integration-check
 ```
 
 Both targets run uncached Go tests. The tests compile a separate [Linux runner](tests/integration/runner) and stream the binary into an offline fixture container. Go generates the certificates and the pinned Go image supplies OpenSSL to package WireMock's PKCS#12 keystores. The adapter image stays unchanged.
 
-Docker can download pinned helper images before the tests start. Each scenario gets an internal network, fresh certificate authorities, synthetic credentials and disposable volumes. The [Compose overlay](tests/integration/compose.yaml) replaces the production bind mounts. It publishes no ports. The runner checks both WireMock services over verified HTTPS, captures a redirect without following it and checks for unexpected requests. The adapter runs its production help and local configuration checks. Live adapter HTTPS and the HA WebSocket simulator are still pending.
+Docker can download pinned helper images before the tests start. Each scenario gets internal networks, fresh certificate authorities, synthetic credentials and disposable volumes. The [Compose overlay](tests/integration/compose.yaml) replaces the production bind mounts. It publishes no ports. The runner checks both WireMock services over verified HTTPS, captures a redirect without following it and checks for unexpected requests. The adapter runs its production help and local configuration checks. Live adapter HTTPS is still pending.
+
+Run `make integration SCENARIOS=simulator` to exercise the [HA simulator](tests/simulator) with a synthetic client. The client authenticates at `wss://ha.test/api/websocket`, subscribes to one entity, receives a snapshot and deletions, then reconnects after an interrupted update. It verifies the changed snapshot and a delayed REST failure at the same origin. The runner checks the exact subscription and the WireMock request count, method, path, headers and body.
+
+To script a scenario, pass one `simulator.Session` per connection to [`program`](tests/integration/runner/simulator.go). Use `Frame.Event` for compact payloads or `Frame.Raw` for malformed messages. An empty frame list withholds the snapshot. Use `journal()` to verify the observed filters before calling `program()` to close active connections and clear the script and journal. Verify and reset WireMock separately. The [self-test](tests/integration/runner/selftest.go) shows both steps.
+
+The WebSocket journal flags query strings and credential headers without storing their values. Setup checks that the simulator blocks one admin request with dummy credentials. Any later blocked admin request fails verification, even across script resets.
+
+Only the runner and simulator share the control socket during tests. HA WireMock uses a separate internal network and certificate. Select the trusted test root with `newMock(host, trust)`. The adapter receives the HA root through its configuration and trusts the Dialogs root separately. No journals are exported.
 
 `make integration-check` requires a prebuilt image. It repeats the smoke and injects failures to check cleanup and output redaction. Reports include the image ID, outcomes and elapsed times. Docker removes test containers, volumes and networks after each scenario. Ordinary `make check` runs the registration and input tests without starting Docker.
 
-**Release gate** — `make integration` requires all [33 acceptance families](docs/acceptance.md#black-box-scenarios). It fails before starting Docker while any family is missing. Register completed families in [integration_test.go](tests/integration/integration_test.go). Use `SCENARIOS` with comma-separated registered names for focused runs. Only `smoke` is available today.
+**Release gate** — `make integration` requires all [33 acceptance families](docs/acceptance.md#black-box-scenarios). It fails before starting Docker while any family is missing. Register completed families in [integration_test.go](tests/integration/integration_test.go). Use `SCENARIOS` with comma-separated registered names for focused runs. The focused scenarios are `smoke` and `simulator`.
 
 ### Directory ownership on the Linux VM
 
