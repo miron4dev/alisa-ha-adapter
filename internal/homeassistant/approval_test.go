@@ -95,7 +95,7 @@ func TestApprovalAtTransportHandoff(t *testing.T) {
 		GotConn: func(httptrace.GotConnInfo) {
 			narrow := p.Approval
 			narrow.Range.Max = "20"
-			if _, err := c.approvals[heater].retain(narrow); err != nil {
+			if _, err := c.stream.approvals[heater].retain(narrow); err != nil {
 				t.Error(err)
 			}
 		},
@@ -122,79 +122,174 @@ func TestRejectedTargetRetainsNarrowerGrid(t *testing.T) {
 	}
 }
 
-func TestModeChangeRetainsLimits(t *testing.T) {
-	for _, source := range []string{"POST", "readback", "reconciliation", "stream", "unadvertised mode"} {
-		t.Run(source, func(t *testing.T) {
-			mode := "off"
-			if source == "unadvertised mode" {
-				mode = "cool"
+func TestRejectedEvidenceRetainsLimits(t *testing.T) {
+	const (
+		off       = `"state":"off","attributes":{"max_temp":21,"temperature":20.5}`
+		noFeature = `"state":"heat","attributes":{"max_temp":21,"temperature":20.5,"supported_features":0}`
+		dual      = `"state":"heat","attributes":{"max_temp":21,"temperature":20.5,"target_temp_high":21}`
+	)
+	for _, tc := range []struct {
+		name, source, rest, stream, want string
+	}{
+		{"off during POST", "POST", off, "", "21"},
+		{"off during readback", "readback", off, "", "21"},
+		{"off during reconciliation", "reconciliation", off, "", "21"},
+		{"off on stream", "POST", "", `"s":"off","a":{"max_temp":21}`, "21"},
+		{"unadvertised mode", "POST", `"state":"cool","attributes":{"max_temp":21,"temperature":20.5}`, "", "21"},
+		{"feature removed during POST", "POST", noFeature, "", "21"},
+		{"feature removed during GET", "readback", noFeature, "", "21"},
+		{"feature removed during reconciliation", "reconciliation", noFeature, "", "21"},
+		{"stream narrows during reconciliation", "reconciliation", noFeature, `"a":{"max_temp":20}`, "20"},
+		{"stream narrows during failed read", "reconciliation", "", `"a":{"max_temp":20}`, "20"},
+		{"feature removed on stream", "POST", "", `"a":{"supported_features":0,"max_temp":21}`, "21"},
+		{"dual target", "POST", dual, "", "21"},
+		{"dual target on stream", "POST", "", `"a":{"target_temp_low":18,"max_temp":21}`, "21"},
+		{"tighter REST limit", "POST", `"state":"heat","attributes":{"max_temp":19,"temperature":20.5}`, `"a":{"max_temp":20}`, "19"},
+		{"tighter stream limit", "POST", noFeature, `"a":{"max_temp":19}`, "19"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := matching
+			if tc.rest != "" {
+				response = `{"entity_id":"climate.heater",` + tc.rest + "}"
 			}
-			narrow := fmt.Sprintf(`{"entity_id":"climate.heater","state":%q,"attributes":{"temperature":20.5,"max_temp":21}}`, mode)
-			var posts atomic.Int32
+			var posts, reads atomic.Int32
 			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "GET" {
-					if source != "readback" && source != "reconciliation" {
+					if reads.Add(1) != 1 || tc.source == "POST" {
 						t.Error("unexpected GET")
 					}
-					io.WriteString(w, narrow)
+					if tc.rest == "" {
+						w.WriteHeader(504)
+						return
+					}
+					io.WriteString(w, response)
 					return
 				}
 				if posts.Add(1) == 1 {
-					switch source {
+					switch tc.source {
 					case "reconciliation":
 						w.WriteHeader(504)
 					case "readback":
 						io.WriteString(w, "[]")
-					case "stream":
-						io.WriteString(w, "["+matching+"]")
 					default:
-						io.WriteString(w, "["+narrow+"]")
+						io.WriteString(w, "["+response+"]")
 					}
 					return
 				}
 				data, err := io.ReadAll(r.Body)
-				if err != nil || string(data) != `{"entity_id":"climate.heater","temperature":21}` {
+				if err != nil || string(data) != `{"entity_id":"climate.heater","temperature":`+tc.want+`}` {
 					t.Errorf("unsafe dispatch: %s (%v)", data, err)
 				}
-				io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21}}]`)
+				io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":`+tc.want+`}}]`)
 			})
 			p, basis := planned(t, c)
-			ctx := t.Context()
-			if source == "stream" {
-				off, _, err := apply(c.registry, &basis, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"off","a":{"max_temp":21}}}}}`))
+			postCtx, reconcileCtx := t.Context(), t.Context()
+			if tc.stream != "" {
+				event := `{"c":{"climate.heater":{"+":{` + tc.stream + `}}}}`
+				update, _, err := apply(c.registry, &basis, basis.Generation(), []byte(event))
 				if err != nil {
 					t.Fatal(err)
 				}
-				ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-					GotFirstResponseByte: func() { c.stream.publish(&liveSnapshot{Snapshot: *off}) },
+				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+					GotFirstResponseByte: func() { c.stream.publish(&liveSnapshot{Snapshot: *update}) },
 				})
+				if tc.source == "reconciliation" {
+					reconcileCtx = ctx
+				} else {
+					postCtx = ctx
+				}
 			}
-			if got, err := c.ExecuteTemperature(ctx, "heater", p, basis); got != Uncertain || err == nil {
+			if got, err := c.ExecuteTemperature(postCtx, "heater", p, basis); got != Uncertain || err == nil {
 				t.Fatal(got, err)
 			}
-			if source == "reconciliation" {
-				rejected, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, basis, "°C", delta)
-				if err != thermostat.ErrMode || rejected.Write != nil || rejected.Approval.Range.Max != "21" {
+			if tc.source == "reconciliation" {
+				rejected, err := c.PrepareTemperature(reconcileCtx, "heater", p.Approval, basis, "°C", delta)
+				wantErr := thermostat.ErrMode
+				if tc.rest == "" {
+					wantErr = ErrStatus
+				}
+				if err != wantErr || rejected.Write != nil || rejected.Approval.Range.Max != tc.want {
 					t.Errorf("reconciliation: %+v, %v", rejected, err)
 				}
 			}
-			if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "21" {
+			if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != tc.want {
 				t.Errorf("retained approval: %+v", saved)
 			}
+			// Restore single-target heating with the wider range. Start below
+			// every expected maximum so the next command must send a POST.
 			before := c.Snapshot()
-			heat, _, err := apply(c.registry, &before, before.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"heat","a":{"temperature":19,"max_temp":23}}}}}`))
+			heat, _, err := apply(c.registry, &before, before.Generation(), []byte(`{"c":{"climate.heater":{"+":{"s":"heat","a":{"temperature":18,"supported_features":1,"target_temp_low":null,"max_temp":23}}}}}`))
 			if err != nil {
 				t.Fatal(err)
 			}
 			c.stream.publish(&liveSnapshot{Snapshot: *heat})
 			request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
 			next, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, *heat, "°C", request)
-			if err != nil || next.Target != "21" {
-				t.Fatalf("target after heating resumed: %q, %v", next.Target, err)
+			if err != nil || string(next.Target) != tc.want {
+				t.Errorf("target after heating resumed: %q, %v", next.Target, err)
 			}
 			if _, err := c.ExecuteTemperature(t.Context(), "heater", next, *heat); err != nil || posts.Load() != 2 {
 				t.Fatal(err, posts.Load())
 			}
 		})
+	}
+}
+
+// Both events arrive before the POST finishes. The later observation restores
+// write support but must not erase the first event's stricter hardware grid.
+func TestTransientRestrictionDuringPost(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "["+matching+"]")
+	})
+	p, basis := planned(t, c)
+	narrow, _, err := apply(c.registry, &basis, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"a":{"max_temp":20,"supported_features":0}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide, _, err := apply(c.registry, narrow, basis.Generation(), []byte(`{"c":{"climate.heater":{"+":{"a":{"max_temp":23,"supported_features":1}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		GotFirstResponseByte: func() {
+			c.stream.publish(&liveSnapshot{Snapshot: *narrow})
+			c.stream.publish(&liveSnapshot{Snapshot: *wide})
+		},
+	})
+	if got, err := c.ExecuteTemperature(ctx, "heater", p, basis); got != Uncertain || err != thermostat.ErrUnconfirmed {
+		t.Errorf("confirmed outside the observed range: %v, %v", got, err)
+	}
+	if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "20" {
+		t.Errorf("lost transient maximum: %+v", saved)
+	}
+}
+
+func TestStreamRestrictionRequiresVerifiedGeneration(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "["+matching+"]")
+	})
+	p, basis := planned(t, c)
+	if _, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(nil)
+	fresh := basis
+	fresh.generation++
+	c.stream.publish(&liveSnapshot{Snapshot: fresh})
+	event := []byte(`{"c":{"climate.heater":{"+":{"a":{"max_temp":21}}}}}`)
+	next, _, err := apply(c.registry, &fresh, fresh.Generation(), event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(&liveSnapshot{Snapshot: *next})
+	if saved, ok := c.ThermostatApproval("heater"); !ok || saved != p.Approval {
+		t.Fatalf("used unverified temperature unit after reconnect: %+v", saved)
+	}
+	plan, err := c.PrepareTemperature(t.Context(), "heater", p.Approval, *next, "°C", delta)
+	if err != nil || plan.Approval.Range.Max != "21" {
+		t.Fatal(plan, err)
+	}
+	if saved, ok := c.ThermostatApproval("heater"); !ok || saved != plan.Approval {
+		t.Fatalf("lost verified limits after reconnect: %+v", saved)
 	}
 }

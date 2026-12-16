@@ -29,7 +29,7 @@ const (
 func (c *Client) Thermostat(basis Snapshot, entity, unit string) thermostat.Snapshot {
 	e, ok := basis.Entity(entity)
 	var retained thermostat.Approval
-	if slot := c.approvals[entity]; slot != nil {
+	if slot := c.stream.approvals[entity]; slot != nil {
 		retained = slot.current()
 	}
 	t := &c.stream.targets
@@ -74,7 +74,7 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 	if err := plan.Recheck(d, s); err != nil {
 		return Rejected, err
 	}
-	if retained, err := c.approvals[entity].retain(plan.Approval); err != nil || retained != plan.Approval {
+	if retained, err := c.stream.approvals[entity].retainFor(plan.Approval, basis.generation); err != nil || retained != plan.Approval {
 		return Rejected, thermostat.ErrUnconfirmed
 	}
 	if plan.NoOp() {
@@ -91,6 +91,11 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 	result, err := c.SetTemperature(ctx, deviceID, plan, basis)
 	outcome := Uncertain
 	if err == nil {
+		// Record the returned limits before any live-state or deadline
+		// check can discard the service response.
+		if result.Changed != nil {
+			c.stream.approvals[entity].retainHardware(basis.generation, restObservation(s, result.Changed))
+		}
 		outcome, err = c.confirm(ctx, basis, entity, plan, result.Changed, w)
 	} else if !result.uncertain {
 		outcome = Rejected
@@ -115,7 +120,6 @@ func restObservation(live thermostat.Snapshot, e *climate.Entity) thermostat.Sna
 func (c *Client) checkEvidence(entity string, plan thermostat.Plan, live thermostat.Snapshot, e *climate.Entity) error {
 	observed := restObservation(live, e)
 	if observed.State != live.State {
-		c.approvals[entity].retainHardware(plan.Approval, observed)
 		return thermostat.ErrMode
 	}
 	return c.checkTarget(entity, plan, observed)
@@ -126,9 +130,10 @@ func (c *Client) checkEvidence(entity string, plan thermostat.Plan, live thermos
 func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, plan thermostat.Plan, changed *climate.Entity, w *targetWrite) (Confirmation, error) {
 	target := plan.Target
 	var (
-		done    chan struct{}
-		read    climate.Entity
-		readErr error
+		done     chan struct{}
+		stopRead context.CancelFunc
+		read     climate.Entity
+		readErr  error
 	)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -142,18 +147,18 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 			return Uncertain, thermostat.ErrUnavailable
 		}
 		current := live.entities[entity]
-		view := thermostat.Snapshot{
-			Current: true, Unit: device.Temperature.Unit().HA, State: current.State, Attributes: current.Attributes,
+		view := celsiusView(current)
+		// A stream match can cancel a stalled GET. Join the reader first
+		// so any completed read's restrictions apply to this check too.
+		if report == matchingReport && !w.overlap && done != nil {
+			stopRead()
+			<-done
 		}
+		err := c.checkTarget(entity, plan, view)
 		if current.State != basis.entities[entity].State {
-			slot := c.approvals[entity]
-			slot.retainHardware(plan.Approval, view)
-			if changed != nil {
-				slot.retainHardware(plan.Approval, restObservation(view, changed))
-			}
 			return Uncertain, thermostat.ErrUnavailable
 		}
-		if err := c.checkTarget(entity, plan, view); err != nil {
+		if err != nil {
 			return Uncertain, err
 		}
 		if changed != nil {
@@ -179,6 +184,7 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 		}
 		if done == nil {
 			readCtx, cancel := context.WithCancel(ctx)
+			stopRead = cancel
 			done = make(chan struct{})
 			defer func() {
 				cancel()
@@ -187,6 +193,10 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, pla
 			go func() {
 				defer close(done)
 				read, readErr = c.Read(readCtx, entity)
+				if readErr == nil {
+					// Even a superseded read can restrict future writes.
+					c.stream.approvals[entity].retainHardware(basis.generation, restObservation(view, &read))
+				}
 			}()
 		}
 		select {

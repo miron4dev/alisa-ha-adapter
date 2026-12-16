@@ -50,9 +50,9 @@ type Approval struct {
 // HA step apply at once, but an HA update, replacement or restart never
 // widens the range or refines the step.
 //
-// On error, writes are blocked and the returned approval is the one that
-// still applies: last when it was approved under the same limits, otherwise
-// the zero Approval, which has no descriptor.
+// On error, writes are blocked. A current observation can still tighten an
+// existing approval under the same limits. Invalid capabilities can never
+// establish a new approval.
 func Evaluate(limits device.Limits, last Approval, s Snapshot) (Approval, error) {
 	_, a, err := evaluate(limits, last, s, runtimeRange)
 	return a, err
@@ -77,7 +77,7 @@ func (a Approval) Restrict(other Approval) (Approval, error) {
 }
 
 // RestrictHardware applies valid hardware limits to an existing approval
-// even when a mode change prevents confirmation. It cannot grant an initial
+// even when the device cannot accept a write. It cannot grant an initial
 // approval or establish whether the thermostat is writable.
 func (a Approval) RestrictHardware(s Snapshot) (Approval, error) {
 	if !s.Current {
@@ -157,38 +157,50 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 		}
 		last = combined
 	}
-	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
-		return grid{}, last, ErrUnavailable
-	}
-	if s.dualTarget() {
-		return grid{}, last, ErrMode
-	}
-	// A range-only device can report null low and high targets while off.
-	// Require explicit single-target support before approving its descriptor.
-	var features uint64
-	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
-		return grid{}, last, fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
-	}
-	if features&featureTargetTemperature == 0 {
-		return grid{}, last, ErrMode
-	}
-	// The feature bit alone does not guarantee a mode the planner can use.
-	// Check the advertised modes even while off or previewing an outage.
-	var modes []string
-	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
-		return grid{}, last, fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
-	}
-	if !slices.ContainsFunc(modes, singleTargetMode) {
-		return grid{}, last, fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
-	}
-	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
-		return grid{}, last, fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	if err := s.checkSupport(purpose); err != nil {
+		// Capabilities control eligibility, while valid hardware limits
+		// still constrain a previously approved thermostat.
+		if prev.step != nil && s.Current {
+			last, _ = last.RestrictHardware(s)
+		}
+		return grid{}, last, err
 	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {
 		return grid{}, last, err
 	}
 	return effectiveRange(limits, last, grid{maxRat(lo, hlo), minRat(hi, hhi), step}, prev)
+}
+
+func (s Snapshot) checkSupport(purpose rangePurpose) error {
+	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
+		return ErrUnavailable
+	}
+	if s.dualTarget() {
+		return ErrMode
+	}
+	// A range-only device can report null low and high targets while off.
+	// Require explicit single-target support before approving its descriptor.
+	var features uint64
+	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
+		return fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
+	}
+	if features&featureTargetTemperature == 0 {
+		return ErrMode
+	}
+	// The feature bit alone does not guarantee a mode the planner can use.
+	// Check the advertised modes even while off or previewing an outage.
+	var modes []string
+	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
+		return fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
+	}
+	if !slices.ContainsFunc(modes, singleTargetMode) {
+		return fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
+	}
+	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
+		return fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	}
+	return nil
 }
 
 func effectiveRange(limits device.Limits, last Approval, current, prev grid) (grid, Approval, error) {

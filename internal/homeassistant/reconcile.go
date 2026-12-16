@@ -19,12 +19,24 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	entity, _, _ := d.Thermostat()
 	live := c.Thermostat(basis, entity, unit)
 	plan, err := thermostat.Prepare(d, last, live, request)
-	if !live.Current || live.Confirmed || err != nil && err != thermostat.ErrUnconfirmed {
+	if !live.Current || err != nil && err != thermostat.ErrUnconfirmed {
 		return plan, err
 	}
 
-	// Keep any newly narrowed approval even if reconciliation fails.
-	rejected := thermostat.Plan{Approval: plan.Approval}
+	// The range and installation unit are valid even if the target is
+	// unconfirmed. Track stream restrictions while a read is in flight.
+	slot := c.stream.approvals[entity]
+	retained, saveErr := slot.retainFor(plan.Approval, basis.generation)
+	rejected := thermostat.Plan{Approval: retained}
+	if saveErr != nil {
+		return rejected, saveErr
+	}
+	if retained != plan.Approval {
+		return rejected, thermostat.ErrUnconfirmed
+	}
+	if live.Confirmed {
+		return plan, err
+	}
 	t := &c.stream.targets
 	t.Lock()
 	h := t.byEntity[entity]
@@ -39,13 +51,11 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	defer cancel()
 	e, err := c.Read(ctx, entity)
 	if err != nil {
+		// The stream may have narrowed the approval during the failed GET.
+		rejected.Approval = slot.current()
 		return rejected, err
 	}
 	observed := restObservation(live, &e)
-	if observed.State != live.State {
-		rejected.Approval = c.approvals[entity].retainHardware(plan.Approval, observed)
-		return rejected, thermostat.ErrMode
-	}
 	// The target itself must come from this read, never from the fallback
 	// metadata. Prepare validates its numeric value and the merged grid.
 	observed.Attributes["temperature"] = e.Attributes["temperature"]
@@ -53,10 +63,13 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	plan, err = thermostat.Prepare(d, plan.Approval, observed, request)
 	// Target freshness and a tighter safety range are independent. Retain
 	// valid restrictions even if the target is missing or superseded.
-	retained, saveErr := c.approvals[entity].retain(plan.Approval)
+	retained, saveErr = slot.retain(plan.Approval)
 	rejected.Approval = retained
 	if saveErr != nil {
 		return rejected, saveErr
+	}
+	if observed.State != live.State {
+		return rejected, thermostat.ErrMode
 	}
 	if err != nil {
 		return rejected, err

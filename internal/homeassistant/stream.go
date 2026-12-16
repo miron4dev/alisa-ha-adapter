@@ -34,6 +34,7 @@ type stream struct {
 	dispatch   sync.RWMutex
 	latest     atomic.Pointer[liveSnapshot]
 	targets    targetTracker
+	approvals  map[string]*approvalSlot
 }
 
 // Order every publication and invalidation against the first HTTP write.
@@ -42,6 +43,15 @@ func (s *stream) publish(next *liveSnapshot) {
 	s.dispatch.Lock()
 	if next != nil {
 		next.replaced = make(chan struct{})
+		// Record even a short-lived restriction before another event can
+		// replace it or the next service call can reach the wire.
+		if old := s.latest.Load(); old != nil && old.generation == next.generation {
+			for id, slot := range s.approvals {
+				if e := next.entities[id]; e != nil && e != old.entities[id] {
+					slot.retainHardware(next.generation, celsiusView(e))
+				}
+			}
+		}
 	}
 	s.targets.Lock()
 	s.targets.observe(next)

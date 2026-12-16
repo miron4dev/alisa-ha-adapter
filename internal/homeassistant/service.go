@@ -42,7 +42,7 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 	}
 	var changes []state
 	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID, approval: plan.Approval}
-	if !guard.permitted(c.approvals[write.EntityID].current()) {
+	if !guard.permitted(c.stream.approvals[write.EntityID].current()) {
 		return ServiceResult{}, thermostat.ErrUnconfirmed
 	}
 	if err := c.request(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes, guard); err != nil {
@@ -124,7 +124,7 @@ func (conn *serviceConn) Write(data []byte) (int, error) {
 	}
 	g.client.stream.dispatch.RLock()
 	defer g.client.stream.dispatch.RUnlock()
-	slot := g.client.approvals[g.entity]
+	slot := g.client.stream.approvals[g.entity]
 	slot.Lock()
 	defer slot.Unlock()
 	if err := conn.ctx.Err(); err != nil {

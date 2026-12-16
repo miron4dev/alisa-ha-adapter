@@ -3,6 +3,8 @@ package homeassistant
 import (
 	"sync"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
@@ -10,7 +12,8 @@ import (
 // Updates are ordered against the first HTTP write for this thermostat only.
 type approvalSlot struct {
 	sync.Mutex
-	value thermostat.Approval
+	value    thermostat.Approval
+	verified int64 // subscription whose Celsius unit was verified during planning
 }
 
 func (s *approvalSlot) current() thermostat.Approval {
@@ -20,21 +23,35 @@ func (s *approvalSlot) current() thermostat.Approval {
 }
 
 func (s *approvalSlot) retain(a thermostat.Approval) (thermostat.Approval, error) {
+	return s.retainFor(a, 0)
+}
+
+func (s *approvalSlot) retainFor(a thermostat.Approval, generation int64) (thermostat.Approval, error) {
 	s.Lock()
 	defer s.Unlock()
 	narrowed, err := s.value.Restrict(a)
 	if err == nil {
 		s.value = narrowed
+		s.verified = max(s.verified, generation)
 	}
 	return s.value, err
 }
 
-// A mode mismatch already blocks the action. Keep the prior approval if
-// the hardware data is invalid, and retain any valid restriction.
-func (s *approvalSlot) retainHardware(prior thermostat.Approval, view thermostat.Snapshot) thermostat.Approval {
-	narrowed, _ := prior.RestrictHardware(view)
-	retained, _ := s.retain(narrowed)
-	return retained
+func celsiusView(e *climate.Entity) thermostat.Snapshot {
+	return thermostat.Snapshot{
+		Current: true, Unit: device.Temperature.Unit().HA, State: e.State, Attributes: e.Attributes,
+	}
+}
+
+// A reconnect preserves the limits but needs its own unit verification.
+// Invalid hardware leaves the prior approval unchanged. Eligibility and
+// target confirmation are checked separately.
+func (s *approvalSlot) retainHardware(generation int64, view thermostat.Snapshot) {
+	s.Lock()
+	defer s.Unlock()
+	if s.verified == generation {
+		s.value, _ = s.value.RestrictHardware(view)
+	}
 }
 
 // ThermostatApproval returns the latest effective approval for persistence
@@ -49,13 +66,13 @@ func (c *Client) ThermostatApproval(deviceID string) (thermostat.Approval, bool)
 	if !ok {
 		return thermostat.Approval{}, false
 	}
-	a := c.approvals[entity].current()
+	a := c.stream.approvals[entity].current()
 	return a, a != (thermostat.Approval{})
 }
 
 // Even an incompatible setpoint can reveal a valid narrower range.
 func (c *Client) checkTarget(entity string, plan thermostat.Plan, view thermostat.Snapshot) error {
-	slot := c.approvals[entity]
+	slot := c.stream.approvals[entity]
 	view.Retained = slot.current()
 	a, err := plan.CheckTarget(view)
 	retained, saveErr := slot.retain(a)

@@ -45,12 +45,11 @@ func WithBudget(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // Client is bound to one configuration revision and safe for concurrent use.
 type Client struct {
-	origin    string
-	token     config.Secret
-	http      *http.Client
-	registry  *device.Registry
-	stream    *stream
-	approvals map[string]*approvalSlot
+	origin   string
+	token    config.Secret
+	http     *http.Client
+	registry *device.Registry
+	stream   *stream
 }
 
 func (Client) String() string   { return "[redacted]" }
@@ -96,7 +95,7 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 			approvals[entity] = new(approvalSlot)
 		}
 	}
-	return &Client{origin, ha.Token, client, registry, new(stream), approvals}, nil
+	return &Client{origin, ha.Token, client, registry, &stream{approvals: approvals}}, nil
 }
 
 func statusError(method string, code int) error {

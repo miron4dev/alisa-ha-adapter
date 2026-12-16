@@ -163,6 +163,9 @@ func TestFailedRequestKeepsNarrowerApproval(t *testing.T) {
 		{"unconfirmed relative", narrow, relative("1"), ErrUnconfirmed},
 		{"missing target", target(narrow, "null"), absolute("22"), ErrUnconfirmed},
 		{"off", off, absolute("22"), ErrOff},
+		{"feature removed", with(narrow, attrFeatures, "0"), absolute("22"), ErrMode},
+		{"missing features", with(narrow, attrFeatures, ""), absolute("22"), ErrMetadata},
+		{"dual target", with(narrow, attrHigh, "23"), relative("1"), ErrMode},
 		{"invalid value", narrow, absolute("null"), ErrInvalidValue},
 		{"unsupported action", narrow, Request{}, device.ErrInvalidAction},
 	} {
@@ -195,7 +198,8 @@ func TestUnadvertisedActiveMode(t *testing.T) {
 			}
 			for _, req := range []Request{absolute("22"), relative("1"), relative("0")} {
 				p, err := Prepare(d, last, s, req)
-				if !errors.Is(err, ErrMetadata) || p != (Plan{Approval: last}) {
+				want := Approval{limits, rng("17", "24", "0.5")}
+				if !errors.Is(err, ErrMetadata) || p != (Plan{Approval: want}) {
 					t.Errorf("plan = %+v, %v", p, err)
 				}
 			}
