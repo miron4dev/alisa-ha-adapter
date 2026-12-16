@@ -81,15 +81,18 @@ func receive(ctx context.Context, conn *websocket.Conn) (message, error) {
 	// Reader waits for the first data frame. Idle connections may keep
 	// answering heartbeats indefinitely. Once a message starts, pongs and
 	// continuation frames must never extend its completion deadline.
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	readCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	kind, reader, err := conn.Reader(readCtx)
 	var data []byte
 	if err == nil {
-		timer := time.AfterFunc(messageTimeout, cancel)
+		timer := time.AfterFunc(messageTimeout, func() { cancel(ErrMessageTimeout) })
 		data, err = io.ReadAll(reader)
-		if !timer.Stop() && ctx.Err() == nil {
-			return msg, ErrMessageTimeout
+		if !timer.Stop() {
+			// Closing the timed-out reader can also fail an in-flight ping.
+			// Preserve whichever cancellation reached the reader first.
+			cancel(ErrMessageTimeout)
+			return msg, context.Cause(readCtx)
 		}
 	}
 	switch {
