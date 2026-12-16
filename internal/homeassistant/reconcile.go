@@ -13,13 +13,14 @@ import (
 // one targeted GET before planning a delta or acknowledging a no-op. Use
 // the same batch WithBudget context and per-device guard for execution.
 // A rejected request still verifies a Celsius unit for the snapshot's
-// subscription and retains the valid range it observed.
+// subscription and retains the validated approval, even while the
+// thermostat is missing or unavailable.
 func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last thermostat.Approval, basis Snapshot, unit string, request thermostat.Request) (thermostat.Plan, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
 		return thermostat.Plan{}, err
 	}
-	entity, _, ok := d.Thermostat()
+	entity, limits, ok := d.Thermostat()
 	slot := c.stream.approvals[entity]
 	// Verify before planning so that a restriction published meanwhile is
 	// either in this view or makes the plan stale.
@@ -28,15 +29,16 @@ func (c *Client) PrepareTemperature(ctx context.Context, deviceID string, last t
 	}
 	live := c.Thermostat(basis, entity, unit)
 	plan, err := thermostat.Prepare(d, last, live, request)
-	if !live.Current {
+	if !ok {
 		return plan, err
 	}
 
-	// Eligibility, the range and the target are independent. Keep every
-	// valid restriction, and track the stream while a read is in flight.
-	retained, saveErr := slot.retain(plan.Approval)
+	// Availability, eligibility, the range and the target are independent.
+	// Keep every validated restriction, and track the stream while a read
+	// is in flight.
+	retained, saveErr := slot.keep(limits, plan.Approval)
 	rejected := thermostat.Plan{Approval: retained}
-	if err != nil && err != thermostat.ErrUnconfirmed {
+	if !live.Current || err != nil && err != thermostat.ErrUnconfirmed {
 		return rejected, err
 	}
 	if saveErr != nil {

@@ -140,13 +140,8 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	if err != nil {
 		return grid{}, last, err
 	}
-	if prev.step == nil {
-		last = Approval{}
-	}
+	last = canonical(limits, prev)
 	if s.Retained != (Approval{}) && s.Retained != last {
-		if last != (Approval{}) {
-			last.Limits = limits // restore already verified numeric equality
-		}
 		combined, err := last.Restrict(s.Retained)
 		if err != nil {
 			return grid{}, last, err
@@ -223,6 +218,34 @@ func effectiveRange(limits device.Limits, last Approval, current, prev grid) (gr
 		return grid{}, last, fmt.Errorf("%w: range numbers exceed %d characters", ErrMetadata, maxDecimal)
 	}
 	return g, Approval{limits, r}, nil
+}
+
+// Validate returns the approval as it applies under the configured limits.
+// It is empty for a first deployment or after a change to the numeric
+// limits. A usable approval takes the configured spelling of its limits and
+// the canonical form of its range, so numerically equal approvals compare
+// equal. An unusable one fails with ErrApproval.
+func (a Approval) Validate(limits device.Limits) (Approval, error) {
+	lo, hi, override, err := parseLimits(limits)
+	if err != nil {
+		return Approval{}, err
+	}
+	g, err := a.restore(lo, hi, override)
+	if err != nil {
+		return Approval{}, err
+	}
+	return canonical(limits, g), nil
+}
+
+// canonical describes a restored grid under the configured limits. Each
+// number restore accepts fits the discovery limit, and its canonical form is
+// never longer.
+func canonical(limits device.Limits, g grid) Approval {
+	if g.step == nil {
+		return Approval{}
+	}
+	r, _ := g.describe()
+	return Approval{limits, r}
 }
 
 // restore returns an empty grid for a first deployment or a change to the

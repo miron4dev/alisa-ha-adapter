@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
@@ -410,5 +411,128 @@ func TestRejectedCommandValidatesRestrictions(t *testing.T) {
 				t.Errorf("stream restriction: %+v", retained)
 			}
 		})
+	}
+}
+
+// persisted is the approval a restarted dispatcher passes back.
+var persisted = thermostat.Approval{
+	Limits: device.Limits{Min: "16", Max: "24"},
+	Range:  device.Range{Min: "17", Max: "23", Precision: "0.5"},
+}
+
+// restarted starts a fresh client on its first subscription.
+func restarted(t *testing.T, want string, initial string) (*Client, Snapshot, *atomic.Int32) {
+	t.Helper()
+	var posts atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if posts.Add(1) != 1 || r.Method != "POST" || err != nil ||
+			string(data) != `{"entity_id":"climate.heater","temperature":`+want+`}` {
+			t.Errorf("unsafe request: %s %s (%v)", r.Method, data, err)
+		}
+		io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":`+want+`}}]`)
+	})
+	basis, _, err := apply(c.registry, nil, 1, []byte(initial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(&liveSnapshot{Snapshot: *basis})
+	return c, *basis, &posts
+}
+
+// After a restart only the persisted approval is known. Retain it whether
+// the thermostat is missing or unavailable, so that the first stream
+// restriction survives a later wider report.
+func TestRestartRetainsPersistedApproval(t *testing.T) {
+	const metadata = `"min_temp":17,"max_temp":21,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1,"temperature":18`
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("20")}
+	for _, tc := range []struct{ name, initial, appear string }{
+		{"missing", `{"a":{}}`, `{"a":{"climate.heater":{"s":"heat","a":{` + metadata + `}}}}`},
+		{"unavailable", `{"a":{"climate.heater":{"s":"unavailable","a":{}}}}`, `{"c":{"climate.heater":{"+":{"s":"heat","a":{` + metadata + `}}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, basis, posts := restarted(t, "21", tc.initial)
+			plan, err := c.PrepareTemperature(t.Context(), "heater", persisted, basis, "°C", absolute)
+			if err != thermostat.ErrUnavailable || plan.Approval != persisted {
+				t.Fatalf("planning without the thermostat: %+v, %v", plan, err)
+			}
+			if saved, ok := c.ThermostatApproval("heater"); !ok || saved != persisted {
+				t.Errorf("persisted approval not retained: %+v", saved)
+			}
+			appeared, _, err := apply(c.registry, &basis, basis.Generation(), []byte(tc.appear))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.stream.publish(&liveSnapshot{Snapshot: *appeared})
+			heat := publishChange(t, c, `{"a":{"max_temp":23}}`)
+			if saved, ok := c.ThermostatApproval("heater"); !ok || saved.Range.Max != "21" {
+				t.Errorf("lost stream restriction: %+v", saved)
+			}
+			request := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("23")}
+			next, err := c.PrepareTemperature(t.Context(), "heater", persisted, heat, "°C", request)
+			if err != nil || next.Target != "21" {
+				t.Errorf("target after the maximum was restored: %q, %v", next.Target, err)
+			}
+			if _, err := c.ExecuteTemperature(t.Context(), "heater", next, heat); err != nil || posts.Load() != 1 {
+				t.Fatal(err, posts.Load())
+			}
+		})
+	}
+}
+
+// Limits persisted as 16.00 and 24.0 match the configured 16 and 24. The
+// client retains them in the configured form, so writes resume on recovery.
+func TestReformattedApprovalAfterRecovery(t *testing.T) {
+	const metadata = `"min_temp":17,"max_temp":23,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1`
+	reformatted := persisted
+	reformatted.Limits = device.Limits{Min: "16.00", Max: "24.0"}
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("20")}
+	for _, initial := range []string{"unavailable", "off"} {
+		t.Run(initial, func(t *testing.T) {
+			c, basis, posts := restarted(t, "20", `{"a":{"climate.heater":{"s":"`+initial+`","a":{`+metadata+`}}}}`)
+			plan, err := c.PrepareTemperature(t.Context(), "heater", reformatted, basis, "°C", absolute)
+			if err == nil || plan.Approval != persisted {
+				t.Fatalf("rejected command: %+v, %v", plan, err)
+			}
+			if saved, ok := c.ThermostatApproval("heater"); !ok || saved != persisted {
+				t.Errorf("retained approval: %+v", saved)
+			}
+			heat := publishChange(t, c, `{"s":"heat","a":{"temperature":18}}`)
+			for _, last := range []thermostat.Approval{reformatted, plan.Approval} {
+				next, err := c.PrepareTemperature(t.Context(), "heater", last, heat, "°C", absolute)
+				if err != nil || next.Target != "20" || next.Approval != persisted {
+					t.Fatalf("recovered with %+v: %+v, %v", last.Limits, next, err)
+				}
+			}
+			next, _ := c.PrepareTemperature(t.Context(), "heater", reformatted, heat, "°C", absolute)
+			if _, err := c.ExecuteTemperature(t.Context(), "heater", next, heat); err != nil || posts.Load() != 1 {
+				t.Fatal(err, posts.Load())
+			}
+		})
+	}
+}
+
+// A sensor has no approval, and an unusable persisted approval stays with the
+// caller. Neither reaches the client, and writes stay blocked.
+func TestPrepareTemperatureRetainsOnlyValidApprovals(t *testing.T) {
+	const off = `{"a":{"climate.heater":{"s":"off","a":{"min_temp":17,"max_temp":23,"target_temp_step":0.5,"hvac_modes":["heat"],"supported_features":1}}}}`
+	c, basis, posts := restarted(t, "20", off)
+	absolute := thermostat.Request{Capability: delta.Capability, Instance: delta.Instance, Value: []byte("20")}
+	if plan, err := c.PrepareTemperature(t.Context(), "room", persisted, basis, "°C", absolute); err != device.ErrInvalidAction || plan != (thermostat.Plan{}) {
+		t.Fatalf("sensor: %+v, %v", plan, err)
+	}
+	corrupt := persisted
+	corrupt.Range.Min = "15" // below the configured minimum
+	plan, err := c.PrepareTemperature(t.Context(), "heater", corrupt, basis, "°C", absolute)
+	if err != thermostat.ErrOff || plan.Approval != corrupt {
+		t.Fatalf("off: %+v, %v", plan, err)
+	}
+	if saved, ok := c.ThermostatApproval("heater"); ok {
+		t.Fatalf("retained an unusable approval: %+v", saved)
+	}
+	heat := publishChange(t, c, `{"s":"heat","a":{"temperature":18}}`)
+	plan, err = c.PrepareTemperature(t.Context(), "heater", corrupt, heat, "°C", absolute)
+	if err != thermostat.ErrApproval || plan.Write != nil || plan.Approval != corrupt || posts.Load() != 0 {
+		t.Fatalf("heat: %+v, %v", plan, err)
 	}
 }

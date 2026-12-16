@@ -32,6 +32,17 @@ func (s *approvalSlot) retain(a thermostat.Approval) (thermostat.Approval, error
 	return s.value, err
 }
 
+// keep retains an approval in its configured form. It returns an unusable
+// approval unchanged, so the caller keeps persisting it and writes stay
+// blocked until the operator approves a new range.
+func (s *approvalSlot) keep(limits device.Limits, a thermostat.Approval) (thermostat.Approval, error) {
+	valid, err := a.Validate(limits)
+	if err != nil {
+		return a, err
+	}
+	return s.retain(valid)
+}
+
 // verify applies later stream restrictions on this subscription. The unit
 // belongs to the installation, so neither command eligibility nor the
 // approval affects it.

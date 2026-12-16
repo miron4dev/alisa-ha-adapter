@@ -258,6 +258,11 @@ func TestFormattingDoesNotApproveWidening(t *testing.T) {
 	if err != nil || got != (Approval{current, last.Range}) {
 		t.Errorf("reformatted approval: %v, %v", got, err)
 	}
+	// Rejected requests return the configured form too, so that the approval
+	// compares equal to later plans and retained restrictions.
+	if got, err := Evaluate(current, last, fixture(t, "unavailable")); !errors.Is(err, ErrUnavailable) || got != (Approval{current, last.Range}) {
+		t.Errorf("reformatted approval during an outage: %v, %v", got, err)
+	}
 	if rg, ok := Ranges(r, map[string]Approval{d.ID(): last})(d.ID()); !ok || rg != last.Range {
 		t.Errorf("lost descriptor during outage: %v, %t", rg, ok)
 	}
@@ -266,6 +271,33 @@ func TestFormattingDoesNotApproveWidening(t *testing.T) {
 	got, err = Evaluate(current, last, fixture(t, "heat"))
 	if err != nil || got.Range != last.Range {
 		t.Errorf("reformatted step: %v, %v", got, err)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	household := limits("16", "24", "")
+	approved := Approval{household, rng("17", "23", "0.5")}
+	for _, tc := range []struct {
+		name    string
+		a, want Approval
+		err     error
+	}{
+		{"canonical", approved, approved, nil},
+		{"reformatted", Approval{limits("16.00", "24.0", ""), rng("17.0", "23", "0.50")}, approved, nil},
+		{"absent", Approval{}, Approval{}, nil},
+		{"revised limits", Approval{limits("15", "24", ""), approved.Range}, Approval{}, nil},
+		{"outside limits", Approval{household, rng("15", "23", "0.5")}, Approval{}, ErrApproval},
+		{"zero step", Approval{household, rng("17", "23", "0")}, Approval{}, ErrApproval},
+		{"missing limits", Approval{Range: approved.Range}, Approval{}, ErrApproval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := tc.a.Validate(household); !errors.Is(err, tc.err) || got != tc.want {
+				t.Fatalf("got %+v, %v", got, err)
+			}
+		})
+	}
+	if _, err := approved.Validate(limits("24", "16", "")); !errors.Is(err, ErrLimits) {
+		t.Errorf("accepted invalid configured limits: %v", err)
 	}
 }
 
