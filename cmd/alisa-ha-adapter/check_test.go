@@ -80,6 +80,11 @@ func runCheck(t *testing.T, doc string, want int, messages ...string) {
 	var out, diag bytes.Buffer
 	got := run([]string{"check", "--config", path}, &out, &diag)
 	report := out.String() + diag.String()
+	for line := range strings.Lines(diag.String()) {
+		if len(line) > 256 {
+			t.Fatal("oversized check diagnostic for synthetic binding")
+		}
+	}
 	for _, secret := range []string{"private-marker", "synthetic-ha", "synthetic-oauth", "synthetic-notify", "entity_id"} {
 		if strings.Contains(report, secret) {
 			t.Fatal("private data in check output")
@@ -127,6 +132,10 @@ func TestCheck(t *testing.T) {
 		{name: "wrong class", path: humidity, old: `"device_class":"humidity"`, replacement: `"device_class":"private-marker"`, code: 1, want: []string{"sensor.tado_humidity incompatible device class", "sensor.switchbot_humidity (selected)"}},
 		{name: "dual target", path: heater, old: "heat", replacement: "heat_cool", code: 1, want: []string{"dual-target or unsupported operation", "current_temperature (selected)"}},
 		{name: "missing step", path: heater, old: "target_temp_step", replacement: "other", code: 1, want: []string{"target_temp_step is missing"}},
+		{name: "excessive precision", path: heater, old: `"min_temp":5`, replacement: `"min_temp":5.` + strings.Repeat("3", 256),
+			code: 1, want: []string{"living-heat target", "min_temp", "current_temperature (selected)"}},
+		{name: "short exponent with large expansion", path: heater, old: `"target_temp_step":0.5`, replacement: `"target_temp_step":1e308`,
+			code: 1, want: []string{"fewer than two setpoints"}},
 		{name: "narrowed", path: heater, old: `"min_temp":5,"max_temp":25`, replacement: `"min_temp":17,"max_temp":23`, want: []string{"effective range 17–23 °C, step 0.5 (configured 16–24)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

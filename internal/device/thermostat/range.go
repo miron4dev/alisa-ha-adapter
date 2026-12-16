@@ -10,8 +10,12 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 )
 
-// maxDecimal is the discovery limit on each range number.
-const maxDecimal = 16
+const (
+	// Match the climate mapper's input bound before parsing exact numbers.
+	maxText = 64
+	// maxDecimal is the discovery limit on each range number.
+	maxDecimal = 16
+)
 
 var (
 	// number is a JSON number. Its exponent may have at most three digits,
@@ -121,14 +125,13 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 		case multiple(prev.step, step):
 			step = prev.step
 		case !multiple(step, prev.step):
-			return grid{}, last, fmt.Errorf("%w: step %s is incompatible with the approved step %s",
-				ErrMetadata, decimal(step), last.Range.Precision)
+			return grid{}, last, fmt.Errorf("%w: HA step is incompatible with the approved step", ErrMetadata)
 		}
 		lo, hi = maxRat(lo, prev.min), minRat(hi, prev.max)
 	}
 	g, ok := align(lo, hi, step)
 	if !ok {
-		return grid{}, last, fmt.Errorf("%w: fewer than two setpoints on a %s grid", ErrMetadata, decimal(step))
+		return grid{}, last, fmt.Errorf("%w: fewer than two setpoints on the effective grid", ErrMetadata)
 	}
 	r, ok := g.describe()
 	if !ok {
@@ -223,8 +226,7 @@ func (s Snapshot) hardware(override *big.Rat) (lo, hi, step *big.Rat, err error)
 		case override == nil:
 			step = ha
 		case !multiple(override, ha):
-			return nil, nil, nil, fmt.Errorf("%w: configured step %s does not coarsen %s %s by a whole multiple",
-				ErrMetadata, decimal(override), attrStep, decimal(ha))
+			return nil, nil, nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
 		}
 	}
 	if step == nil {
@@ -285,10 +287,11 @@ func parseRange(r device.Range) (grid, bool) {
 }
 
 // parse reads a JSON number exactly.
-func parse(s string) (*big.Rat, bool) {
-	if !number.MatchString(s) {
+func parse(raw []byte) (*big.Rat, bool) {
+	if len(raw) > maxText || !number.Match(raw) {
 		return nil, false
 	}
+	s := string(raw)
 	// Reject overflow for JSON peers using binary64. Discard the rounded
 	// result and use the original decimal for all comparisons and arithmetic.
 	if _, err := strconv.ParseFloat(s, 64); err != nil {

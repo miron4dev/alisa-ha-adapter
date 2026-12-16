@@ -94,7 +94,7 @@ func (s Snapshot) present(name string) bool {
 
 // number returns a numeric attribute exactly.
 func (s Snapshot) number(name string) (v *big.Rat, ok bool) {
-	return parse(string(s.Attributes[name]))
+	return parse(s.Attributes[name])
 }
 
 func available(state string) bool {
@@ -120,7 +120,7 @@ type Request struct {
 
 // parse accepts only a JSON number value and an optional boolean flag.
 func (r Request) parse() (value *big.Rat, relative bool, err error) {
-	value, ok := parse(string(r.Value))
+	value, ok := parse(r.Value)
 	if !ok {
 		return nil, false, ErrInvalidValue
 	}
