@@ -33,7 +33,7 @@ type stream struct {
 	generation int64
 	dispatch   sync.RWMutex
 	latest     atomic.Pointer[liveSnapshot]
-	targets    sync.Map // entity ID -> targetResult, scoped to one target observation
+	targets    targetTracker
 }
 
 // Order every publication and invalidation against the first HTTP write.
@@ -43,7 +43,11 @@ func (s *stream) publish(next *liveSnapshot) {
 	if next != nil {
 		next.replaced = make(chan struct{})
 	}
-	if old := s.latest.Swap(next); old != nil {
+	s.targets.Lock()
+	s.targets.observe(next)
+	old := s.latest.Swap(next)
+	s.targets.Unlock()
+	if old != nil {
 		close(old.replaced)
 	}
 	s.dispatch.Unlock()

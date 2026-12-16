@@ -15,6 +15,7 @@ import (
 type Snapshot struct {
 	generation int64
 	entities   map[string]*climate.Entity
+	targets    []string // explicitly reported or removed in this event
 }
 
 // Generation identifies the subscription, or zero when no snapshot is current.
@@ -54,7 +55,7 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 	if jsonv2.Unmarshal(data, &event) != nil || len(event) == 0 {
 		return nil, nil, ErrResponse
 	}
-	next := &Snapshot{generation, make(map[string]*climate.Entity)}
+	next := &Snapshot{generation: generation, entities: make(map[string]*climate.Entity)}
 	if previous == nil {
 		if len(event) != 1 || event["a"] == nil {
 			return nil, nil, ErrResponse
@@ -87,6 +88,7 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 			}
 			if op == "r" {
 				delete(next.entities, id)
+				next.targets = append(next.targets, id)
 				continue
 			}
 			var base *climate.Entity
@@ -96,11 +98,14 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 					return nil, nil, ErrResponse
 				}
 			}
-			entity, err := compact(data, base)
+			entity, target, err := compact(data, base)
 			if err != nil {
 				return nil, nil, err
 			}
 			next.entities[id] = entity
+			if target {
+				next.targets = append(next.targets, id)
+			}
 		}
 	}
 	if previous != nil && len(touched) == 0 {

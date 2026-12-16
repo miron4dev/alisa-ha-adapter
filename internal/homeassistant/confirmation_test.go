@@ -2,6 +2,7 @@ package homeassistant
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,9 +115,10 @@ func TestConfirmationFaults(t *testing.T) {
 		err  error
 	}{
 		{0, Uncertain, ErrTransport},
-		{301, Rejected, ErrRedirect}, {302, Rejected, ErrRedirect}, {303, Rejected, ErrRedirect},
-		{307, Rejected, ErrRedirect}, {308, Rejected, ErrRedirect},
+		{301, Uncertain, ErrRedirect}, {302, Uncertain, ErrRedirect}, {303, Uncertain, ErrRedirect},
+		{307, Uncertain, ErrRedirect}, {308, Uncertain, ErrRedirect},
 		{401, Rejected, ErrUnauthorized}, {403, Rejected, ErrForbidden}, {404, Rejected, ErrStatus},
+		{408, Uncertain, ErrStatus}, {499, Uncertain, ErrStatus},
 		{500, Uncertain, ErrStatus}, {503, Uncertain, ErrStatus},
 	} {
 		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
@@ -342,7 +344,7 @@ func TestConfirmationExpiredBeforeReadback(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-ctx.Done()
-	got, err := c.confirm(ctx, basis, heater, p.Target, result.Changed)
+	got, err := c.confirm(ctx, basis, heater, p, result.Changed, &targetWrite{target: p.Target})
 	if got != Uncertain || err != context.DeadlineExceeded || calls.Load() != 1 {
 		t.Fatal(got, err, calls.Load())
 	}
@@ -356,32 +358,111 @@ func TestConfirmationInvalidation(t *testing.T) {
 		{"disconnect", "", thermostat.ErrUnavailable},
 		{"removed", `{"r":["climate.heater"]}`, thermostat.ErrUnavailable},
 		{"off", `{"c":{"climate.heater":{"+":{"s":"off"}}}}`, thermostat.ErrUnavailable},
+		{"dual target", `{"c":{"climate.heater":{"+":{"a":{"target_temp_low":18}}}}}`, thermostat.ErrMode},
+		{"dual target with match", `{"c":{"climate.heater":{"+":{"a":{"target_temp_high":22,"temperature":20.5}}}}}`, thermostat.ErrMode},
+		{"unit changed", `{"c":{"climate.heater":{"+":{"a":{"temperature_unit":"°F"}}}}}`, thermostat.ErrMetadata},
+		{"feature removed", `{"c":{"climate.heater":{"+":{"a":{"supported_features":0}}}}}`, thermostat.ErrMode},
+		{"narrower range", `{"c":{"climate.heater":{"+":{"a":{"max_temp":20}}}}}`, thermostat.ErrUnconfirmed},
+		{"coarser grid", `{"c":{"climate.heater":{"+":{"a":{"target_temp_step":1}}}}}`, thermostat.ErrUnconfirmed},
 		{"lost target", `{"c":{"climate.heater":{"-":{"a":["temperature"]}}}}`, thermostat.ErrUnconfirmed},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		for _, stage := range []int32{1, 2} {
+			t.Run(fmt.Sprintf("%s/response=%d", tc.name, stage), func(t *testing.T) {
+				var calls atomic.Int32
+				c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+					n := calls.Add(1)
+					if n == 1 && stage == 2 && r.Method == "POST" {
+						io.WriteString(w, "[]")
+						return
+					}
+					if n == 2 && stage == 2 && r.Method == "GET" {
+						io.WriteString(w, matching)
+						return
+					}
+					if n != 1 || r.Method != "POST" {
+						t.Error("unexpected request")
+						return
+					}
+					io.WriteString(w, "["+matching+"]")
+				})
+				p, basis := planned(t, c)
+				var replacement *liveSnapshot
+				if tc.event != "" {
+					next, _, err := apply(c.registry, &basis, basis.Generation(), []byte(tc.event))
+					if err != nil {
+						t.Fatal(err)
+					}
+					replacement = &liveSnapshot{Snapshot: *next}
+				}
+				var responses atomic.Int32
+				ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+					GotFirstResponseByte: func() {
+						if responses.Add(1) == stage {
+							c.stream.publish(replacement)
+						}
+					},
+				})
+				got, err := c.ExecuteTemperature(ctx, "heater", p, basis)
+				if got != Uncertain || !errors.Is(err, tc.want) || calls.Load() != stage {
+					t.Fatal(got, err, calls.Load())
+				}
+			})
+		}
+	}
+}
+
+func publishTarget(t *testing.T, c *Client, target string) {
+	t.Helper()
+	before := c.Snapshot()
+	event := `{"c":{"climate.heater":{"+":{"a":{"temperature":` + target + `}}}}}`
+	next, _, err := apply(c.registry, &before, before.Generation(), []byte(event))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.stream.publish(&liveSnapshot{Snapshot: *next})
+}
+
+func TestDelayedTarget(t *testing.T) {
+	for _, uncertain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("uncertain=%t", uncertain), func(t *testing.T) {
 			var calls atomic.Int32
 			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if calls.Add(1) != 1 || r.Method != "POST" {
+				switch calls.Add(1) {
+				case 1:
+					io.WriteString(w, "["+matching+"]")
+				case 2:
+					if uncertain {
+						panic(http.ErrAbortHandler)
+					}
+					io.WriteString(w, `[{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":21.5}}]`)
+				default:
 					t.Error("unexpected request")
-					return
 				}
-				io.WriteString(w, "["+matching+"]")
 			})
 			p, basis := planned(t, c)
-			var replacement *liveSnapshot
-			if tc.event != "" {
-				next, _, err := apply(c.registry, &basis, basis.Generation(), []byte(tc.event))
-				if err != nil {
-					t.Fatal(err)
-				}
-				replacement = &liveSnapshot{Snapshot: *next}
+			d, _ := c.registry.Lookup("heater")
+			nextDelta := func() (thermostat.Plan, error) {
+				return thermostat.Prepare(d, p.Approval, c.Thermostat(c.Snapshot(), heater, "°C"), delta)
 			}
-			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
-				GotFirstResponseByte: func() { c.stream.publish(replacement) },
-			})
-			got, err := c.ExecuteTemperature(ctx, "heater", p, basis)
-			if got != Uncertain || err != tc.want || calls.Load() != 1 {
-				t.Fatal(got, err, calls.Load())
+			if got, err := c.ExecuteTemperature(t.Context(), "heater", p, basis); got != ServiceChange || err != nil {
+				t.Fatal(got, err)
+			}
+			second, err := nextDelta()
+			if err != nil || second.Target != "21.5" {
+				t.Fatal(second.Target, err)
+			}
+			got, err := c.ExecuteTemperature(t.Context(), "heater", second, basis)
+			if uncertain && (got != Uncertain || err != ErrTransport) || !uncertain && (got != ServiceChange || err != nil) {
+				t.Fatal(got, err)
+			}
+			publishTarget(t, c, "20.500")
+			next, err := nextDelta()
+			if uncertain && err != thermostat.ErrUnconfirmed || !uncertain && (err != nil || next.Target != "22.5") {
+				t.Errorf("after delayed echo: target %q, error %v", next.Target, err)
+			}
+			publishTarget(t, c, "21.5")
+			if next, err := nextDelta(); err != nil || next.Target != "22.5" {
+				t.Fatalf("after latest echo: target %q, error %v", next.Target, err)
 			}
 		})
 	}

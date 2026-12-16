@@ -253,6 +253,23 @@ func (p Plan) Recheck(d *device.Device, s Snapshot) error {
 	return nil
 }
 
+// CheckTarget checks the dispatched setpoint against current HA metadata.
+// Reapplying a relative request here would add the delta a second time.
+func (p Plan) CheckTarget(s Snapshot) error {
+	if !singleTargetMode(s.State) {
+		return ErrUnavailable
+	}
+	g, _, err := evaluate(p.Approval.Limits, p.Approval, s, runtimeRange)
+	if err != nil {
+		return err
+	}
+	target, ok := parse([]byte(p.Target))
+	if !ok || g.setpoint(target).Cmp(target) != 0 {
+		return ErrUnconfirmed
+	}
+	return nil
+}
+
 // WriteFor returns a copy of the service data only if the plan still matches
 // this binding and its target is on the approved grid. The caller remains
 // responsible for checking snapshot freshness and dispatch authorization.

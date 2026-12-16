@@ -81,7 +81,9 @@ For each authorized thermostat action, serialize planning and execution per devi
 
 `ExecuteTemperature` rechecks the plan and skips satisfied targets. The underlying `SetTemperature` checks freshness before dialing and again at the first HTTP write after TLS setup. The first write and snapshot publication share a lock. A change to another entity leaves the plan valid. Replacement, removal or disconnect invalidates it. A request already handed off may still complete.
 
-After HA accepts the POST, a matching service change, a fresh stream target or one targeted GET can confirm the result. A newer stream target wins over REST. Only a nil error means success. On `Uncertain`, never retry automatically. Relative commands stay blocked until HA reports a fresh target. A room reading alone cannot clear uncertainty. REST evidence informs subsequent plans without changing the live snapshot or generating callbacks. Late stream changes still reach the observer.
+After HA accepts the POST, a matching service change, a fresh stream target or one targeted GET can confirm the result. The current mode, features, units and grid must still support the dispatched target. Only a nil error means success. A redirect after dispatch leaves the outcome uncertain even though the client refuses to follow it. Never retry automatically.
+
+The client matches explicit stream targets to outstanding writes in dispatch order. A delayed report for an earlier command cannot replace a later confirmed target or resolve a later uncertain write. Relative commands stay blocked while the target is ambiguous. A room reading alone cannot clear uncertainty. To bound memory, the client pauses new writes to a thermostat with 64 outstanding reports until a matching report arrives or a fresh subscription replaces the snapshot. REST evidence informs subsequent plans without changing the live snapshot or generating callbacks. Late stream changes still reach the observer.
 
 ## Home Assistant state stream
 

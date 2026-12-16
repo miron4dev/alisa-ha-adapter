@@ -454,3 +454,28 @@ func TestRecheckPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDispatchedTarget(t *testing.T) {
+	d := lookup(t, load(t, "household"), "living-heat")
+	s := fixture(t, "heat")
+	p, err := Prepare(d, Approval{}, s, relative("1.5"))
+	if err != nil || p.Target != "22.5" {
+		t.Fatal(p.Target, err)
+	}
+	for _, tc := range []struct {
+		name string
+		live Snapshot
+		want error
+	}{
+		{"already applied", target(s, "22.5"), nil},
+		{"still permitted", with(s, "max_temp", "22.5"), nil},
+		{"above new limit", with(s, "max_temp", "22"), ErrUnconfirmed},
+		{"no longer on grid", with(s, "target_temp_step", "1"), ErrUnconfirmed},
+		{"dual target", with(s, "target_temp_high", "23"), ErrMode},
+		{"off", fixture(t, "off"), ErrUnavailable},
+	} {
+		if err := p.CheckTarget(tc.live); !errors.Is(err, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+	}
+}

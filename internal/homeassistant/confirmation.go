@@ -22,38 +22,25 @@ const (
 	Readback
 )
 
-// Compact patches share unchanged immutable attribute bytes. A new report
-// of the target (even the same number) gets distinct storage. A patch to
-// current_temperature alone must not clear an uncertain write.
-func (s Snapshot) targetID(entity string) *byte {
-	if e := s.entities[entity]; e != nil {
-		if raw := e.Attributes["temperature"]; len(raw) != 0 {
-			return &raw[0]
-		}
-	}
-	return nil
-}
-
-type targetResult struct {
-	basis  *byte
-	target json.Number // empty while uncertain
-}
-
 // Thermostat returns the planning view for this observation. Supply the
 // installation unit verified for the live connection. REST confirmations
 // bridge stream lag for subsequent plans without publishing synthetic events.
 func (c *Client) Thermostat(basis Snapshot, entity, unit string) thermostat.Snapshot {
 	e, ok := basis.Entity(entity)
+	t := &c.stream.targets
+	t.Lock()
+	defer t.Unlock()
 	if !ok || !c.Current(basis, entity) {
 		return thermostat.Snapshot{}
 	}
 	s := thermostat.Snapshot{Current: true, Confirmed: true, Unit: unit, State: e.State, Attributes: e.Attributes}
-	if prior, ok := c.stream.targets.Load(entity); ok {
-		result := prior.(targetResult)
-		if result.basis == basis.targetID(entity) {
-			s.Confirmed = result.target != ""
+	if h := t.byEntity[entity]; h != nil {
+		if h.active != nil {
+			s.Confirmed = false
+		} else if w := h.latest; w != nil {
+			s.Confirmed = w.confirmed
 			if s.Confirmed {
-				s.Attributes["temperature"] = []byte(result.target)
+				s.Attributes["temperature"] = []byte(w.target)
 			}
 		}
 	}
@@ -89,21 +76,18 @@ func (c *Client) ExecuteTemperature(ctx context.Context, deviceID string, plan t
 		return AlreadySatisfied, nil
 	}
 
-	result, err := c.SetTemperature(ctx, deviceID, plan, basis)
-	if err != nil && !result.uncertain {
-		return Rejected, err
+	w, ok := c.stream.targets.begin(basis, entity, plan.Target)
+	if !ok {
+		return Rejected, thermostat.ErrUnavailable
 	}
+	result, err := c.SetTemperature(ctx, deviceID, plan, basis)
 	outcome := Uncertain
 	if err == nil {
-		outcome, err = c.confirm(ctx, basis, entity, plan.Target, result.Changed)
+		outcome, err = c.confirm(ctx, basis, entity, plan, result.Changed, w)
+	} else if !result.uncertain {
+		outcome = Rejected
 	}
-	// Tying the result to the original observation makes a newer target
-	// win even if it arrived between the last check and this store.
-	record := targetResult{basis: basis.targetID(entity)}
-	if err == nil {
-		record.target = plan.Target
-	}
-	c.stream.targets.Store(entity, record)
+	c.stream.targets.finish(entity, w, outcome)
 	return outcome, err
 }
 
@@ -113,7 +97,8 @@ func reports(e *climate.Entity, target json.Number) bool {
 
 // Prefer a newer target observation over either REST response. A matching
 // stream event can finish the action even if the single GET is stalled.
-func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, target json.Number, changed *climate.Entity) (Confirmation, error) {
+func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, plan thermostat.Plan, changed *climate.Entity, w *targetWrite) (Confirmation, error) {
+	target := plan.Target
 	var (
 		done    chan struct{}
 		read    climate.Entity
@@ -123,19 +108,30 @@ func (c *Client) confirm(ctx context.Context, basis Snapshot, entity string, tar
 		if err := ctx.Err(); err != nil {
 			return Uncertain, err
 		}
+		c.stream.targets.Lock()
 		live := c.live()
+		report := w.report
+		c.stream.targets.Unlock()
 		if live == nil || live.generation != basis.generation || live.entities[entity] == nil {
 			return Uncertain, thermostat.ErrUnavailable
 		}
 		current := live.entities[entity]
-		if live.targetID(entity) != basis.targetID(entity) {
-			if reports(current, target) {
-				return StreamChange, nil
-			}
-			return Uncertain, thermostat.ErrUnconfirmed
-		}
 		if current.State != basis.entities[entity].State {
 			return Uncertain, thermostat.ErrUnavailable
+		}
+		if err := plan.CheckTarget(thermostat.Snapshot{
+			Current: true, Unit: device.Temperature.Unit().HA, State: current.State, Attributes: current.Attributes,
+		}); err != nil {
+			return Uncertain, err
+		}
+		if !c.Current(live.Snapshot, entity) || ctx.Err() != nil {
+			continue
+		}
+		switch report {
+		case independentReport, ambiguousReport:
+			return Uncertain, thermostat.ErrUnconfirmed
+		case matchingReport:
+			return StreamChange, nil
 		}
 		if reports(changed, target) {
 			return ServiceChange, nil

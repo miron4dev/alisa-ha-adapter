@@ -148,8 +148,13 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		return ErrTransport
 	}
 	defer resp.Body.Close()
-	if guard != nil && resp.StatusCode >= 300 && resp.StatusCode < 500 {
-		guard.rejected = true
+	if guard != nil {
+		// A redirect (including 303) can follow an applied POST. Only
+		// explicit authentication, permission or endpoint denials are final.
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			guard.rejected = true
+		}
 	}
 	if err := statusError(method, resp.StatusCode); err != nil {
 		return err
