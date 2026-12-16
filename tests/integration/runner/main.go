@@ -216,6 +216,17 @@ func run(action string) error {
 			}
 		case "probe":
 			err = m.probe(public)
+		case "prepare-check":
+			if public.host == ha {
+				err = m.prepareCheck()
+			}
+		case "verify-check":
+			if public.host == ha {
+				err = m.verifyJournal(operation{Method: "GET", URL: "/api/config"}, operation{Method: "GET", URL: "/api/states/" + zone})
+				if err == nil {
+					err = m.reset()
+				}
+			}
 		case "simulate":
 			if public.host == ha {
 				err = simulate(public, m)

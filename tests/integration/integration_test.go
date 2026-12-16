@@ -21,9 +21,14 @@ func smoke(ctx context.Context, p *project) error {
 	if err := p.cli(ctx, 0, "Usage: alisa-ha-adapter", "--help"); err != nil {
 		return err
 	}
-	// Until MIR-33 the production CLI deliberately fails after local validation.
-	return p.cli(ctx, 1, "Local configuration passed. Live HA checks and HTTPS serving are not implemented yet.",
-		"check", "--config", "/etc/alisa-ha-adapter/adapter.yaml")
+	if err := p.runner(ctx, "prepare-check"); err != nil {
+		return err
+	}
+	if err := p.cli(ctx, 0, "studio target climate.zone_7.temperature effective range 18–22 °C, step 0.5",
+		"check", "--config", "/etc/alisa-ha-adapter/adapter.yaml"); err != nil {
+		return err
+	}
+	return p.runner(ctx, "verify-check")
 }
 
 var scenarios = map[string]scenario{
