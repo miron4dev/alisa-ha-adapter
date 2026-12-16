@@ -403,6 +403,36 @@ func TestThermostatStreamConflictOverridesStaleREST(t *testing.T) {
 	}
 }
 
+// Q04: the latest ordered stream target decides. An earlier conflicting value
+// does not block a later match on the same subscription.
+func TestThermostatLatestStreamTargetDecides(t *testing.T) {
+	h := startHarness(t, harnessOpts{})
+	heldP := h.sim.HoldNext(http.MethodPost, "/api/services/climate/set_temperature")
+	done := make(chan homeassistant.ActionResult, 1)
+	go func() { done <- h.act(heaterID, absReq("20.5")) }()
+
+	held := waitHeld(t, heldP, "POST")
+	h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 22}}))
+	h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+	held.Respond(simulator.JSONResponse(simulator.ServiceChangesJSON(
+		simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 20.5}),
+	)))
+
+	expectOutcome(t, <-done, homeassistant.OutcomeDone, "")
+	if len(h.sim.Gets(heaterEntity)) != 0 {
+		t.Fatalf("expected 0 G after the latest stream target matched, got %d", len(h.sim.Gets(heaterEntity)))
+	}
+
+	// The stream confirmed the write, so the next delta needs no G0.
+	h.sim.ResetJournal()
+	h.queuePostConfirm(heaterEntity, "heat", 21.5, nil)
+	expectOutcome(t, h.act(heaterID, relReq("1")), homeassistant.OutcomeDone, "")
+	if len(h.sim.Gets(heaterEntity)) != 0 {
+		t.Fatalf("expected 0 G0 after a stream-confirmed write, got %d", len(h.sim.Gets(heaterEntity)))
+	}
+	assertPOST(t, h.sim.Posts()[0], heaterEntity, "21.5")
+}
+
 // Contradictory metadata in POST blocks DONE even if WS matched the target.
 func TestThermostatContradictoryRestMetadataBlocksDone(t *testing.T) {
 	cases := []struct {

@@ -24,13 +24,11 @@ type ServiceResult struct {
 	rejected  bool
 }
 
-// SetTemperature submits one planned write. Pass the snapshot used to plan
+// setTemperature submits one planned write. Pass the snapshot used to plan
 // it so a disconnect or a newer control-field observation invalidates the
-// plan before dispatch. It never retries or reads back.
-func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot) (ServiceResult, error) {
-	return c.setTemperature(ctx, deviceID, plan, basis, nil)
-}
-
+// plan before dispatch, and preWire to recheck thermostat state at the first
+// HTTP write. It never retries or reads back. Only ExecuteThermostatAction
+// calls it, so every write passes through confirmation and ambiguity tracking.
 func (c *Client) setTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, preWire func() error) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {

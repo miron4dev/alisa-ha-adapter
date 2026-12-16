@@ -78,9 +78,10 @@ func (c *Client) live() *liveSnapshot {
 
 // Current checks a retained observation before using it as live evidence.
 // It compares the subscription generation and the entity's monotonic control
-// revision, so room-only measurements and unrelated entities leave the plan
-// current while any control-field change (including ABA returns) or reconnect
-// invalidates it.
+// revision, so attributes planning never reads (room readings, hvac_action)
+// and unrelated entities leave the plan current, while any change to a
+// thermostat.ControlAttribute or the state (including ABA returns), or a
+// reconnect, invalidates it.
 func (c *Client) Current(s Snapshot, entity string) bool {
 	if s.generation == 0 || s.entities[entity] == nil {
 		return false

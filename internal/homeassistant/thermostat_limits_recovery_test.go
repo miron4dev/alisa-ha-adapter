@@ -270,6 +270,54 @@ func TestThermostatRestAheadTransitions(t *testing.T) {
 		assertPOST(t, h.sim.Posts()[0], heaterEntity, "19")
 	})
 
+	t.Run("first_write_echo_during_second_write_is_catch_up", func(t *testing.T) {
+		h := startHarness(t, harnessOpts{})
+		h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
+		expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeDone, "")
+
+		// W2 (+1 from the REST-confirmed 20.5) is on the wire when W1's delayed S(20.5) arrives.
+		heldP := h.sim.HoldNext(http.MethodPost, "/api/services/climate/set_temperature")
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.act(heaterID, relReq("1")) }()
+		held := waitHeld(t, heldP, "POST")
+		assertPOST(t, held.Req, heaterEntity, "21.5")
+		h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+		held.Respond(simulator.JSONResponse(simulator.ServiceChangesJSON(
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 21.5}),
+		)))
+		expectOutcome(t, <-done, homeassistant.OutcomeDone, "")
+
+		// Q05: W2 ran before the stream caught up with W1, so the next command needs G0.
+		h.sim.ResetJournal()
+		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
+			simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(21.5)),
+		))
+		h.queuePostConfirm(heaterEntity, "heat", 22.5, nil)
+		expectOutcome(t, h.act(heaterID, relReq("1")), homeassistant.OutcomeDone, "")
+		if len(h.sim.Gets(heaterEntity)) != 1 {
+			t.Fatalf("expected G0 after a second write before catch-up, got %d", len(h.sim.Gets(heaterEntity)))
+		}
+		assertPOST(t, h.sim.Posts()[0], heaterEntity, "22.5")
+	})
+
+	t.Run("first_write_value_after_second_write_match_is_conflict", func(t *testing.T) {
+		h := startHarness(t, harnessOpts{})
+		h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
+		expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeDone, "")
+
+		// HA applies writes in order, so W1's value after W2's own match is a newer change.
+		heldP := h.sim.HoldNext(http.MethodPost, "/api/services/climate/set_temperature")
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.act(heaterID, relReq("1")) }()
+		held := waitHeld(t, heldP, "POST")
+		h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 21.5}}))
+		h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+		held.Respond(simulator.JSONResponse(simulator.ServiceChangesJSON(
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 21.5}),
+		)))
+		expectOutcome(t, <-done, homeassistant.OutcomeUncertain, "DEVICE_UNREACHABLE")
+	})
+
 	t.Run("one_write_then_matching_S_syncs_cleanly", func(t *testing.T) {
 		h := startHarness(t, harnessOpts{})
 		h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
@@ -348,6 +396,77 @@ func TestThermostatAmbiguitySeriesAndBoundedMemory(t *testing.T) {
 		}
 		assertPOST(t, h.sim.Posts()[0], heaterEntity, "22")
 	})
+}
+
+// Once more distinct targets than the replay marker holds were sent on one
+// subscription, any stream match may be a delayed echo: only REST confirms
+// until a new subscription resets the marker.
+func TestThermostatReplayMarkerOverflow(t *testing.T) {
+	// A 10..30 grid with step 0.1 has enough setpoints to overflow the marker.
+	wide := func(target any) map[string]any {
+		return cloneAttrs(baseClimateAttrs(target), map[string]any{"min_temp": 10, "max_temp": 30, "target_temp_step": 0.1})
+	}
+	devs := defaultDevices()[:1]
+	devs[0].Min, devs[0].Max = "10", "30"
+	h := startHarness(t, harnessOpts{
+		devices:         devs,
+		initialEntities: map[string]map[string]any{heaterEntity: {"s": "heat", "a": wide(19)}},
+	})
+	g0 := simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", wide(19)))
+	h.sim.SetDefault(http.MethodGet, "/api/states/"+heaterEntity, g0)
+
+	// The stream reports the target while POST is on the wire; POST returns an empty change list.
+	streamOnly := func(target string) homeassistant.ActionResult {
+		t.Helper()
+		heldP := h.sim.HoldNext(http.MethodPost, "/api/services/climate/set_temperature")
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.act(heaterID, absReq(target)) }()
+		held := waitHeld(t, heldP, "POST")
+		h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": json.Number(target)}}))
+		held.Respond(simulator.JSONResponse(`[]`))
+		return <-done
+	}
+
+	// Enter target ambiguity with an uncertain write.
+	h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusGatewayTimeout, ""))
+	expectOutcome(t, h.act(heaterID, absReq("20")), homeassistant.OutcomeUncertain, "INTERNAL_ERROR")
+
+	// Below capacity, a stream match for a never-sent target still confirms without a readback.
+	h.sim.ResetJournal()
+	expectOutcome(t, streamOnly("25"), homeassistant.OutcomeDone, "")
+	if got := len(h.sim.Gets(heaterEntity)); got != 1 {
+		t.Fatalf("below capacity: expected only G0, got %d G", got)
+	}
+
+	// 70 more distinct REST-confirmed targets overflow the 64-entry marker.
+	for i := range 70 {
+		v := fmt.Sprintf("%.1f", 10.0+float64(i)*0.1)
+		h.queuePostConfirm(heaterEntity, "heat", json.Number(v), nil)
+		expectOutcome(t, h.act(heaterID, absReq(v)), homeassistant.OutcomeDone, "")
+	}
+
+	// After overflow, a stream match for a never-sent target no longer confirms: the
+	// write falls through to the confirming G, which fails here.
+	h.sim.ResetJournal()
+	h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, g0, simulator.StatusResponse(http.StatusInternalServerError, ""))
+	if res := streamOnly("28"); res.Outcome != homeassistant.OutcomeUncertain {
+		t.Fatalf("after overflow a stream-only match must not confirm, got Outcome=%v Code=%q Err=%v", res.Outcome, res.Code, res.Err)
+	}
+	if got := len(h.sim.Gets(heaterEntity)); got != 2 {
+		t.Fatalf("after overflow: expected G0 and a confirming G, got %d G", got)
+	}
+
+	// REST still confirms after overflow.
+	h.queuePostConfirm(heaterEntity, "heat", 29, nil)
+	expectOutcome(t, h.act(heaterID, absReq("29")), homeassistant.OutcomeDone, "")
+
+	// A new subscription resets the marker: the stream confirms again without any G.
+	h.reconnect(map[string]map[string]any{heaterEntity: {"s": "heat", "a": wide(21)}}, true)
+	h.sim.ResetJournal()
+	expectOutcome(t, streamOnly("26"), homeassistant.OutcomeDone, "")
+	if got := len(h.sim.Gets(heaterEntity)); got != 0 {
+		t.Fatalf("after reconnect: expected 0 G, got %d", got)
+	}
 }
 
 // GET 404 crossing a WS update revokes eligibility and prevents false no-op DONE until full recovery.

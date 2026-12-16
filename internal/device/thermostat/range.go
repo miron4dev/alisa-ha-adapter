@@ -96,14 +96,8 @@ func EvaluateLimits(limits device.Limits, last Approval, s Snapshot) (next Appro
 	supportErr = s.checkSupport(runtimeRange)
 
 	// Unit check applies before any bound narrowing.
-	if s.Unit != device.Temperature.Unit().HA {
-		return last, true, fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
-	}
-	if raw, present := s.Attributes["temperature_unit"]; present {
-		var unit string
-		if json.Unmarshal(raw, &unit) != nil || unit != s.Unit {
-			return last, true, fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
-		}
+	if err := s.checkUnit(); err != nil {
+		return last, true, err
 	}
 
 	// First range requires full valid support (off is allowed, unavailable is not).
@@ -187,6 +181,7 @@ func canonical(limits device.Limits, g grid) Approval {
 	return Approval{limits, r}
 }
 
+// checkSupport validates availability, single-target support and modes.
 func (s Snapshot) checkSupport(purpose rangePurpose) error {
 	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
 		return ErrUnavailable
@@ -194,6 +189,8 @@ func (s Snapshot) checkSupport(purpose rangePurpose) error {
 	if s.dualTarget() {
 		return ErrMode
 	}
+	// A range-only device can report null low and high targets while off.
+	// Require explicit single-target support before approving its descriptor.
 	var features uint64
 	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
 		return fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
@@ -201,6 +198,8 @@ func (s Snapshot) checkSupport(purpose rangePurpose) error {
 	if features&featureTargetTemperature == 0 {
 		return ErrMode
 	}
+	// The feature bit alone does not guarantee a mode the planner can use.
+	// Check the advertised modes even while off or previewing an outage.
 	var modes []string
 	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
 		return fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
@@ -214,6 +213,22 @@ func (s Snapshot) checkSupport(purpose rangePurpose) error {
 	return nil
 }
 
+// checkUnit requires HA's Celsius unit and no conflicting temperature_unit.
+func (s Snapshot) checkUnit() error {
+	if s.Unit != device.Temperature.Unit().HA {
+		return fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
+	}
+	if raw, present := s.Attributes[attrUnit]; present {
+		var unit string
+		if json.Unmarshal(raw, &unit) != nil || unit != s.Unit {
+			return fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
+		}
+	}
+	return nil
+}
+
+// hardwareStep returns HA's target_temp_step, or the configured step when HA
+// omits it. A configured step must be a whole multiple of HA's step.
 func (s Snapshot) hardwareStep(override *big.Rat) (*big.Rat, error) {
 	step := override
 	if s.present(attrStep) {
@@ -276,32 +291,8 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	if prev.step == nil {
 		last = Approval{}
 	}
-	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
-		return grid{}, last, ErrUnavailable
-	}
-	if s.dualTarget() {
-		return grid{}, last, ErrMode
-	}
-	// A range-only device can report null low and high targets while off.
-	// Require explicit single-target support before approving its descriptor.
-	var features uint64
-	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
-		return grid{}, last, fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
-	}
-	if features&featureTargetTemperature == 0 {
-		return grid{}, last, ErrMode
-	}
-	// The feature bit alone does not guarantee a mode the planner can use.
-	// Check the advertised modes even while off or previewing an outage.
-	var modes []string
-	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
-		return grid{}, last, fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
-	}
-	if !slices.ContainsFunc(modes, singleTargetMode) {
-		return grid{}, last, fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
-	}
-	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
-		return grid{}, last, fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	if err := s.checkSupport(purpose); err != nil {
+		return grid{}, last, err
 	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {
@@ -391,34 +382,16 @@ func parseLimits(l device.Limits) (lo, hi, step *big.Rat, err error) {
 
 // hardware returns HA's limits and the grid step.
 func (s Snapshot) hardware(override *big.Rat) (lo, hi, step *big.Rat, err error) {
-	if s.Unit != device.Temperature.Unit().HA {
-		return nil, nil, nil, fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
-	}
-	if raw, present := s.Attributes["temperature_unit"]; present {
-		var unit string
-		if json.Unmarshal(raw, &unit) != nil || unit != s.Unit {
-			return nil, nil, nil, fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
-		}
+	if err := s.checkUnit(); err != nil {
+		return nil, nil, nil, err
 	}
 	lo, okLo := s.number(attrMinTemp)
 	hi, okHi := s.number(attrMaxTemp)
 	if !okLo || !okHi {
 		return nil, nil, nil, fmt.Errorf("%w: %s and %s must be numbers", ErrMetadata, attrMinTemp, attrMaxTemp)
 	}
-	step = override
-	if s.present(attrStep) {
-		ha, ok := s.number(attrStep)
-		switch {
-		case !ok || ha.Sign() <= 0:
-			return nil, nil, nil, fmt.Errorf("%w: %s must be a positive number", ErrMetadata, attrStep)
-		case override == nil:
-			step = ha
-		case !multiple(override, ha):
-			return nil, nil, nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
-		}
-	}
-	if step == nil {
-		return nil, nil, nil, fmt.Errorf("%w: %s is missing and no device-verified step is configured", ErrMetadata, attrStep)
+	if step, err = s.hardwareStep(override); err != nil {
+		return nil, nil, nil, err
 	}
 	return lo, hi, step, nil
 }

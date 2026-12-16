@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
 type fields = map[string]json.RawMessage
@@ -14,13 +15,9 @@ type fields = map[string]json.RawMessage
 // entityEvent describes the semantic effect of one compact WebSocket update
 // on a single entity.
 type entityEvent struct {
-	controlChanged bool // state or any non-room attribute changed/removed, or entity added/removed
+	controlChanged bool // state or an attribute planning reads changed/removed, or entity added/removed
 	targetReported bool // entity added/removed, or attributes.temperature explicitly updated/removed
 	fullState      bool // full addition ("a") or change ("c") carrying state + all mandatory control metadata
-}
-
-func isRoomOnlyAttr(name string) bool {
-	return name == "current_temperature" || name == "current_humidity"
 }
 
 // HA uses the same compact fields in an addition and in the "+" part
@@ -92,25 +89,17 @@ func compact(data json.RawMessage, previous *climate.Entity) (*climate.Entity, e
 		delete(next.Attributes, name)
 	}
 
+	// Only attributes that planning reads advance the control revision, so
+	// room readings, hvac_action or a renamed entity leave a plan current (Q15).
 	ev := entityEvent{
-		controlChanged: previous == nil || stateUpdated,
+		controlChanged: previous == nil || stateUpdated || slices.ContainsFunc(removed, thermostat.ControlAttribute),
 		targetReported: previous == nil || attrs["temperature"] != nil || slices.Contains(removed, "temperature"),
 		fullState:      previous == nil,
 	}
-	if !ev.controlChanged {
-		for k := range attrs {
-			if !isRoomOnlyAttr(k) {
-				ev.controlChanged = true
-				break
-			}
-		}
-	}
-	if !ev.controlChanged {
-		for _, k := range removed {
-			if !isRoomOnlyAttr(k) {
-				ev.controlChanged = true
-				break
-			}
+	for name := range attrs {
+		if thermostat.ControlAttribute(name) {
+			ev.controlChanged = true
+			break
 		}
 	}
 	if !ev.fullState && stateUpdated &&

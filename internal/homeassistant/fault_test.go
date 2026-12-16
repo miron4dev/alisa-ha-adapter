@@ -23,7 +23,7 @@ func checkBoth(t *testing.T, c *Client, read, write error) {
 		t.Errorf("read: %v, want %v", err, read)
 	}
 	p, basis := planned(t, c)
-	if _, err := c.SetTemperature(t.Context(), "heater", p, basis); err != write {
+	if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); err != write {
 		t.Errorf("write: %v, want %v", err, write)
 	}
 }
@@ -125,7 +125,7 @@ func TestCanceledBeforeDispatch(t *testing.T) {
 		t.Errorf("read: %v", err)
 	}
 	p, basis := planned(t, c)
-	if _, err := c.SetTemperature(ctx, "heater", p, basis); err != context.Canceled {
+	if _, err := c.setTemperature(ctx, "heater", p, basis, nil); err != context.Canceled {
 		t.Errorf("write: %v", err)
 	}
 }
@@ -222,7 +222,7 @@ func TestInFlightCancellation(t *testing.T) {
 				}()
 			}
 			start := time.Now()
-			_, err := c.SetTemperature(ctx, "heater", plan, basis)
+			_, err := c.setTemperature(ctx, "heater", plan, basis, nil)
 			if err != want || time.Since(start) > time.Second {
 				t.Fatalf("write: %v after %v", err, time.Since(start))
 			}
@@ -250,7 +250,7 @@ func TestTruncatedServiceResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, basis := planned(t, c)
-	if _, err := c.SetTemperature(t.Context(), "heater", p, basis); err != ErrTransport || calls.Load() != 1 {
+	if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); err != ErrTransport || calls.Load() != 1 {
 		t.Fatalf("write: %v, %d calls", err, calls.Load())
 	}
 }

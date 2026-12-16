@@ -246,6 +246,9 @@ func TestThermostatControlRevAndABABeforeWire(t *testing.T) {
 			h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"s": "off"}))
 			h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"s": "heat"}))
 		}},
+		{"hvac_modes_changed", func(h *harness) {
+			h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"hvac_modes": []string{"heat", "cool", "off"}}}))
+		}},
 		{"limits_narrowed", func(h *harness) {
 			h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"max_temp": 20}}))
 		}},
@@ -292,6 +295,8 @@ func TestThermostatRoomOnlyAndUnrelatedUpdatesAllowPlan(t *testing.T) {
 		{"other_entity", simulator.CompactChangeFrame(secondEntity, map[string]any{"a": map[string]any{"temperature": 22}})},
 		{"room_current_temperature", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.9}})},
 		{"room_current_humidity", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_humidity": 48}})},
+		{"hvac_action", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"hvac_action": "heating"}})},
+		{"friendly_name", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"friendly_name": "Heater"}})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -139,7 +139,7 @@ A temperature number in HA is **not** a unique command ID. If command 1 (`20.5 Â
 To handle all interleavings cleanly without a growing ledger and without trusting HA timestamps, the adapter separates thermostat state into five orthogonal layers:
 
 1. **Subscription generation (`subGen`)**: Resets per-subscription target ambiguity and eligibility flags when a fresh full WebSocket snapshot arrives after reconnect, while keeping persisted safety limits.
-2. **Monotonic control revision (`controlRev`)**: Incremented on every change to control fields (`state`, target, bounds, step, features, modes, unit, removal, or reconnect), but **not** incremented when only room measurements (`current_temperature` or `current_humidity`) update. Checked right before the first HTTP bytes leave the TLS socket, catching ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
+2. **Monotonic control revision (`controlRev`)**: Incremented only when a field planning reads changes (`state`, target, bounds, step, features, modes, unit, dual-target fields, removal, or reconnect; see `thermostat.ControlAttribute`). Room measurements (`current_temperature`, `current_humidity`), `hvac_action` and every other attribute leave it unchanged. Checked right before the first HTTP bytes leave the TLS socket, catching ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
 3. **Target certainty (`restAhead`, `targetAmbiguous`, bounded echo marker)**:
    - A single REST-confirmed write ahead of WebSocket sets `restAhead`. If the matching WS target arrives first, it syncs cleanly without ambiguity.
    - An uncertain write, a second write before WS catches up, or an unexpected WS target while `restAhead` switches the thermostat to `targetAmbiguous` for the rest of that subscription.
@@ -250,7 +250,7 @@ Read from HA WebSocket (`subscribe_entities`) and scoped REST (`/api/states/{ent
 | --- | --- | --- | --- |
 | `execLock` | Concurrency | Process | Size-1 channel serializing actions on this thermostat while keeping other thermostats parallel. |
 | `subGen` | WebSocket | Current WS session | Active subscription generation ID. Resets target certainty and eligibility flags on reconnect. |
-| `controlRev` (`Snapshot.revs[entity]`) | WebSocket | Monotonic in session | Increments on any control-field change or removal; ignores room-only `current_temperature` / `current_humidity`. Used by the pre-wire guard to catch ABA changes. |
+| `controlRev` (`Snapshot.revs[entity]`) | WebSocket | Monotonic in session | Increments when the state, a `thermostat.ControlAttribute` or the entity's presence changes; ignores room readings, `hvac_action` and other attributes. Used by the pre-wire guard to catch ABA changes. |
 | `restAhead` | Target certainty | Current WS session | `true` when one REST-confirmed write has not yet appeared on the WebSocket stream. |
 | `restTarget` | Target certainty | Current WS session | Canonical decimal target of that single ahead write (used as base for the next delta without overwriting query). |
 | `targetAmbiguous` | Target certainty | Until reconnect | `true` after any uncertain write, second write while `restAhead`, or unexpected WS target while `restAhead`. Forces a fresh `Gâ‚€` before every valid command until a new subscription's full snapshot arrives. |

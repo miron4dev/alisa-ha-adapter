@@ -192,7 +192,7 @@ func TestStreamRejectsStalePlans(t *testing.T) {
 			}
 			defer cancel()
 		}
-		if _, err := c.SetTemperature(ctx, "heater", plan, basis); err != thermostat.ErrUnavailable {
+		if _, err := c.setTemperature(ctx, "heater", plan, basis, nil); err != thermostat.ErrUnavailable {
 			t.Fatalf("stale dispatch at %d: %v", count, err)
 		}
 	}, timing)

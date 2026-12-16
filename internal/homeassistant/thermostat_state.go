@@ -257,14 +257,20 @@ func (ts *thermostatState) onPublish(entity string, next *liveSnapshot) {
 
 	if ev.targetReported {
 		if w := ts.inFlight; w != nil && w.gen == next.generation {
-			if e == nil || e.State != w.mode {
+			view := celsiusSnapshot(e)
+			switch {
+			case e == nil || e.State != w.mode:
+				// A mode switch or removal excludes success for good (Q15).
 				w.wsStatus = wsConflicted
 				w.wsRevoked = true
-			} else if celsiusSnapshot(e).ReportsTarget(w.target) {
-				if w.wsStatus == wsNone {
-					w.wsStatus = wsMatched
-				}
-			} else {
+			case view.ReportsTarget(w.target):
+				// The latest ordered target on this subscription decides (Q04).
+				w.wsStatus = wsMatched
+			case w.wsStatus == wsNone && w.hadRestAhead && view.ReportsTarget(w.priorRestTarget):
+				// The stream catching up with the earlier REST-confirmed write
+				// before this write's own update is expected, not a conflict.
+				// finishWrite still enters target ambiguity (Q05).
+			default:
 				w.wsStatus = wsConflicted
 			}
 		} else if ts.restAhead {
