@@ -34,6 +34,8 @@ type stream struct {
 	dispatch    sync.RWMutex
 	latest      atomic.Pointer[liveSnapshot]
 	thermostats map[string]*thermostatState
+	unitCheck   atomic.Uint64 // issue order of concurrent /api/config requests
+	unitApplied uint64        // newest successful check, protected by dispatch
 }
 
 // Order every publication and invalidation against the first HTTP write.

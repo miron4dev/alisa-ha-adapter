@@ -15,9 +15,10 @@ type fields = map[string]json.RawMessage
 // entityEvent describes the semantic effect of one compact WebSocket update
 // on a single entity.
 type entityEvent struct {
-	controlChanged bool // state or an attribute planning reads changed/removed, or entity added/removed
-	targetReported bool // entity added/removed, or attributes.temperature explicitly updated/removed
-	fullState      bool // full addition ("a") or change ("c") carrying state + all mandatory control metadata
+	controlChanged        bool // state or an attribute planning reads changed/removed, or entity added/removed
+	targetReported        bool // entity added/removed, or attributes.temperature explicitly updated/removed
+	controlFieldsReported bool // mode, target, limits and support supplied together
+	stepReported          bool // only optional when a device-verified step is configured
 }
 
 // HA uses the same compact fields in an addition and in the "+" part
@@ -94,20 +95,16 @@ func compact(data json.RawMessage, previous *climate.Entity) (*climate.Entity, e
 	ev := entityEvent{
 		controlChanged: previous == nil || stateUpdated || slices.ContainsFunc(removed, thermostat.ControlAttribute),
 		targetReported: previous == nil || attrs["temperature"] != nil || slices.Contains(removed, "temperature"),
-		fullState:      previous == nil,
+		controlFieldsReported: stateUpdated && attrs["temperature"] != nil &&
+			attrs["min_temp"] != nil && attrs["max_temp"] != nil &&
+			attrs["supported_features"] != nil && attrs["hvac_modes"] != nil,
+		stepReported: attrs["target_temp_step"] != nil,
 	}
 	for name := range attrs {
 		if thermostat.ControlAttribute(name) {
 			ev.controlChanged = true
 			break
 		}
-	}
-	if !ev.fullState && stateUpdated &&
-		attrs["min_temp"] != nil &&
-		attrs["max_temp"] != nil &&
-		attrs["supported_features"] != nil &&
-		attrs["hvac_modes"] != nil {
-		ev.fullState = true
 	}
 	return next, ev, nil
 }

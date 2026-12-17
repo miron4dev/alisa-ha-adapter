@@ -168,11 +168,6 @@ func EvaluateLimits(limits device.Limits, last Approval, s Snapshot) (next Appro
 	return last, true, supportErr
 }
 
-// CheckSupport validates single-target capability and hvac_modes compatibility.
-func CheckSupport(s Snapshot) error {
-	return s.checkSupport(runtimeRange)
-}
-
 func canonical(limits device.Limits, g grid) Approval {
 	if g.step == nil {
 		return Approval{}

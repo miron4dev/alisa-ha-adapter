@@ -78,6 +78,7 @@ type thermostatState struct {
 	approved        thermostat.Approval
 	corruptApproval bool
 	verifiedGen     int64
+	unitRev         uint64 // invalidates pending work even if Celsius is restored on the same subscription
 	gridBlocked     bool
 }
 
@@ -189,11 +190,6 @@ func (ts *thermostatState) recordReplayLocked(target json.Number) {
 	ts.replayTargets[key] = struct{}{}
 }
 
-func (ts *thermostatState) enterAmbiguousLocked(target json.Number) {
-	ts.targetAmbiguous = true
-	ts.recordReplayLocked(target)
-}
-
 func (ts *thermostatState) couldBeReplayLocked(target json.Number) bool {
 	if ts.replayOverflow {
 		return true
@@ -209,6 +205,7 @@ func (ts *thermostatState) onPublish(entity string, next *liveSnapshot) {
 
 	if next == nil {
 		// Stream disconnected: wake any waiting confirmation; preserve limits.
+		ts.verifiedGen = 0
 		if ts.inFlight != nil {
 			ts.inFlight.signal()
 		}
@@ -232,26 +229,35 @@ func (ts *thermostatState) onPublish(entity string, next *liveSnapshot) {
 	}
 
 	ev, touched := next.events[entity]
-	if !touched {
+	if !touched || !ev.controlChanged {
 		return
 	}
 	e := next.entities[entity]
 
 	if ts.verifiedGen == next.generation {
+		w := ts.inFlight
+		writing := w != nil && w.gen == next.generation
+		eligible := false
 		if e != nil {
 			view := celsiusSnapshot(e)
 			blocked, supportErr := ts.observeLimitsLocked(view)
-			// Full valid WS state after an eligibility conflict restores eligibility.
-			if ts.eligibilityRevoked && ev.fullState && !blocked && supportErr == nil && (e.State == "heat" || e.State == "cool") {
-				ts.eligibilityRevoked = false
+			eligible = !blocked && supportErr == nil && (e.State == "heat" || e.State == "cool")
+			// A patch can inherit stale fields from before a 404 or shutdown.
+			// Require fresh, valid controls in one event to restore eligibility.
+			if ts.eligibilityRevoked && eligible && ev.controlFieldsReported && (ev.stepReported || ts.limits.Step != "") {
+				if _, valid := view.CanonicalTarget(); valid {
+					ts.eligibilityRevoked = false
+				}
 			}
 		}
-		if w := ts.inFlight; w != nil && w.gen == next.generation {
-			if e == nil || e.State != w.mode || ts.gridBlocked || ts.eligibilityRevoked || !w.plan.TargetAllowed(ts.approved) {
-				w.wsRevoked = true
-			} else if thermostat.CheckSupport(celsiusSnapshot(e)) != nil {
-				w.wsRevoked = true
-			}
+		// During normal operation Prepare handles off/on directly. Once a
+		// write is in doubt a partial pre-read must not bypass a conflict.
+		modeChanged := writing && e != nil && e.State != w.mode
+		if modeChanged || (writing || ts.targetAmbiguous) && !eligible {
+			ts.eligibilityRevoked = true
+		}
+		if writing && (ts.eligibilityRevoked || !w.plan.TargetAllowed(ts.approved)) {
+			w.wsRevoked = true
 		}
 	}
 
@@ -273,16 +279,15 @@ func (ts *thermostatState) onPublish(entity string, next *liveSnapshot) {
 			default:
 				w.wsStatus = wsConflicted
 			}
-		} else if ts.restAhead {
-			// Single REST-confirmed write ahead of WS.
-			if e != nil && !ts.targetAmbiguous && celsiusSnapshot(e).ReportsTarget(ts.restTarget) {
-				ts.restAhead = false
-				ts.restTarget = ""
-			} else {
-				ts.enterAmbiguousLocked(ts.restTarget)
-				ts.restAhead = false
-				ts.restTarget = ""
+		}
+		// Resolve the earlier write independently of the current attempt.
+		// Even a rejected or unsent attempt can overlap a manual change.
+		if ts.restAhead {
+			if !celsiusSnapshot(e).ReportsTarget(ts.restTarget) {
+				ts.targetAmbiguous = true
 			}
+			ts.restAhead = false
+			ts.restTarget = ""
 		}
 	}
 
@@ -321,35 +326,25 @@ func (ts *thermostatState) finishWrite(w *activeWrite, outcome ActionOutcome, sr
 	if ts.subGen != w.gen {
 		return ts.approved
 	}
-	switch outcome {
-	case OutcomeNotSent, OutcomeRejected:
-		// Definitively not applied: leave target certainty untouched.
-	case OutcomeUncertain:
-		if w.hadRestAhead {
-			ts.enterAmbiguousLocked(w.priorRestTarget)
+	if outcome == OutcomeNotSent || outcome == OutcomeRejected {
+		// With no uncertain write to reconcile, the next request can use
+		// the live mode directly (including DEVICE_OFF) without a pre-read.
+		if !ts.targetAmbiguous {
+			ts.eligibilityRevoked = false
 		}
-		ts.enterAmbiguousLocked(w.target)
-		ts.restAhead = false
-		ts.restTarget = ""
-	case OutcomeDone:
-		switch {
-		case w.hadRestAhead:
-			// Second write executed before WS caught up with first restAhead.
-			ts.enterAmbiguousLocked(w.priorRestTarget)
-			ts.enterAmbiguousLocked(w.target)
-			ts.restAhead = false
-			ts.restTarget = ""
-		case ts.targetAmbiguous:
-			ts.recordReplayLocked(w.target)
-			ts.restAhead = false
-			ts.restTarget = ""
-		case src == confirmREST && w.wsStatus != wsMatched:
-			ts.restAhead = true
-			ts.restTarget = w.target
-		default:
-			ts.restAhead = false
-			ts.restTarget = ""
-		}
+		return ts.approved
+	}
+
+	// Any applied or uncertain target can be echoed later, even if the
+	// subscription only becomes ambiguous after this write.
+	ts.recordReplayLocked(w.target)
+	if outcome == OutcomeUncertain || w.hadRestAhead {
+		ts.targetAmbiguous = true
+	}
+	ts.restAhead = !ts.targetAmbiguous && src == confirmREST && w.wsStatus != wsMatched
+	ts.restTarget = ""
+	if ts.restAhead {
+		ts.restTarget = w.target
 	}
 	return ts.approved
 }
