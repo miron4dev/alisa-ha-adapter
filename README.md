@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — The CLI and Linux amd64 image validate local configuration, initialize paired storage offline and check live Home Assistant bindings. The public HTTPS transport is tested in isolation. Server startup integration is still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+**Project status** — The CLI and Linux amd64 image validate local configuration, initialize and recover paired storage offline and check live Home Assistant bindings. The public HTTPS transport is tested in isolation. Server startup integration is still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
 
 ## Build and check
 
@@ -43,17 +43,30 @@ Start with the [household example](examples/household.yaml) for independent fall
 
 ### Initialize a new installation
 
-Run `./alisa-ha-adapter init --config <file>` once as the adapter user. Both storage directories must be empty, owned by that user and have mode `0700`. Use separate local directories with support for exclusive locks, hard links, atomic rename and directory sync. The command validates local inputs and device mappings offline. It refuses to overwrite an existing installation.
+Run `./alisa-ha-adapter init --config <file>` once as the adapter user. Both storage directories must be empty, owned by that user and have mode `0700`. Use separate local directories with support for exclusive locks, hard links, atomic rename, directory sync and synchronous writes (`O_SYNC`). The command validates local inputs and device mappings offline. It refuses to overwrite an existing installation.
 
 On success, `state_dir/state.json` holds an unlinked state and `installation_dir/installation.json` holds the matching installation ID, revision, SHA-256 digest and clean marker. Both files have mode `0600`. Keep the installation directory out of state backups. Restoring both stores together can hide a rollback.
 
-`serve` verifies the pair under exclusive locks before any network activity. If verification fails, check permissions and competing writers. Keep damaged, interrupted or restored installations offline and follow the [recovery procedure](docs/specification.md#offline-recovery). The running marker, clean shutdown and `recover` command are still pending. Never use `init` to repair an installation.
+`serve` locks both directories and verifies the entire pair before any network activity. It flushes a `running` marker before admitting work. A clean stop closes admission, cancels work, waits for all writers and verifies the last committed revision before marking it `clean`. This preserves the current grant and eligible work. An interrupted revocation, drain timeout or forced stop before the [clean commit point](docs/specification.md#installation-record-and-startup) blocks subsequent starts. Restoring write access or releasing a lock cannot clear that block. An HA outage alone leaves the installation eligible for reconnect.
 
-Run `go test -race ./internal/storage/...` to exercise concurrent writers, rollback detection and interrupted commits on temporary storage.
+**After any failed commit, keep the adapter offline and run [recovery](#recover-offline) before restarting.** The final byte can be visible even when its write reports an error. If the adapter cannot quarantine the installation record, it creates and flushes a blocking link in `state_dir`. Never remove that link manually. If neither store can persist the failure, or the process dies after publishing the byte but before quarantine, both files can look clean and startup can still accept the old link and pending work. Treat an unconfirmed quarantine as a failed shutdown even if storage later appears healthy.
+
+Run `go test -race ./internal/storage/...` to exercise concurrent writers, rollback detection, forced termination and recovery on temporary storage.
+
+### Recover offline
+
+**Recovery permanently discards the household link, approvals, replay history and pending work.** Check permissions and competing writers first. Never edit a marker, run `init` as a repair, or automate recovery.
+
+**Run offline recovery after every restore, even if you restored only `state_dir`.** A backup from the same revision can omit the quarantine link `.state.json.tmp` while still matching the clean installation record. Starting the adapter directly could reactivate the previous grant and pending work.
+
+1. Stop the adapter and disable automatic startup before any restore. Keep the original instance stopped. Disconnect a restored VM from the network before booting it and prevent the adapter from starting. A simultaneous restore of both stores can look exactly like a clean restart. Always recover a restored VM offline, even when both files match.
+2. Check the configuration, intended HA origin, skill, client, device exposure and limits. Replace potentially exposed credentials at their issuers. Use isolated storage and exclude the installation record from state restores. Verify the `state_dir` and `installation_dir` mounts. If either contains files reserved for the other role, startup and recovery refuse to proceed. Correct the mounts and repeat recovery offline. If both directories contain both roles, isolate the conflicting copies and recover into separate, unambiguous directories. Keep every old copy offline.
+3. As the adapter user, run `./alisa-ha-adapter recover --config <file>`. Type `RECOVER` and press Enter to confirm. With exclusive access, the command invalidates the old record first, creates a new installation ID and verifies empty, unlinked storage before marking it clean. It makes no network calls. If interrupted, stay offline and repeat the command.
+4. Wait for the verified unlinked result. Follow the [post-recovery checks](docs/specification.md#offline-recovery) before resuming household use. Reconnect, run `check`, verify unlinked health and an empty callback backlog, then link anew. Server health and account linking are still pending in this build.
 
 ### Check a configuration against Home Assistant
 
-Run `./alisa-ha-adapter check --config <file>`. Both `check` and `serve` validate local inputs and compile the mapping before any network activity. They reject a discovery response that could exceed 5,000 bytes with a 128-byte request ID. The pending `serve` command still exits with status 1 after local validation.
+Run `./alisa-ha-adapter check --config <file>`. Both `check` and `serve` validate local inputs and compile the mapping before any network activity. They reject a discovery response that could exceed 5,000 bytes with a 128-byte request ID. Until server integration, `serve` completes a local startup and clean shutdown without opening listeners and exits with status 1 to report that HTTPS serving is unavailable.
 
 After local validation, `check` reads each distinct configured entity once with `GET /api/states/{entity_id}`. For thermostats or measured climate temperatures it first reads `unit_system.temperature` from [`GET /api/config`](https://contributors.home-assistant.io/core/internals/rest-api/#get-apiconfig). The reads share a 1.5-second deadline. An authentication rejection stops further requests. The command opens no listener, calls no services or callbacks and leaves authorization and stored records untouched.
 
@@ -204,9 +217,7 @@ Each writable thermostat requires household-approved temperature limits. The val
 
 ## Keeping household data private
 
-Keep local configuration, credentials, runtime data and backups outside the checkout. Use synthetic data for examples and tests. The CI scan runs after a push, so review staged changes before publishing. If a credential is exposed, revoke it at its issuer. The [revocation procedure](docs/specification.md#revocation-and-dispatch) and [offline recovery procedure](docs/specification.md#offline-recovery) describe the planned adapter controls.
-
-Clean adapter restarts will preserve the household link. After an unclean shutdown, including a power loss, the adapter will require offline recovery and fresh linking. A Home Assistant outage alone will trigger automatic reconnection.
+Keep local configuration, credentials, runtime data and backups outside the checkout. Use synthetic data for examples and tests. The CI scan runs after a push, so review staged changes before publishing. If a credential is exposed, revoke it at its issuer. See the [revocation procedure](docs/specification.md#revocation-and-dispatch) and [offline recovery instructions](#recover-offline).
 
 See the [v1 specification](docs/specification.md) and [acceptance tests](docs/acceptance.md). A native Home Assistant integration is a future goal.
 

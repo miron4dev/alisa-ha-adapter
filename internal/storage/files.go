@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -27,8 +29,10 @@ func acquire(c *config.Config) (*Store, error) {
 		state:        directory{root: state, name: "state.json"},
 		installation: directory{root: installation, name: "installation.json"},
 		syncFile:     (*os.File).Sync,
+		writeFinal:   (*os.File).Write,
 		failed:       make(chan struct{}),
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	for _, d := range []*directory{&s.state, &s.installation} {
 		d.lock, err = d.root.Open(".")
 		if err != nil || !d.protected() {
@@ -43,7 +47,23 @@ func acquire(c *config.Config) (*Store, error) {
 			return nil, errDirectory
 		}
 	}
+	// Check both roles under both locks, before even recovery can mutate
+	// either directory. A mixed pair may contain two live installations.
+	if !s.state.absent(s.installation.name, s.installation.temporary(), cleanStage) ||
+		!s.installation.absent(s.state.name, s.state.temporary()) {
+		s.Close()
+		return nil, errors.New("conflicting storage roles; check state_dir and installation_dir before offline recovery")
+	}
 	return s, nil
+}
+
+func (d directory) absent(names ...string) bool {
+	for _, name := range names {
+		if _, err := d.root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d directory) close() {
@@ -81,7 +101,7 @@ func (d directory) read(limit int64) ([]byte, error) {
 	}
 	// A leftover staging file would prevent the next exclusive creation.
 	// Never remove it on startup or assume a previous commit finished.
-	if _, err := d.root.Lstat(d.temporary()); !errors.Is(err, os.ErrNotExist) {
+	if !d.absent(d.temporary()) || (d.name == "installation.json" && !d.absent(cleanStage)) {
 		return nil, ErrInvalid
 	}
 	info, err := d.root.Lstat(d.name)
@@ -105,34 +125,47 @@ func (d directory) read(limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// Publish a fully flushed file on the same filesystem. During init, link
-// instead of renaming so even a racing creator cannot be overwritten.
-func (s *Store) replace(d directory, data []byte, initial bool) error {
+func (s *Store) stage(d directory, data []byte, flags int) (*os.File, error) {
 	if !d.protected() {
-		return errDirectory
+		return nil, errDirectory
 	}
 	tmp := d.temporary()
-	f, err := d.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := d.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY|flags, 0600)
 	if err != nil {
-		return errCommit
+		return nil, errCommit
 	}
 	created, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return errCommit
+		return nil, errCommit
 	}
 	if _, err = f.Write(data); err == nil {
 		err = s.syncFile(f)
 	}
-	closeErr := f.Close()
 	staged, statErr := d.root.Lstat(tmp)
 	if statErr != nil || !os.SameFile(created, staged) {
-		return errCommit
+		f.Close()
+		return nil, errCommit
 	}
-	if err != nil || closeErr != nil || !d.protected() || staged.Mode() != 0600 || !owned(staged) {
+	if err != nil || !d.protected() || staged.Mode() != 0600 || !owned(staged) {
+		f.Close()
 		d.root.Remove(tmp)
+		return nil, errCommit
+	}
+	return f, nil
+}
+
+// Publish a fully flushed file on the same filesystem. During init, link
+// instead of renaming so even a racing creator cannot be overwritten.
+func (s *Store) replace(d directory, data []byte, initial bool) error {
+	f, err := s.stage(d, data, 0)
+	if err != nil {
+		return err
+	}
+	if f.Close() != nil {
 		return errCommit
 	}
+	tmp := d.temporary()
 	if initial {
 		err = d.root.Link(tmp, d.name)
 	} else {
@@ -147,4 +180,68 @@ func (s *Store) replace(d directory, data []byte, initial bool) error {
 		return errCommit
 	}
 	return nil
+}
+
+const cleanStage = ".installation.json.clean"
+
+// The fresh record stays incomplete through every directory mutation and
+// flush. Only the synchronous append of the closing JSON delimiter commits
+// it. Never append to the old record or reopen a path for the final write.
+func (s *Store) publishClean(ctx context.Context, data []byte) error {
+	d := s.installation
+	last := len(data) - 1
+	if last < 0 || data[last] != '}' {
+		return errCommit
+	}
+	f, err := s.stage(d, data[:last], os.O_SYNC|os.O_APPEND)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	tmp := d.temporary()
+	if ctx.Err() != nil || d.root.Link(tmp, cleanStage) != nil {
+		return errCommit
+	}
+	if d.root.Rename(cleanStage, d.name) != nil || s.syncFile(d.lock) != nil {
+		return errCommit
+	}
+	if ctx.Err() != nil || d.root.Remove(tmp) != nil || s.syncFile(d.lock) != nil {
+		return errCommit
+	}
+	prefix, err := d.read(maxRecordBytes)
+	if err != nil || !bytes.Equal(prefix, data[:last]) {
+		return errCommit
+	}
+	opened, statErr := f.Stat()
+	published, err := d.root.Lstat(d.name)
+	if statErr != nil || err != nil || !os.SameFile(opened, published) || ctx.Err() != nil {
+		return errCommit
+	}
+	// The byte may be visible even when the synchronous write reports EIO.
+	// Keep both locks until a durable startup block has been attempted.
+	if n, err := s.writeFinal(f, data[last:]); err != nil || n != 1 {
+		return s.quarantine(f)
+	}
+	return nil
+}
+
+func (s *Store) quarantine(record *os.File) error {
+	d := s.installation
+	if d.root.Rename(d.name, d.temporary()) == nil {
+		if s.syncFile(d.lock) == nil {
+			return errCommit
+		}
+	} else if record.Chmod(0400) == nil && s.syncFile(record) == nil {
+		return errCommit
+	}
+
+	// The installation volume may have become read-only. Link the already
+	// durable state at the reserved staging name without overwriting anything.
+	// Startup rejects both the leftover name and the additional hard link.
+	// Only offline recovery removes it, after invalidating the old record.
+	d = s.state
+	if d.root.Link(d.name, d.temporary()) != nil || s.syncFile(d.lock) != nil {
+		return errQuarantine
+	}
+	return errCommit
 }

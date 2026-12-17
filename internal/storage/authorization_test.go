@@ -51,7 +51,7 @@ func TestGrantTransition(t *testing.T) {
 				}
 				return nil
 			})
-			s.Close()
+			must(t, s.Shutdown(t.Context()))
 			after := read(t, openStore(t, c))
 			if tc == "abort" {
 				if err != abort || !reflect.DeepEqual(before, after) {
@@ -131,7 +131,7 @@ func TestPendingNotifications(t *testing.T) {
 			data.Notifications.Queue = []Notification{retry, keep, NewNotification(heater, 12, Projection{})}
 			data.Notifications.Accepted = map[string]MappedProjection{"heater": retry.MappedProjection, "hall": keep.MappedProjection}
 			must(t, s.Update(func(d *Data) error { *d = data; return nil }))
-			s.Close()
+			must(t, s.Shutdown(t.Context()))
 			s = openStore(t, c)
 			pending := func(r *device.Registry) ([]Notification, error) {
 				return s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, r)
@@ -166,7 +166,7 @@ func TestPendingNotifications(t *testing.T) {
 			if !reflect.DeepEqual(got, []Notification{keep}) {
 				t.Fatal("did not filter first delivery and retry independently of unaffected work")
 			}
-			s.Close()
+			must(t, s.Shutdown(t.Context()))
 			s = openStore(t, c)
 			got, err = pending(current)
 			must(t, err)
@@ -230,7 +230,7 @@ func TestRejectGrantReuse(t *testing.T) {
 			if pair(t, c) != before {
 				t.Error("rejected replacement changed files")
 			}
-			s.Close()
+			must(t, s.Shutdown(t.Context()))
 			if !reflect.DeepEqual(read(t, openStore(t, c)).Data, previous) {
 				t.Error("original grant or pending work lost after restart")
 			}
@@ -257,7 +257,7 @@ func TestAcceptedWithoutQueuedEvents(t *testing.T) {
 			}
 			must(t, s.Update(func(d *Data) error { *d = data; return nil }))
 			before := read(t, s)
-			s.Close()
+			must(t, s.Shutdown(t.Context()))
 			s = openStore(t, c)
 			next := notificationRegistry(t, "")
 			if tc == "remapped" {
@@ -277,7 +277,7 @@ func TestAcceptedWithoutQueuedEvents(t *testing.T) {
 				return
 			}
 			must(t, err)
-			s.Close()
+			must(t, s.Shutdown(t.Context()))
 			s = openStore(t, c)
 			got := read(t, s)
 			accepted := got.Data.Notifications.Accepted
@@ -315,7 +315,7 @@ func TestQueuedAndAcceptedMappingsAreIndependent(t *testing.T) {
 	before := read(t, s).Revision
 	q, err := s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, registry)
 	must(t, err)
-	s.Close()
+	must(t, s.Shutdown(t.Context()))
 	got := read(t, openStore(t, c))
 	want := map[string]MappedProjection{"heater": current.MappedProjection}
 	if got.Revision != before+1 || !reflect.DeepEqual(q, []Notification{keep}) ||

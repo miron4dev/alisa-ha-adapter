@@ -26,8 +26,8 @@ func TestRejectedPairUntouched(t *testing.T) {
 			s := openStore(t, c)
 			must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
 			snapshot := read(t, s)
+			must(t, s.Shutdown(t.Context()))
 			r := s.current
-			s.Close()
 			switch tc {
 			case "state version":
 				snapshot.Version++
@@ -91,7 +91,7 @@ func TestRejectedPairUntouched(t *testing.T) {
 }
 
 func TestFileProtection(t *testing.T) {
-	for _, tc := range []string{"missing", "symlink", "hard link", "public", "read only", "unwritable directory", "oversized", "stale temporary"} {
+	for _, tc := range []string{"missing", "symlink", "hard link", "public", "read only", "unwritable directory", "oversized", "stale temporary", "stale clean stage"} {
 		t.Run(tc, func(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
@@ -114,6 +114,8 @@ func TestFileProtection(t *testing.T) {
 				defer os.Chmod(c.InstallationDir, 0700)
 			case "oversized":
 				must(t, os.Truncate(path, maxStateBytes+1))
+			case "stale clean stage":
+				must(t, os.WriteFile(filepath.Join(c.InstallationDir, cleanStage), []byte("existing"), 0600))
 			case "stale temporary":
 				must(t, os.WriteFile(filepath.Join(c.InstallationDir, ".installation.json.tmp"), []byte("existing"), 0600))
 			}
@@ -207,8 +209,8 @@ func TestReplacementRaces(t *testing.T) {
 				return
 			}
 			must(t, Init(c))
-			before := pair(t, c)
 			s := openStore(t, c)
+			before := pair(t, c)
 			tmp := filepath.Join(c.StateDir, ".state.json.tmp")
 			s.syncFile = func(f *os.File) error {
 				must(t, f.Sync())

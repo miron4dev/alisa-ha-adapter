@@ -39,7 +39,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestUsageErrors(t *testing.T) {
-	for _, args := range [][]string{{""}, {"unknown"}, {"--bad"}, {"serve"}, {"init"}, {"init", "--config", ""}, {"help", "extra"}, {"version", "extra"}} {
+	for _, args := range [][]string{{""}, {"unknown"}, {"--bad"}, {"serve"}, {"recover"}, {"recover", "--config", "x", "--yes"}, {"init"}, {"init", "--config", ""}, {"help", "extra"}, {"version", "extra"}} {
 		var stdout, stderr bytes.Buffer
 		code := run(args, &stdout, &stderr)
 		if code != 2 || stdout.Len() != 0 || stderr.String() != "Invalid command or arguments.\n"+usage {
@@ -65,7 +65,7 @@ func TestLocalFailureBeforeHA(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.yaml")
 	base := strings.NewReplacer("https://ha.example.org", ha.URL, "/run/secrets", dir, "/run/tls", dir).Replace(string(data))
-	for _, cmd := range []string{"check", "serve", "init"} {
+	for _, cmd := range []string{"check", "serve", "init", "recover"} {
 		for _, tc := range []struct{ doc, reason string }{
 			{strings.Replace(base, "living-air", "living-heat", 1), "duplicate"},
 			{strings.Replace(base, ha.URL, "https://private-marker@ha", 1), "home_assistant.url"},
@@ -138,6 +138,7 @@ func TestDiscoveryPreflight(t *testing.T) {
 	oversized := strings.Replace(base, "name: Room climate", "name: "+strings.Repeat("x", 5000), 1)
 	for _, tc := range []struct{ cmd, doc, want string }{
 		{"serve", base, "offline recovery"},
+		{"recover", oversized, "discovery response could exceed"},
 		{"init", oversized, "discovery response could exceed"},
 		{"serve", oversized, "discovery response could exceed"},
 		{"check", oversized, "discovery response could exceed"},
@@ -153,7 +154,7 @@ func TestDiscoveryPreflight(t *testing.T) {
 	}
 }
 
-func TestOfflineInit(t *testing.T) {
+func TestOfflineCommands(t *testing.T) {
 	var connections atomic.Int32
 	ha := httptest.NewUnstartedServer(nil)
 	ha.Config.ConnState = func(_ net.Conn, state http.ConnState) {
@@ -183,6 +184,44 @@ func TestOfflineInit(t *testing.T) {
 		if code != tc.code || !strings.Contains(report, tc.message) || strings.Contains(report, dir) || strings.Contains(report, "synthetic-") || (code == 0 && diag.Len() != 0) || (code != 0 && out.Len() != 0) {
 			t.Errorf("%s returned %d, stdout %q, stderr %q", tc.command, code, out.String(), diag.String())
 		}
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, name, name+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	state, record := read("state"), read("installation")
+	for _, input := range []string{"", "yes\n", "RECOVER", "recover\n", "RECOVER now\n", strings.Repeat("x", 1024)} {
+		var out, diag bytes.Buffer
+		code := runWithInput([]string{"recover", "--config", path}, strings.NewReader(input), &out, &diag)
+		if code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "cancelled") ||
+			state != read("state") || record != read("installation") {
+			t.Fatal("reset without explicit confirmation")
+		}
+	}
+	for _, name := range []string{"state", "installation"} {
+		if err := os.WriteFile(filepath.Join(dir, name, name+".json"), []byte("private-marker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			var out, diag bytes.Buffer
+			code := run([]string{"serve", "--config", path}, &out, &diag)
+			if code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "offline recovery") ||
+				strings.Contains(diag.String(), "private-marker") || read(name) != "private-marker" {
+				t.Fatal("corrupt store accepted, modified or leaked")
+			}
+		}
+		var out, diag bytes.Buffer
+		code := runWithInput([]string{"recover", "--config", path}, strings.NewReader("RECOVER\n"), &out, &diag)
+		if code != 0 || !strings.Contains(out.String(), "unlinked") || !strings.Contains(diag.String(), "RECOVER") ||
+			strings.Contains(out.String()+diag.String(), "private-marker") || state == read("state") ||
+			record == read("installation") || !strings.Contains(read("installation"), `"marker":"clean"`) {
+			t.Fatal("offline reset did not produce fresh clean storage")
+		}
+		state, record = read("state"), read("installation")
 	}
 	if connections.Load() != 0 {
 		t.Fatal("offline preflight contacted HA")
