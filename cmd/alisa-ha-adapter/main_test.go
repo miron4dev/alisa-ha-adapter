@@ -39,7 +39,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestUsageErrors(t *testing.T) {
-	for _, args := range [][]string{{""}, {"unknown"}, {"--bad"}, {"serve"}, {"help", "extra"}, {"version", "extra"}} {
+	for _, args := range [][]string{{""}, {"unknown"}, {"--bad"}, {"serve"}, {"init"}, {"init", "--config", ""}, {"help", "extra"}, {"version", "extra"}} {
 		var stdout, stderr bytes.Buffer
 		code := run(args, &stdout, &stderr)
 		if code != 2 || stdout.Len() != 0 || stderr.String() != "Invalid command or arguments.\n"+usage {
@@ -65,7 +65,7 @@ func TestLocalFailureBeforeHA(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.yaml")
 	base := strings.NewReplacer("https://ha.example.org", ha.URL, "/run/secrets", dir, "/run/tls", dir).Replace(string(data))
-	for _, cmd := range []string{"check", "serve"} {
+	for _, cmd := range []string{"check", "serve", "init"} {
 		for _, tc := range []struct{ doc, reason string }{
 			{strings.Replace(base, "living-air", "living-heat", 1), "duplicate"},
 			{strings.Replace(base, ha.URL, "https://private-marker@ha", 1), "home_assistant.url"},
@@ -137,7 +137,8 @@ func TestDiscoveryPreflight(t *testing.T) {
 	path := filepath.Join(dir, "test.yaml")
 	oversized := strings.Replace(base, "name: Room climate", "name: "+strings.Repeat("x", 5000), 1)
 	for _, tc := range []struct{ cmd, doc, want string }{
-		{"serve", base, "Local configuration passed"},
+		{"serve", base, "offline recovery"},
+		{"init", oversized, "discovery response could exceed"},
 		{"serve", oversized, "discovery response could exceed"},
 		{"check", oversized, "discovery response could exceed"},
 	} {
@@ -148,6 +149,48 @@ func TestDiscoveryPreflight(t *testing.T) {
 		code := run([]string{tc.cmd, "--config", path}, &stdout, &stderr)
 		if code != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), "xxx") {
 			t.Errorf("%s returned %d, stdout %q, stderr %q", tc.cmd, code, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestOfflineInit(t *testing.T) {
+	var connections atomic.Int32
+	ha := httptest.NewUnstartedServer(nil)
+	ha.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	ha.StartTLS()
+	defer ha.Close()
+	dir, base := localInputs(t, "studio")
+	path := filepath.Join(dir, "input.yaml")
+	if err := os.WriteFile(path, []byte(strings.Replace(base, "https://ha.example.org", ha.URL, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		command string
+		code    int
+		message string
+	}{
+		{"init", 0, "unlinked"},
+		{"init", 1, "empty"},
+		{"serve", 1, "Local configuration passed"},
+	} {
+		var out, diag bytes.Buffer
+		code := run([]string{tc.command, "--config", path}, &out, &diag)
+		report := out.String() + diag.String()
+		if code != tc.code || !strings.Contains(report, tc.message) || strings.Contains(report, dir) || strings.Contains(report, "synthetic-") || (code == 0 && diag.Len() != 0) || (code != 0 && out.Len() != 0) {
+			t.Errorf("%s returned %d, stdout %q, stderr %q", tc.command, code, out.String(), diag.String())
+		}
+	}
+	if connections.Load() != 0 {
+		t.Fatal("offline preflight contacted HA")
+	}
+	for _, name := range []string{"state", "installation"} {
+		data, err := os.ReadFile(filepath.Join(dir, name, name+".json"))
+		if err != nil || bytes.Contains(data, []byte("synthetic-")) || bytes.Contains(data, []byte("climate.zone_7")) {
+			t.Fatal("missing record or private input persisted")
 		}
 	}
 }

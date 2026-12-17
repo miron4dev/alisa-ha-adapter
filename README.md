@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — The CLI and Linux amd64 image validate local configuration and check live Home Assistant bindings. The public HTTPS transport is tested in isolation. Server startup integration is still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+**Project status** — The CLI and Linux amd64 image validate local configuration, initialize paired storage offline and check live Home Assistant bindings. The public HTTPS transport is tested in isolation. Server startup integration is still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
 
 ## Build and check
 
@@ -40,6 +40,16 @@ Start with the [household example](examples/household.yaml) for independent fall
 - Set `home_assistant.url` to a bare HTTPS origin. An optional `home_assistant.ca_file` supplies PEM roots for HA only. Provide the server certificate first, followed by its issuers in order, and a separate PEM file with one matching private key. Local checks cover server use and the supplied chain. Verify the public hostname and public trust separately before deployment.
 - Use three distinct credentials for HA, Yandex notifications and the OAuth client. Store each in its own file as a single value without whitespace, with an optional final newline. Each input file is limited to 1 MiB.
 - Create `state_dir` and `installation_dir` before validation. Use absolute paths to separate directories. The loader checks the opened directories and rejects aliases and nesting in either direction.
+
+### Initialize a new installation
+
+Run `./alisa-ha-adapter init --config <file>` once as the adapter user. Both storage directories must be empty, owned by that user and have mode `0700`. Use separate local directories with support for exclusive locks, hard links, atomic rename and directory sync. The command validates local inputs and device mappings offline. It refuses to overwrite an existing installation.
+
+On success, `state_dir/state.json` holds an unlinked state and `installation_dir/installation.json` holds the matching installation ID, revision, SHA-256 digest and clean marker. Both files have mode `0600`. Keep the installation directory out of state backups. Restoring both stores together can hide a rollback.
+
+`serve` verifies the pair under exclusive locks before any network activity. If verification fails, check permissions and competing writers. Keep damaged, interrupted or restored installations offline and follow the [recovery procedure](docs/specification.md#offline-recovery). The running marker, clean shutdown and `recover` command are still pending. Never use `init` to repair an installation.
+
+Run `go test -race ./internal/storage/...` to exercise concurrent writers, rollback detection and interrupted commits on temporary storage.
 
 ### Check a configuration against Home Assistant
 
