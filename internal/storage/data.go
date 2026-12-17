@@ -2,6 +2,7 @@ package storage
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
@@ -46,6 +47,21 @@ type Grant struct {
 	Spent          []Digest `json:"spent,omitempty"`
 }
 
+// A credential from the previous family cannot acquire a new role or
+// become active again, including a refresh token that was already spent.
+func (g *Grant) reusesCredential(old *Grant) bool {
+	matches := func(d Digest) int {
+		return subtle.ConstantTimeCompare(d[:], g.Access[:]) |
+			subtle.ConstantTimeCompare(d[:], g.Refresh[:]) |
+			subtle.ConstantTimeCompare(d[:], g.ConsumedCode[:])
+	}
+	reused := matches(old.Access) | matches(old.Refresh) | matches(old.ConsumedCode)
+	for _, spent := range old.Spent {
+		reused |= matches(spent)
+	}
+	return reused != 0
+}
+
 type Request struct {
 	ID      Digest             `json:"id"`
 	Payload Digest             `json:"payload"`
@@ -58,25 +74,34 @@ type Request struct {
 type Outcome string
 
 type Notifications struct {
-	Descriptor Digest                `json:"descriptor"`
-	Accepted   map[string]Projection `json:"accepted,omitempty"`
-	Queue      []Notification        `json:"queue,omitempty"`
-	Lost       uint64                `json:"lost"`
+	Descriptor Digest                      `json:"descriptor"`
+	Accepted   map[string]MappedProjection `json:"accepted,omitempty"`
+	Queue      []Notification              `json:"queue,omitempty"`
+	Lost       uint64                      `json:"lost"`
+}
+
+// MappedProjection keeps the original device fingerprint with a reading
+// when it moves from the delivery queue to the last accepted state.
+type MappedProjection struct {
+	Mapping    string `json:"mapping"`
+	Projection `json:"projection"`
 }
 
 type Notification struct {
-	Time       float64    `json:"time"`
-	Device     string     `json:"device"`
-	Mapping    string     `json:"mapping"`
-	Projection Projection `json:"projection"`
-	Attempts   uint32     `json:"attempts"`
-	RetryAt    int64      `json:"retry_at"`
+	Time   float64 `json:"time"`
+	Device string  `json:"device"`
+	MappedProjection
+	Attempts uint32 `json:"attempts"`
+	RetryAt  int64  `json:"retry_at"`
 }
 
 // NewNotification binds the projection to the device that produced it.
 // Retain the original fingerprint when scheduling a retry.
 func NewNotification(d *device.Device, at float64, p Projection) Notification {
-	return Notification{Time: at, Device: d.ID(), Mapping: d.Fingerprint(), Projection: p}
+	return Notification{
+		Time: at, Device: d.ID(),
+		MappedProjection: MappedProjection{Mapping: d.Fingerprint(), Projection: p},
+	}
 }
 
 // Projection is the exposed device state, never an HA snapshot.
@@ -181,8 +206,8 @@ func (n Notifications) valid() bool {
 	if len(n.Queue) > 1024 || len(n.Accepted) > device.MaxDevices {
 		return false
 	}
-	for id := range n.Accepted {
-		if !validID(id) {
+	for id, accepted := range n.Accepted {
+		if !validID(id) || !validFingerprint(accepted.Mapping) {
 			return false
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -117,7 +118,8 @@ func (s *Store) Read() (Snapshot, error) {
 // Update runs change under the writer lock on a private copy. The callback
 // must not re-enter Store. Returning an error aborts without writing.
 // Replacing or unlinking a grant discards all link-scoped work in this
-// commit. Enqueue work for a replacement link in a subsequent transaction.
+// commit. A replacement needs a new generation and fresh credentials.
+// Enqueue work for a replacement link in a subsequent transaction.
 func (s *Store) Update(change func(*Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -125,17 +127,22 @@ func (s *Store) Update(change func(*Data) error) error {
 	if err != nil {
 		return err
 	}
-	// Copy the identity before change can mutate the grant in place.
+	// Isolate the original credentials even if change edits the grant or
+	// overwrites its spent-token slice in place.
 	old := v.Data.Grant
-	var binding, generation Digest
 	if old != nil {
-		binding, generation = old.Binding, old.Generation
+		draft := *old
+		draft.Spent = slices.Clone(old.Spent)
+		v.Data.Grant = &draft
 	}
 	if err = change(&v.Data); err != nil {
 		return err
 	}
 	next := v.Data.Grant
-	if old != nil && (next == nil || next.Binding != binding || next.Generation != generation) {
+	if old != nil && (next == nil || next.Binding != old.Binding || next.Generation != old.Generation) {
+		if next != nil && (next.Generation == old.Generation || next.reusesCredential(old)) {
+			return ErrData
+		}
 		v.Data.Requests = nil
 		v.Data.Notifications = Notifications{}
 		if next != nil {
@@ -149,7 +156,8 @@ func (s *Store) Update(change func(*Data) error) error {
 }
 
 // PendingNotifications checks the active link and compiled mappings before
-// each delivery attempt. Persist removals before returning any eligible work
+// each delivery attempt and on restart, even if the queue is empty.
+// Persist removals before returning any eligible work
 // so reverting a configuration cannot resurrect a discarded projection.
 // The caller must serialize this check and transport handoff with revocation.
 // Never reuse a previous result after waiting or scheduling a retry.
@@ -168,16 +176,16 @@ func (s *Store) PendingNotifications(binding, generation Digest, registry *devic
 		return nil, ErrData
 	}
 	n := &v.Data.Notifications
-	count := len(n.Queue)
+	queued, accepted := len(n.Queue), len(n.Accepted)
+	obsolete := func(id string, p MappedProjection) bool {
+		d, err := registry.Lookup(id)
+		return err != nil || d.Fingerprint() != p.Mapping
+	}
+	maps.DeleteFunc(n.Accepted, obsolete)
 	n.Queue = slices.DeleteFunc(n.Queue, func(event Notification) bool {
-		d, err := registry.Lookup(event.Device)
-		if err == nil && d.Fingerprint() == event.Mapping {
-			return false
-		}
-		delete(n.Accepted, event.Device)
-		return true
+		return obsolete(event.Device, event.MappedProjection)
 	})
-	if len(n.Queue) != count {
+	if len(n.Queue) != queued || len(n.Accepted) != accepted {
 		v.Revision++
 		if err := s.commit(v, false); err != nil {
 			return nil, err

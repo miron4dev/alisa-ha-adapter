@@ -263,7 +263,8 @@ func linked() Data {
 		Notifications: Notifications{
 			Descriptor: Digest{9},
 			Queue: []Notification{{
-				Time: 10, Device: "heater", Mapping: strings.Repeat("a", 64), Projection: Projection{Online: true},
+				Time: 10, Device: "heater",
+				MappedProjection: MappedProjection{Mapping: strings.Repeat("a", 64), Projection: Projection{Online: true}},
 			}},
 		},
 	}

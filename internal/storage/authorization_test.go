@@ -20,7 +20,7 @@ func TestGrantTransition(t *testing.T) {
 			s := openStore(t, c)
 			previous := linked()
 			previous.Grant.Spent = []Digest{{20}}
-			previous.Notifications.Accepted = map[string]Projection{"heater": {Online: true}}
+			previous.Notifications.Accepted = map[string]MappedProjection{"heater": previous.Notifications.Queue[0].MappedProjection}
 			previous.Notifications.Lost = 3
 			previous.Approvals = map[string]thermostat.Approval{"heater": {
 				Limits: device.Limits{Min: "12", Max: "25"},
@@ -38,7 +38,7 @@ func TestGrantTransition(t *testing.T) {
 						AccessExpires: 300, RefreshExpires: 500,
 					}
 				case "new binding in place":
-					d.Grant.Binding = Digest{15}
+					d.Grant.Binding, d.Grant.Generation = Digest{15}, Digest{11}
 					d.Grant.Access, d.Grant.Refresh, d.Grant.ConsumedCode = Digest{12}, Digest{13}, Digest{14}
 				case "unlink":
 					d.Grant = nil
@@ -93,7 +93,7 @@ func TestQueueRequiresFingerprint(t *testing.T) {
 	before := pair(t, c)
 	err := s.Update(func(d *Data) error {
 		*d = linked()
-		d.Notifications.Queue = []Notification{{Time: 10, Device: "heater", Projection: Projection{Online: true}}}
+		d.Notifications.Queue[0].Mapping = ""
 		return nil
 	})
 	if !errors.Is(err, ErrData) || pair(t, c) != before {
@@ -129,7 +129,7 @@ func TestPendingNotifications(t *testing.T) {
 			retry.RetryAt = 50
 			keep := NewNotification(hall, 11, Projection{Online: true})
 			data.Notifications.Queue = []Notification{retry, keep, NewNotification(heater, 12, Projection{})}
-			data.Notifications.Accepted = map[string]Projection{"heater": {Online: true}, "hall": {Online: true}}
+			data.Notifications.Accepted = map[string]MappedProjection{"heater": retry.MappedProjection, "hall": keep.MappedProjection}
 			must(t, s.Update(func(d *Data) error { *d = data; return nil }))
 			s.Close()
 			s = openStore(t, c)
@@ -185,5 +185,141 @@ func TestInvalidMapping(t *testing.T) {
 		if data.valid() {
 			t.Fatal("invalid notification fingerprint accepted")
 		}
+		data.Notifications.Accepted = map[string]MappedProjection{"heater": data.Notifications.Queue[0].MappedProjection}
+		data.Notifications.Queue = nil
+		if data.valid() {
+			t.Fatal("invalid accepted fingerprint persisted")
+		}
+	}
+}
+
+func TestRejectGrantReuse(t *testing.T) {
+	for _, tc := range []string{"binding without generation", "access", "refresh", "consumed code", "swapped credentials", "spent refresh"} {
+		t.Run(tc, func(t *testing.T) {
+			c := dirs(t)
+			must(t, Init(c))
+			s := openStore(t, c)
+			previous := linked()
+			previous.Grant.Spent = []Digest{{20}}
+			must(t, s.Update(func(d *Data) error { *d = previous; return nil }))
+			before := pair(t, c)
+			err := s.Update(func(d *Data) error {
+				g := d.Grant
+				g.Generation = Digest{11}
+				g.Access, g.Refresh, g.ConsumedCode = Digest{12}, Digest{13}, Digest{14}
+				switch tc {
+				case "binding without generation":
+					g.Binding, g.Generation = Digest{15}, previous.Grant.Generation
+				case "access":
+					g.Access = previous.Grant.Access
+				case "refresh":
+					g.Refresh = previous.Grant.Refresh
+				case "consumed code":
+					g.ConsumedCode = previous.Grant.ConsumedCode
+				case "swapped credentials":
+					g.Access = previous.Grant.Refresh
+				case "spent refresh":
+					g.Refresh = g.Spent[0]
+					clear(g.Spent)
+				}
+				return nil
+			})
+			if !errors.Is(err, ErrData) {
+				t.Errorf("replacement returned %v, want ErrData", err)
+			}
+			if pair(t, c) != before {
+				t.Error("rejected replacement changed files")
+			}
+			s.Close()
+			if !reflect.DeepEqual(read(t, openStore(t, c)).Data, previous) {
+				t.Error("original grant or pending work lost after restart")
+			}
+		})
+	}
+}
+
+func TestAcceptedWithoutQueuedEvents(t *testing.T) {
+	for _, tc := range []string{"removed", "remapped", "flush failure"} {
+		t.Run(tc, func(t *testing.T) {
+			c := dirs(t)
+			must(t, Init(c))
+			s := openStore(t, c)
+			data := linked()
+			data.Notifications.Queue = nil
+			current := notificationRegistry(t, "climate.original")
+			heater, err := current.Lookup("heater")
+			must(t, err)
+			hall, err := current.Lookup("hall")
+			must(t, err)
+			data.Notifications.Accepted = map[string]MappedProjection{
+				"heater": NewNotification(heater, 10, Projection{Online: true, Target: new(21.5)}).MappedProjection,
+				"hall":   NewNotification(hall, 11, Projection{Online: true}).MappedProjection,
+			}
+			must(t, s.Update(func(d *Data) error { *d = data; return nil }))
+			before := read(t, s)
+			s.Close()
+			s = openStore(t, c)
+			next := notificationRegistry(t, "")
+			if tc == "remapped" {
+				next = notificationRegistry(t, "climate.replacement")
+			}
+			if tc == "flush failure" {
+				s.syncFile = func(*os.File) error { return errors.New("flush failure") }
+			}
+			q, err := s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, next)
+			if len(q) != 0 {
+				t.Fatal("unexpected pending work")
+			}
+			if tc == "flush failure" {
+				if err == nil {
+					t.Fatal("skipped durable cleanup")
+				}
+				return
+			}
+			must(t, err)
+			s.Close()
+			s = openStore(t, c)
+			got := read(t, s)
+			accepted := got.Data.Notifications.Accepted
+			if got.Revision != before.Revision+1 || len(accepted) != 1 || accepted["hall"] != data.Notifications.Accepted["hall"] {
+				t.Fatal("stale reading retained or unaffected history lost after restart")
+			}
+			_, err = s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, next)
+			must(t, err)
+			if read(t, s).Revision != got.Revision {
+				t.Fatal("rewrote unchanged projections")
+			}
+		})
+	}
+}
+
+func TestQueuedAndAcceptedMappingsAreIndependent(t *testing.T) {
+	c := dirs(t)
+	must(t, Init(c))
+	s := openStore(t, c)
+	registry := notificationRegistry(t, "climate.current")
+	heater, err := registry.Lookup("heater")
+	must(t, err)
+	hall, err := registry.Lookup("hall")
+	must(t, err)
+	current := NewNotification(heater, 12, Projection{Online: true})
+	keep := NewNotification(hall, 13, Projection{Online: true})
+	data := linked()
+	stale := data.Notifications.Queue[0]
+	data.Notifications.Queue = []Notification{stale, keep}
+	data.Notifications.Accepted = map[string]MappedProjection{
+		"heater": current.MappedProjection,
+		"hall":   stale.MappedProjection,
+	}
+	must(t, s.Update(func(d *Data) error { *d = data; return nil }))
+	before := read(t, s).Revision
+	q, err := s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, registry)
+	must(t, err)
+	s.Close()
+	got := read(t, openStore(t, c))
+	want := map[string]MappedProjection{"heater": current.MappedProjection}
+	if got.Revision != before+1 || !reflect.DeepEqual(q, []Notification{keep}) ||
+		!reflect.DeepEqual(got.Data.Notifications.Accepted, want) {
+		t.Fatal("queue and accepted readings were not reconciled independently in one commit")
 	}
 }

@@ -18,7 +18,7 @@ func encode(t *testing.T, value any) string {
 }
 
 func TestRejectedPairUntouched(t *testing.T) {
-	for _, tc := range []string{"state version", "record version", "id", "revision", "digest", "running", "unknown marker", "malformed", "unknown key", "duplicate", "trailing", "short digest", "invalid data", "oversized record", "old state", "legacy notification"} {
+	for _, tc := range []string{"state version", "record version", "id", "revision", "digest", "running", "unknown marker", "malformed", "unknown key", "duplicate", "trailing", "short digest", "invalid data", "oversized record", "old state", "legacy notification", "legacy accepted reading"} {
 		t.Run(tc, func(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
@@ -59,6 +59,8 @@ func TestRejectedPairUntouched(t *testing.T) {
 				// source of an event that never recorded a fingerprint.
 				mapping := snapshot.Data.Notifications.Queue[0].Mapping
 				state = strings.Replace(state, `"mapping":"`+mapping+`",`, "", 1)
+			case "legacy accepted reading":
+				state = strings.Replace(state, `"queue":`, `"accepted":{"heater":{"online":true,"target":21.5}},"queue":`, 1)
 			}
 			r.Digest = sha256.Sum256([]byte(state))
 			if tc == "digest" {
