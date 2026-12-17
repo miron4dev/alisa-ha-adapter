@@ -9,9 +9,11 @@ import (
 	"errors"
 	"math"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 )
 
 var (
@@ -105,6 +107,7 @@ func (s *Store) fail(err error) error {
 }
 
 // Read returns an independent snapshot after verifying both files anew.
+// Use PendingNotifications for delivery, including retries.
 func (s *Store) Read() (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -113,6 +116,8 @@ func (s *Store) Read() (Snapshot, error) {
 
 // Update runs change under the writer lock on a private copy. The callback
 // must not re-enter Store. Returning an error aborts without writing.
+// Replacing or unlinking a grant discards all link-scoped work in this
+// commit. Enqueue work for a replacement link in a subsequent transaction.
 func (s *Store) Update(change func(*Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -120,11 +125,65 @@ func (s *Store) Update(change func(*Data) error) error {
 	if err != nil {
 		return err
 	}
+	// Copy the identity before change can mutate the grant in place.
+	old := v.Data.Grant
+	var binding, generation Digest
+	if old != nil {
+		binding, generation = old.Binding, old.Generation
+	}
 	if err = change(&v.Data); err != nil {
 		return err
 	}
+	next := v.Data.Grant
+	if old != nil && (next == nil || next.Binding != binding || next.Generation != generation) {
+		v.Data.Requests = nil
+		v.Data.Notifications = Notifications{}
+		if next != nil {
+			fresh := *next
+			fresh.Spent = nil
+			v.Data.Grant = &fresh
+		}
+	}
 	v.Revision++
 	return s.commit(v, false)
+}
+
+// PendingNotifications checks the active link and compiled mappings before
+// each delivery attempt. Persist removals before returning any eligible work
+// so reverting a configuration cannot resurrect a discarded projection.
+// The caller must serialize this check and transport handoff with revocation.
+// Never reuse a previous result after waiting or scheduling a retry.
+func (s *Store) PendingNotifications(binding, generation Digest, registry *device.Registry) ([]Notification, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, err := s.verify()
+	if err != nil {
+		return nil, err
+	}
+	g := v.Data.Grant
+	if g == nil || g.Binding != binding || g.Generation != generation {
+		return nil, nil
+	}
+	if registry == nil {
+		return nil, ErrData
+	}
+	n := &v.Data.Notifications
+	count := len(n.Queue)
+	n.Queue = slices.DeleteFunc(n.Queue, func(event Notification) bool {
+		d, err := registry.Lookup(event.Device)
+		if err == nil && d.Fingerprint() == event.Mapping {
+			return false
+		}
+		delete(n.Accepted, event.Device)
+		return true
+	})
+	if len(n.Queue) != count {
+		v.Revision++
+		if err := s.commit(v, false); err != nil {
+			return nil, err
+		}
+	}
+	return n.Queue, nil
 }
 
 // The exact representation is part of the schema. Round-tripping rejects

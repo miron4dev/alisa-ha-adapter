@@ -67,9 +67,16 @@ type Notifications struct {
 type Notification struct {
 	Time       float64    `json:"time"`
 	Device     string     `json:"device"`
+	Mapping    string     `json:"mapping"`
 	Projection Projection `json:"projection"`
 	Attempts   uint32     `json:"attempts"`
 	RetryAt    int64      `json:"retry_at"`
+}
+
+// NewNotification binds the projection to the device that produced it.
+// Retain the original fingerprint when scheduling a retry.
+func NewNotification(d *device.Device, at float64, p Projection) Notification {
+	return Notification{Time: at, Device: d.ID(), Mapping: d.Fingerprint(), Projection: p}
 }
 
 // Projection is the exposed device state, never an HA snapshot.
@@ -85,6 +92,12 @@ var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
 func validID(id string) bool {
 	return len(id) <= device.MaxResponse && identifier.MatchString(id)
+}
+
+func validFingerprint(value string) bool {
+	var digest Digest
+	return digest.UnmarshalText([]byte(value)) == nil && digest != (Digest{}) &&
+		hex.EncodeToString(digest[:]) == value
 }
 
 // Charge each entry separately so rejecting a batch never requires
@@ -174,7 +187,7 @@ func (n Notifications) valid() bool {
 		}
 	}
 	for _, event := range n.Queue {
-		if !validID(event.Device) || event.Time <= 0 {
+		if !validID(event.Device) || event.Time <= 0 || !validFingerprint(event.Mapping) {
 			return false
 		}
 	}

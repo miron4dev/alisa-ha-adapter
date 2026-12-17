@@ -251,11 +251,22 @@ func TestCommitFailure(t *testing.T) {
 }
 
 func linked() Data {
-	return Data{Grant: &Grant{
-		Binding: Digest{1}, Generation: Digest{2}, Access: Digest{3}, Refresh: Digest{4}, ConsumedCode: Digest{5},
-		AccessExpires: 123, RefreshExpires: 456,
-	}, Requests: []Request{{ID: Digest{6}, Payload: Digest{7}, Mapping: Digest{8}, Expires: 123, Results: map[string]Outcome{"heater": "DEVICE_BUSY", "hall": "DEVICE_OFF"}}},
-		Notifications: Notifications{Descriptor: Digest{9}, Queue: []Notification{{Time: 10, Device: "heater", Projection: Projection{Online: true}}}}}
+	return Data{
+		Grant: &Grant{
+			Binding: Digest{1}, Generation: Digest{2}, Access: Digest{3}, Refresh: Digest{4}, ConsumedCode: Digest{5},
+			AccessExpires: 123, RefreshExpires: 456,
+		},
+		Requests: []Request{{
+			ID: Digest{6}, Payload: Digest{7}, Mapping: Digest{8}, Expires: 123,
+			Results: map[string]Outcome{"heater": "DEVICE_BUSY", "hall": "DEVICE_OFF"},
+		}},
+		Notifications: Notifications{
+			Descriptor: Digest{9},
+			Queue: []Notification{{
+				Time: 10, Device: "heater", Mapping: strings.Repeat("a", 64), Projection: Projection{Online: true},
+			}},
+		},
+	}
 }
 
 func TestBoundedSections(t *testing.T) {
@@ -273,7 +284,6 @@ func TestBoundedSections(t *testing.T) {
 	before := pair(t, c)
 	for _, change := range []func(d *Data){
 		func(d *Data) { d.Grant.Spent = append(d.Grant.Spent, Digest{10}) },
-		func(d *Data) { d.Grant = nil },
 		func(d *Data) { d.Grant.Access = Digest{} },
 		func(d *Data) { d.Requests = slices.Repeat(d.Requests, 1025) },
 		func(d *Data) { d.Notifications.Queue = slices.Repeat(d.Notifications.Queue, 1025) },
