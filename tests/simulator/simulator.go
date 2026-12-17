@@ -25,7 +25,10 @@ type Session struct {
 	OmitResult         bool // send scripted frames without acknowledging
 	ResultID           int  // zero echoes the requested subscription ID
 	StallHeartbeat     bool
-	Frames             []Frame // omit to withhold the snapshot
+	Frames             []Frame         // omit to withhold the snapshot
+	Live               <-chan Frame    `json:"-"` // optional dynamic frames pushed after Frames
+	Close              <-chan struct{} `json:"-"` // optional signal to drop the active session
+	OnSubscribe        func(id int)    `json:"-"` // optional hook after subscribe_entities succeeds
 }
 
 // Event is the compact HA payload. Raw bypasses the envelope for malformed messages.
@@ -85,6 +88,13 @@ func (s *Server) Reset(sessions []Session) {
 	}
 	s.attempts = nil
 	s.sessions = sessions
+}
+
+// AddSession appends one scripted WebSocket session for a future connection.
+func (s *Server) AddSession(session Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions = append(s.sessions, session)
 }
 
 func (s *Server) Journal() []Record {
@@ -190,9 +200,26 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	if session.OnSubscribe != nil {
+		session.OnSubscribe(id)
+	}
 	for _, frame := range session.Frames {
 		if !frame.send(ctx, c, id) {
 			return
+		}
+	}
+	if session.Live != nil || session.Close != nil {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-session.Close:
+				return
+			case frame, ok := <-session.Live:
+				if !ok || !frame.send(ctx, c, id) {
+					return
+				}
+			}
 		}
 	}
 	<-ctx.Done()

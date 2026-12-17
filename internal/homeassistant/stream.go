@@ -29,16 +29,22 @@ type StreamUpdate struct {
 type stream struct {
 	running atomic.Bool
 	// The single RunStream loop owns rejection and generation.
-	rejected   bool
-	generation int64
-	dispatch   sync.RWMutex
-	latest     atomic.Pointer[liveSnapshot]
+	rejected    bool
+	generation  int64
+	dispatch    sync.RWMutex
+	latest      atomic.Pointer[liveSnapshot]
+	thermostats map[string]*thermostatState
+	unitCheck   atomic.Uint64 // issue order of concurrent /api/config requests
+	unitApplied uint64        // newest successful check, protected by dispatch
 }
 
 // Order every publication and invalidation against the first HTTP write.
 // Snapshot readers remain independent of requests in flight.
 func (s *stream) publish(next *liveSnapshot) {
 	s.dispatch.Lock()
+	for entity, ts := range s.thermostats {
+		ts.onPublish(entity, next)
+	}
 	s.latest.Store(next)
 	s.dispatch.Unlock()
 }
@@ -51,26 +57,42 @@ type liveSnapshot struct {
 // Snapshot returns the latest complete event, or the zero value until
 // subscribed and whenever the stream loses synchronization.
 func (c *Client) Snapshot() Snapshot {
+	if latest := c.live(); latest != nil {
+		return latest.Snapshot
+	}
+	return Snapshot{}
+}
+
+func (c *Client) live() *liveSnapshot {
 	latest := c.stream.latest.Load()
 	if latest == nil {
-		return Snapshot{}
+		return nil
 	}
 	// Cancellation and heartbeat expiry invalidate the observation even
 	// while an observer is still processing the last published update.
 	select {
 	case <-latest.done:
-		return Snapshot{}
+		return nil
 	default:
-		return latest.Snapshot
+		return latest
 	}
 }
 
 // Current checks a retained observation before using it as live evidence.
-// Unrelated changes leave the entity current. Even an identical value on a
-// new subscription has a different identity.
+// It compares the subscription generation and the entity's monotonic control
+// revision, so attributes planning never reads (room readings, hvac_action)
+// and unrelated entities leave the plan current, while any change to a
+// thermostat.ControlAttribute or the state (including ABA returns), or a
+// reconnect, invalidates it.
 func (c *Client) Current(s Snapshot, entity string) bool {
-	e := s.entities[entity]
-	return e != nil && c.Snapshot().entities[entity] == e
+	if s.generation == 0 || s.entities[entity] == nil {
+		return false
+	}
+	live := c.live()
+	if live == nil || live.generation != s.generation || live.entities[entity] == nil {
+		return false
+	}
+	return live.revs[entity] == s.revs[entity]
 }
 
 type streamTiming struct {

@@ -58,6 +58,191 @@ func Evaluate(limits device.Limits, last Approval, s Snapshot) (Approval, error)
 	return a, err
 }
 
+// Validate checks a persisted approval against the configured limits.
+// It returns the zero Approval for a first deployment or a numeric change
+// to configured limits, a canonical Approval under the configured spelling
+// when valid, or ErrApproval when corrupt.
+func (a Approval) Validate(limits device.Limits) (Approval, error) {
+	lo, hi, override, err := parseLimits(limits)
+	if err != nil {
+		return Approval{}, err
+	}
+	g, err := a.restore(lo, hi, override)
+	if err != nil {
+		return Approval{}, err
+	}
+	return canonical(limits, g), nil
+}
+
+// EvaluateLimits applies one verified-Celsius observation to the limits layer.
+//
+// It returns:
+//   - next: the valid approval to retain for discovery and persistence (never
+//     widened, never corrupted by malformed input, preserved on <2 points)
+//   - gridBlocked: true when the observation has invalid bounds, an
+//     incompatible step, or <2 setpoints in the intersection
+//   - supportErr: nil when capabilities and mode metadata are compatible
+func EvaluateLimits(limits device.Limits, last Approval, s Snapshot) (next Approval, gridBlocked bool, supportErr error) {
+	lo, hi, override, err := parseLimits(limits)
+	if err != nil {
+		return last, true, err
+	}
+	prev, err := last.restore(lo, hi, override)
+	if err != nil {
+		return last, true, err
+	}
+	last = canonical(limits, prev)
+
+	supportErr = s.checkSupport(runtimeRange)
+
+	// Unit check applies before any bound narrowing.
+	if err := s.checkUnit(); err != nil {
+		return last, true, err
+	}
+
+	// First range requires full valid support (off is allowed, unavailable is not).
+	if prev.step == nil {
+		if supportErr != nil {
+			return Approval{}, true, supportErr
+		}
+		hlo, hhi, step, err := s.hardware(override)
+		if err != nil || hlo.Cmp(hhi) > 0 {
+			if err == nil {
+				err = fmt.Errorf("%w: min_temp exceeds max_temp", ErrMetadata)
+			}
+			return Approval{}, true, err
+		}
+		g, ok := align(maxRat(lo, hlo), minRat(hi, hhi), step)
+		if !ok {
+			return Approval{}, true, fmt.Errorf("%w: fewer than two setpoints on the effective grid", ErrMetadata)
+		}
+		r, ok := g.describe()
+		if !ok {
+			return Approval{}, true, fmt.Errorf("%w: range numbers exceed %d characters", ErrMetadata, maxDecimal)
+		}
+		return Approval{limits, r}, false, nil
+	}
+
+	// Existing approval: valid Celsius bounds narrow even when off, unsupported,
+	// dual-target, or missing target.
+	hlo, okLo := s.number(attrMinTemp)
+	hhi, okHi := s.number(attrMaxTemp)
+	if !okLo || !okHi || hlo.Cmp(hhi) > 0 {
+		return last, true, supportErr
+	}
+	narrowLo := maxRat(maxRat(lo, hlo), prev.min)
+	narrowHi := minRat(minRat(hi, hhi), prev.max)
+
+	step, stepErr := s.hardwareStep(override)
+	if stepErr == nil {
+		var effStep *big.Rat
+		switch {
+		case multiple(prev.step, step):
+			effStep = prev.step
+		case multiple(step, prev.step):
+			effStep = step
+		default:
+			stepErr = fmt.Errorf("%w: HA step is incompatible with the approved step", ErrMetadata)
+		}
+		if stepErr == nil {
+			g, ok := align(narrowLo, narrowHi, effStep)
+			if !ok {
+				// Preserve last valid descriptor, block writes until >=2 points return.
+				return last, true, supportErr
+			}
+			r, ok := g.describe()
+			if !ok {
+				return last, true, supportErr
+			}
+			return Approval{limits, r}, false, supportErr
+		}
+	}
+
+	// Incompatible or missing step blocks writes, while valid Celsius
+	// bounds still narrow onto the last allowed grid if >=2 points remain.
+	if g, ok := align(narrowLo, narrowHi, prev.step); ok {
+		if r, ok := g.describe(); ok {
+			return Approval{limits, r}, true, supportErr
+		}
+	}
+	return last, true, supportErr
+}
+
+func canonical(limits device.Limits, g grid) Approval {
+	if g.step == nil {
+		return Approval{}
+	}
+	r, _ := g.describe()
+	return Approval{limits, r}
+}
+
+// checkSupport validates availability, single-target support and modes.
+func (s Snapshot) checkSupport(purpose rangePurpose) error {
+	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
+		return ErrUnavailable
+	}
+	if s.dualTarget() {
+		return ErrMode
+	}
+	// A range-only device can report null low and high targets while off.
+	// Require explicit single-target support before approving its descriptor.
+	var features uint64
+	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
+		return fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
+	}
+	if features&featureTargetTemperature == 0 {
+		return ErrMode
+	}
+	// The feature bit alone does not guarantee a mode the planner can use.
+	// Check the advertised modes even while off or previewing an outage.
+	var modes []string
+	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
+		return fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
+	}
+	if !slices.ContainsFunc(modes, singleTargetMode) {
+		return fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
+	}
+	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
+		return fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	}
+	return nil
+}
+
+// checkUnit requires HA's Celsius unit and no conflicting temperature_unit.
+func (s Snapshot) checkUnit() error {
+	if s.Unit != device.Temperature.Unit().HA {
+		return fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
+	}
+	if raw, present := s.Attributes[attrUnit]; present {
+		var unit string
+		if json.Unmarshal(raw, &unit) != nil || unit != s.Unit {
+			return fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
+		}
+	}
+	return nil
+}
+
+// hardwareStep returns HA's target_temp_step, or the configured step when HA
+// omits it. A configured step must be a whole multiple of HA's step.
+func (s Snapshot) hardwareStep(override *big.Rat) (*big.Rat, error) {
+	step := override
+	if s.present(attrStep) {
+		ha, ok := s.number(attrStep)
+		switch {
+		case !ok || ha.Sign() <= 0:
+			return nil, fmt.Errorf("%w: %s must be a positive number", ErrMetadata, attrStep)
+		case override == nil:
+			step = ha
+		case !multiple(override, ha):
+			return nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
+		}
+	}
+	if step == nil {
+		return nil, fmt.Errorf("%w: %s is missing and no device-verified step is configured", ErrMetadata, attrStep)
+	}
+	return step, nil
+}
+
 // Preview checks a fresh REST observation against the proposed configuration.
 // It returns no approval or write. ErrUnavailable with a range means that
 // the hardware metadata could be verified despite a temporary outage.
@@ -101,32 +286,8 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	if prev.step == nil {
 		last = Approval{}
 	}
-	if purpose == runtimeRange && (!s.Current || !available(s.State)) {
-		return grid{}, last, ErrUnavailable
-	}
-	if s.dualTarget() {
-		return grid{}, last, ErrMode
-	}
-	// A range-only device can report null low and high targets while off.
-	// Require explicit single-target support before approving its descriptor.
-	var features uint64
-	if !s.present(attrFeatures) || json.Unmarshal(s.Attributes[attrFeatures], &features) != nil {
-		return grid{}, last, fmt.Errorf("%w: %s must be an unsigned integer", ErrMetadata, attrFeatures)
-	}
-	if features&featureTargetTemperature == 0 {
-		return grid{}, last, ErrMode
-	}
-	// The feature bit alone does not guarantee a mode the planner can use.
-	// Check the advertised modes even while off or previewing an outage.
-	var modes []string
-	if !s.present(attrModes) || json.Unmarshal(s.Attributes[attrModes], &modes) != nil || slices.Contains(modes, "") {
-		return grid{}, last, fmt.Errorf("%w: %s must be a list of nonempty strings", ErrMetadata, attrModes)
-	}
-	if !slices.ContainsFunc(modes, singleTargetMode) {
-		return grid{}, last, fmt.Errorf("%w: %s must include heat or cool", ErrMode, attrModes)
-	}
-	if singleTargetMode(s.State) && !slices.Contains(modes, s.State) {
-		return grid{}, last, fmt.Errorf("%w: %s does not include active mode %s", ErrMetadata, attrModes, s.State)
+	if err := s.checkSupport(purpose); err != nil {
+		return grid{}, last, err
 	}
 	hlo, hhi, step, err := s.hardware(override)
 	if err != nil {
@@ -216,34 +377,16 @@ func parseLimits(l device.Limits) (lo, hi, step *big.Rat, err error) {
 
 // hardware returns HA's limits and the grid step.
 func (s Snapshot) hardware(override *big.Rat) (lo, hi, step *big.Rat, err error) {
-	if s.Unit != device.Temperature.Unit().HA {
-		return nil, nil, nil, fmt.Errorf("%w: HA temperature unit is not %s", ErrMetadata, device.Temperature.Unit().HA)
-	}
-	if raw, present := s.Attributes["temperature_unit"]; present {
-		var unit string
-		if json.Unmarshal(raw, &unit) != nil || unit != s.Unit {
-			return nil, nil, nil, fmt.Errorf("%w: temperature_unit conflicts with HA", ErrMetadata)
-		}
+	if err := s.checkUnit(); err != nil {
+		return nil, nil, nil, err
 	}
 	lo, okLo := s.number(attrMinTemp)
 	hi, okHi := s.number(attrMaxTemp)
 	if !okLo || !okHi {
 		return nil, nil, nil, fmt.Errorf("%w: %s and %s must be numbers", ErrMetadata, attrMinTemp, attrMaxTemp)
 	}
-	step = override
-	if s.present(attrStep) {
-		ha, ok := s.number(attrStep)
-		switch {
-		case !ok || ha.Sign() <= 0:
-			return nil, nil, nil, fmt.Errorf("%w: %s must be a positive number", ErrMetadata, attrStep)
-		case override == nil:
-			step = ha
-		case !multiple(override, ha):
-			return nil, nil, nil, fmt.Errorf("%w: configured step must be a whole multiple of %s", ErrMetadata, attrStep)
-		}
-	}
-	if step == nil {
-		return nil, nil, nil, fmt.Errorf("%w: %s is missing and no device-verified step is configured", ErrMetadata, attrStep)
+	if step, err = s.hardwareStep(override); err != nil {
+		return nil, nil, nil, err
 	}
 	return lo, hi, step, nil
 }

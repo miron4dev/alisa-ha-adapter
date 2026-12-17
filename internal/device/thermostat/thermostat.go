@@ -25,6 +25,7 @@ const (
 	attrHigh     = "target_temp_high"
 	attrFeatures = "supported_features"
 	attrModes    = "hvac_modes"
+	attrUnit     = "temperature_unit"
 
 	// Home Assistant ClimateEntityFeature.TARGET_TEMPERATURE.
 	featureTargetTemperature = 1
@@ -110,6 +111,65 @@ func singleTargetMode(mode string) bool {
 	return mode == "heat" || mode == "cool"
 }
 
+// ControlAttribute reports whether planning or the limits layer reads the
+// named climate attribute. A change to any other attribute, such as a room
+// reading or hvac_action, cannot change a plan.
+func ControlAttribute(name string) bool {
+	switch name {
+	case attrTarget, attrMinTemp, attrMaxTemp, attrStep, attrLow, attrHigh, attrFeatures, attrModes, attrUnit:
+		return true
+	}
+	return false
+}
+
+// ValidateRequest checks that the raw JSON value is a finite number and the
+// optional relative flag is a boolean.
+func ValidateRequest(r Request) error {
+	_, _, err := r.parse()
+	return err
+}
+
+// CanonicalTarget returns the exact canonical decimal representation of
+// attributes.temperature when present and finite.
+func (s Snapshot) CanonicalTarget() (json.Number, bool) {
+	v, ok := s.number(attrTarget)
+	if !ok {
+		return "", false
+	}
+	return json.Number(decimal(v)), true
+}
+
+// ReportsTarget checks whether s explicitly reports an active single-target
+// setpoint exactly equal to target with no conflicting unit or dual-target
+// attributes.
+func (s Snapshot) ReportsTarget(target json.Number) bool {
+	if !singleTargetMode(s.State) || s.dualTarget() {
+		return false
+	}
+	if raw, present := s.Attributes[attrUnit]; present {
+		var unit string
+		if json.Unmarshal(raw, &unit) != nil || unit != device.Temperature.Unit().HA {
+			return false
+		}
+	}
+	got, ok := s.number(attrTarget)
+	want, valid := parse([]byte(target))
+	return ok && valid && got.Cmp(want) == 0
+}
+
+// TargetAllowed reports whether p.Target lies on the approved grid of a.
+func (p Plan) TargetAllowed(a Approval) bool {
+	if p.Target == "" || a == (Approval{}) {
+		return false
+	}
+	g, ok := parseRange(a.Range)
+	if !ok {
+		return false
+	}
+	target, valid := parsePlain(string(p.Target))
+	return valid && g.setpoint(target).Cmp(target) == 0
+}
+
 // Request is one range capability from a Yandex action. Value and Relative
 // keep their raw JSON so that wrong types map to INVALID_VALUE.
 type Request struct {
@@ -136,7 +196,9 @@ func (r Request) parse() (value *big.Rat, relative bool, err error) {
 
 // Plan carries the approval independently of the action outcome.
 type Plan struct {
-	// Approval is the result of Evaluate, including on rejected requests.
+	// Approval is the result of Evaluate for this one snapshot, including on
+	// rejected requests. It is not the approval to persist: that one comes
+	// from EvaluateLimits across every verified observation.
 	Approval Approval
 	// Target is the resulting temperature on the grid, or empty on error.
 	Target json.Number
@@ -164,9 +226,9 @@ type Write struct {
 //
 // A relative request adds the value to the confirmed target. The result is
 // clamped to the effective range, rounded to the nearest step from the
-// minimum with ties upward, and clamped again. For thermostats, persist
-// Plan.Approval even on error so a rejected request cannot lose a narrower
-// range. Only a successful plan can contain a write.
+// minimum with ties upward, and clamped again. Only a successful plan can
+// contain a write. Plan.Approval reflects this snapshot only; persist the
+// approval that EvaluateLimits maintains instead.
 func Prepare(d *device.Device, last Approval, s Snapshot, r Request) (Plan, error) {
 	_, limits, ok := d.Thermostat()
 	if !ok {

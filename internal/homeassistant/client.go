@@ -89,7 +89,13 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Client{origin, ha.Token, client, registry, new(stream)}, nil
+	thermostats := make(map[string]*thermostatState)
+	for _, d := range registry.Devices() {
+		if entity, limits, ok := d.Thermostat(); ok {
+			thermostats[entity] = newThermostatState(limits)
+		}
+	}
+	return &Client{origin, ha.Token, client, registry, &stream{thermostats: thermostats}}, nil
 }
 
 func statusError(method string, code int) error {
@@ -142,12 +148,29 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		if errors.Is(err, thermostat.ErrUnavailable) {
 			return thermostat.ErrUnavailable
 		}
+		if errors.Is(err, thermostat.ErrUnconfirmed) {
+			return thermostat.ErrUnconfirmed
+		}
+		if errors.Is(err, thermostat.ErrMetadata) {
+			return thermostat.ErrMetadata
+		}
+		if errors.Is(err, thermostat.ErrApproval) {
+			return thermostat.ErrApproval
+		}
 		if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
 			return ErrTLS
 		}
 		return ErrTransport
 	}
 	defer resp.Body.Close()
+	if guard != nil {
+		// Only explicit auth, permission or endpoint refusals prove HA
+		// rejected the call before applying it. Redirects and 5xx are uncertain.
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+			guard.rejected = true
+		}
+	}
 	if err := statusError(method, resp.StatusCode); err != nil {
 		return err
 	}

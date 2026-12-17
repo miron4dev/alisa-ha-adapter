@@ -65,7 +65,7 @@ Compare each thermostat's effective range and step with the configured bounds. T
 
 HA temperature bounds, steps, targets and incoming action values are limited to 64 bytes per JSON number before exact arithmetic. Step errors describe the failed rule without printing the supplied numbers.
 
-Save `Plan.Approval` from every thermostat call to `Prepare`, including rejected requests. A failed command can still reveal tighter limits. On success, the plan is either a no-op or one `climate.set_temperature` call with only `entity_id` and `temperature`. The planner performs no I/O. Run `go test -race ./internal/device/thermostat/...` for the acceptance examples and generated grid checks.
+`Plan.Approval` reflects only the snapshot passed to `Prepare`. The HA client keeps the approval to persist across every verified observation, including failed commands, which can still reveal tighter limits. Read it from `ActionResult.Approval` or `Client.ThermostatApproval`. On success, the plan is either a no-op or one `climate.set_temperature` call with only `entity_id` and `temperature`. The planner performs no I/O. Run `go test -race ./internal/device/thermostat/...` for the acceptance examples and generated grid checks.
 
 Run `go test -race ./internal/device/...` to compare both examples against the golden discovery fixtures in `internal/device/testdata`. After an intended descriptor change, regenerate them with `go test ./internal/device -run TestGoldenDiscovery -update` and review the diff against the [Yandex contracts](docs/specification.md#mapping).
 
@@ -77,7 +77,7 @@ Each HA REST request opens a fresh TLS connection. This adds a handshake per cal
 
 Start one `WithBudget` context per batch and pass it to every HA call, including readback. The deadline is the earlier of the caller's deadline and 1.5 seconds. A successful POST with no matching change still needs confirmation. Keep service results separate from the live snapshot.
 
-Pass the snapshot used for planning to `SetTemperature`. The client checks freshness before dialing and again at the first HTTP write after TLS setup. The first write and snapshot publication share a lock. A change to another entity leaves this observation valid. A replacement, removal or disconnect invalidates it, even if the thermostat later returns to the same target. A request already handed off may still complete.
+Send thermostat writes through `ExecuteThermostatAction`. It plans from the live snapshot, checks freshness before dialing and again at the first HTTP write after TLS setup, then confirms the target. The first write and snapshot publication share a lock. Room readings, `hvac_action` and changes to other entities leave the plan valid. A change to the state or to an attribute planning reads, a removal or a disconnect invalidates it, even if the thermostat later returns to the same target. A request already handed off may still complete.
 
 ## Home Assistant state stream
 

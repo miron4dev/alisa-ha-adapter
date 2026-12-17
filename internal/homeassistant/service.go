@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -18,13 +19,17 @@ import (
 // The caller must confirm the target separately and never treat this result
 // as an update to the live snapshot.
 type ServiceResult struct {
-	Changed *climate.Entity
+	Changed   *climate.Entity
+	handedOff bool
+	rejected  bool
 }
 
-// SetTemperature submits one planned write. Pass the snapshot used to plan
-// it so a disconnect or a newer entity observation invalidates the plan
-// before dispatch. It never retries or reads back.
-func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot) (ServiceResult, error) {
+// setTemperature submits one planned write. Pass the snapshot used to plan
+// it so a disconnect or a newer control-field observation invalidates the
+// plan before dispatch, and preWire to recheck thermostat state at the first
+// HTTP write. It never retries or reads back. Only ExecuteThermostatAction
+// calls it, so every write passes through confirmation and ambiguity tracking.
+func (c *Client) setTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, preWire func() error) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
 		return ServiceResult{}, ErrDenied
@@ -38,21 +43,22 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 	var changes []state
-	guard := &writeGuard{c, basis, write.EntityID}
+	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID, preWire: preWire}
 	if err := c.request(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes, guard); err != nil {
-		return ServiceResult{}, err
+		return ServiceResult{handedOff: guard.handedOff.Load(), rejected: guard.rejected}, err
 	}
 	if changes == nil {
-		return ServiceResult{}, ErrResponse
+		return ServiceResult{handedOff: true}, ErrResponse
 	}
 	var result ServiceResult
+	result.handedOff = true
 	for _, s := range changes {
 		if !s.valid() {
-			return ServiceResult{}, ErrResponse
+			return ServiceResult{handedOff: true}, ErrResponse
 		}
 		if s.EntityID == write.EntityID {
 			if result.Changed != nil {
-				return ServiceResult{}, ErrResponse
+				return ServiceResult{handedOff: true}, ErrResponse
 			}
 			e := s.entity()
 			result.Changed = &e
@@ -62,9 +68,12 @@ func (c *Client) SetTemperature(ctx context.Context, deviceID string, plan therm
 }
 
 type writeGuard struct {
-	client *Client
-	basis  Snapshot
-	entity string
+	client    *Client
+	basis     Snapshot
+	entity    string
+	preWire   func() error
+	handedOff atomic.Bool
+	rejected  bool
 }
 
 // Each POST uses a fresh connection. Wrap the verified TLS connection so
@@ -116,7 +125,17 @@ func (conn *serviceConn) Write(data []byte) (int, error) {
 	if !g.client.Current(g.basis, g.entity) {
 		return 0, thermostat.ErrUnavailable
 	}
-	// The transport owns the request once its first bytes are handed off.
+	if g.preWire != nil {
+		if err := g.preWire(); err != nil {
+			return 0, err
+		}
+	}
+	// Mark handoff before the final cancellation check so no bytes can reach
+	// HA while the caller still believes nothing was sent.
+	g.handedOff.Store(true)
+	if err := conn.ctx.Err(); err != nil {
+		return 0, err
+	}
 	conn.guard = nil
 	return conn.Conn.Write(data)
 }
