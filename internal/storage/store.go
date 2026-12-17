@@ -3,6 +3,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -18,12 +19,13 @@ import (
 )
 
 var (
-	ErrBusy      = errors.New("storage is locked by another writer")
-	ErrInvalid   = errors.New("storage missing, invalid, unclean or unwritable; check permissions and offline recovery procedure")
-	ErrData      = errors.New("invalid or oversized storage update")
-	errDirectory = errors.New("storage requires separate, writable, owner-only directories (0700)")
-	errCommit    = errors.New("storage commit failed; keep offline and check recovery procedure")
-	errClosed    = errors.New("storage closed")
+	ErrBusy       = errors.New("storage is locked by another writer")
+	ErrInvalid    = errors.New("storage missing, invalid, unclean or unwritable; check permissions and offline recovery procedure")
+	ErrData       = errors.New("invalid or oversized storage update")
+	errDirectory  = errors.New("storage requires separate, writable, owner-only directories (0700); check permissions and offline recovery procedure")
+	errCommit     = errors.New("storage commit failed; keep offline and follow offline recovery procedure")
+	errQuarantine = errors.New("storage commit failed and quarantine is unconfirmed; do not restart even if storage looks clean; perform offline recovery")
+	errClosed     = errors.New("storage closed")
 )
 
 const (
@@ -47,14 +49,23 @@ type record struct {
 	Marker         string `json:"marker"`
 }
 
-// Store serializes all access and holds both exclusive locks until Close.
+// Store serializes access to a running installation. Shutdown is the only
+// way to finish a run cleanly. Close alone leaves the running marker intact.
 type Store struct {
 	mu                  sync.Mutex
 	state, installation directory
 	current             record
-	failed              chan struct{}
-	err                 error
 	syncFile            func(*os.File) error
+	writeFinal          func(*os.File, []byte) (int, error)
+
+	// Admission must stay responsive even while a writer holds mu for I/O.
+	gate     sync.Mutex
+	stopping bool
+	work     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	failed   chan struct{}
+	err      error
 }
 
 // Init provisions a new, unlinked installation. It never repairs or resets one.
@@ -67,49 +78,37 @@ func Init(c *config.Config) error {
 	if !s.state.empty() || !s.installation.empty() {
 		return errors.New("init requires two empty storage directories")
 	}
-	v := Snapshot{Version: version, Revision: 1}
-	rand.Read(v.InstallationID[:])
 	s.current.Marker = "clean"
-	return s.commit(v, true)
+	return s.commit(fresh(), true)
 }
 
-// Open verifies a clean pair without changing either file.
+func fresh() Snapshot {
+	v := Snapshot{Version: version, Revision: 1}
+	rand.Read(v.InstallationID[:])
+	return v
+}
+
+// Open returns only after verifying a clean pair and durably marking it
+// running. No listener, HA connection or delivery may start before this.
 func Open(c *config.Config) (*Store, error) {
 	s, err := acquire(c)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = s.verify(); err != nil {
+	if err = s.start(); err != nil {
 		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-// Close releases both locks. It never writes a lifecycle marker.
-func (s *Store) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.err == errClosed {
-		return
-	}
-	s.err = errClosed
-	s.installation.close()
-	s.state.close()
-}
-
-// Failed closes on the first storage failure. A failed store cannot resume.
-func (s *Store) Failed() <-chan struct{} { return s.failed }
-
-func (s *Store) fail(err error) error {
-	s.err = err
-	close(s.failed)
-	return err
-}
-
 // Read returns an independent snapshot after verifying both files anew.
 // Use PendingNotifications for delivery, including retries.
 func (s *Store) Read() (Snapshot, error) {
+	if err := s.admit(); err != nil {
+		return Snapshot{}, err
+	}
+	defer s.work.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.verify()
@@ -121,6 +120,14 @@ func (s *Store) Read() (Snapshot, error) {
 // commit. A replacement needs a new generation and fresh credentials.
 // Enqueue work for a replacement link in a subsequent transaction.
 func (s *Store) Update(change func(*Data) error) error {
+	if err := s.admit(); err != nil {
+		return err
+	}
+	defer s.work.Done()
+	return s.update(change)
+}
+
+func (s *Store) update(change func(*Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, err := s.verify()
@@ -162,6 +169,10 @@ func (s *Store) Update(change func(*Data) error) error {
 // The caller must serialize this check and transport handoff with revocation.
 // Never reuse a previous result after waiting or scheduling a retry.
 func (s *Store) PendingNotifications(binding, generation Digest, registry *device.Registry) ([]Notification, error) {
+	if err := s.admit(); err != nil {
+		return nil, err
+	}
+	defer s.work.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, err := s.verify()
@@ -205,8 +216,8 @@ func canonical(data []byte, dst any) bool {
 }
 
 func (s *Store) verify() (Snapshot, error) {
-	if s.err != nil {
-		return Snapshot{}, s.err
+	if err := s.failure(); err != nil {
+		return Snapshot{}, err
 	}
 	raw, err := s.installation.read(maxRecordBytes)
 	if err != nil {
@@ -236,6 +247,9 @@ func (s *Store) verify() (Snapshot, error) {
 }
 
 func (s *Store) commit(v Snapshot, initial bool) error {
+	if err := s.failure(); err != nil {
+		return err
+	}
 	if v.Revision == math.MaxUint64 {
 		return s.fail(errCommit)
 	}

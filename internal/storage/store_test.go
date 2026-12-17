@@ -73,6 +73,7 @@ func TestInitAndUpdate(t *testing.T) {
 		t.Fatal("repeat init overwrote pair")
 	}
 	s := openStore(t, c)
+	old = pair(t, c)
 	initial := read(t, s)
 	if initial.Version != 1 || initial.Revision != 1 || initial.InstallationID == (Digest{}) || initial.Data.Grant != nil {
 		t.Fatal("invalid initial state")
@@ -95,7 +96,7 @@ func TestInitAndUpdate(t *testing.T) {
 	after := pair(t, c)
 	var r record
 	must(t, json.Unmarshal([]byte(after[1]), &r))
-	if r.Version != 1 || r.Marker != "clean" || r.InstallationID != initial.InstallationID || r.Revision != 2 || r.Digest != sha256.Sum256([]byte(after[0])) {
+	if r.Version != 1 || r.Marker != "running" || r.InstallationID != initial.InstallationID || r.Revision != 2 || r.Digest != sha256.Sum256([]byte(after[0])) {
 		t.Fatal("incorrect installation record")
 	}
 	saved := read(t, s)
@@ -104,7 +105,7 @@ func TestInitAndUpdate(t *testing.T) {
 	}
 	clear(retained.Approvals)
 	clear(saved.Data.Approvals)
-	s.Close()
+	must(t, s.Shutdown(t.Context()))
 	if _, err := s.Read(); err == nil {
 		t.Fatal("read after close")
 	}
@@ -200,7 +201,7 @@ func TestProcessLocks(t *testing.T) {
 	if before != pair(t, c) {
 		t.Fatal("competing writer changed store")
 	}
-	s.Close()
+	must(t, s.Shutdown(t.Context()))
 	openStore(t, c)
 }
 
@@ -242,7 +243,7 @@ func TestCommitFailure(t *testing.T) {
 			t.Fatal("retried commit")
 		}
 		s.Close()
-		if failAt == 2 || failAt == 3 {
+		for range 2 {
 			if _, err := Open(c); err == nil || pair(t, c) != after {
 				t.Fatal("accepted or modified interrupted pair")
 			}
@@ -300,14 +301,11 @@ func TestBoundedSections(t *testing.T) {
 	}
 }
 
-// Simulate the lifecycle owner's transition after a verified clean open.
 // Normal data commits must never reset a running marker.
 func TestCommitPreservesRunning(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	s.current.Marker = "running"
-	must(t, s.replace(s.installation, []byte(encode(t, s.current)), false))
 	must(t, s.Update(func(*Data) error { return nil }))
 	s.Close()
 	var r record
