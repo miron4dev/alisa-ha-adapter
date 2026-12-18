@@ -133,9 +133,9 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	logs.flush(drain, logged)
 	stopLogs()
 	if failure != nil {
-		// Stop admission and wait for active writers without publishing a
+		// Stop admission and wait up to the drain deadline without publishing a
 		// clean marker after a listener, monitor or storage failure.
-		a.store.Close()
+		_ = a.store.Abort(drain)
 		return errors.Join(failure, cause)
 	}
 	if err := a.store.Shutdown(drain); err != nil {

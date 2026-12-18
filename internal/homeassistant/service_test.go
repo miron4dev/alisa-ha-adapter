@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sync/atomic"
 	"testing"
 
@@ -58,23 +59,34 @@ func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
 				}
 				next = &liveSnapshot{Snapshot: *updated}
 			}
-			// Publish the invalidating update before setTemperature dispatches.
-			c.stream.publish(next)
-			_, err := c.setTemperature(t.Context(), "heater", plan, basis, nil)
+			// Pause after TLS setup, before net/http writes the request.
+			trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+				c.stream.publish(next)
+			}}
+			ctx := httptrace.WithClientTrace(t.Context(), trace)
+			_, err := c.setTemperature(ctx, "heater", plan, basis, nil)
 			if c.Current(basis, heater) || err != thermostat.ErrUnavailable || posts.Load() != 0 {
 				t.Fatalf("current=%v error=%v posts=%d", c.Current(basis, heater), err, posts.Load())
 			}
 		})
 	}
-	t.Run("preWire_rejects_dispatch", func(t *testing.T) {
+	t.Run("preWire_rejects_after_TLS", func(t *testing.T) {
 		var posts atomic.Int32
 		c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 			posts.Add(1)
 			io.WriteString(w, "[]")
 		})
 		plan, basis := planned(t, c)
-		_, err := c.setTemperature(t.Context(), "heater", plan, basis, func() error {
-			return thermostat.ErrMetadata
+		var reject atomic.Bool
+		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+			reject.Store(true)
+		}}
+		ctx := httptrace.WithClientTrace(t.Context(), trace)
+		_, err := c.setTemperature(ctx, "heater", plan, basis, func() error {
+			if reject.Load() {
+				return thermostat.ErrMetadata
+			}
+			return nil
 		})
 		if err != thermostat.ErrMetadata || posts.Load() != 0 {
 			t.Fatalf("error=%v posts=%d", err, posts.Load())

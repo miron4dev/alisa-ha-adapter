@@ -42,7 +42,7 @@ func (w *stalledLog) Write(p []byte) (int, error) {
 }
 
 func TestRun(t *testing.T) {
-	for _, scenario := range []string{"normal", "deadline", "listener_failure", "block_started", "block_stopping"} {
+	for _, scenario := range []string{"normal", "deadline", "listener_failure", "listener_failure_blocked_storage", "block_started", "block_stopping"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, c := newTestAdapter(t)
 			sim := simulator.New("fake", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +141,14 @@ func TestRun(t *testing.T) {
 				<-started
 				cancel()
 			case "listener_failure":
+				public.Close()
+			case "listener_failure_blocked_storage":
+				started, release := make(chan struct{}), make(chan struct{})
+				defer close(release)
+				go func() {
+					_ = a.store.Do(func(context.Context) error { close(started); <-release; return nil })
+				}()
+				<-started
 				public.Close()
 			}
 			select {

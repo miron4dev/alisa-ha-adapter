@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"strings"
 	"sync"
 	"time"
@@ -162,32 +161,31 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	if c.isRejected() {
 		return ErrUnauthorized
 	}
-	reqCtx := ctx
-	if method == http.MethodPost {
-		if guard == nil {
-			return ErrDenied
-		}
-		// Track when bytes begin leaving the socket without holding any lock
-		// across network I/O.
-		reqCtx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			WroteHeaders: func() { guard.handedOff.Store(true) },
-			WroteRequest: func(httptrace.WroteRequestInfo) { guard.handedOff.Store(true) },
-		})
+	if method == http.MethodPost && guard == nil {
+		return ErrDenied
 	}
-	req, err := http.NewRequestWithContext(reqCtx, method, c.origin+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.origin+path, body)
 	if err != nil {
 		return ErrConfig
 	}
 	req.Header.Set("Authorization", "Bearer "+string(c.token))
+	client := c.http
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 		// A service body must never be rewindable, even on a stale connection.
 		req.GetBody = nil
+		client = &http.Client{
+			Transport:     guard.transport(c.http.Transport.(*http.Transport), req),
+			CheckRedirect: c.http.CheckRedirect,
+		}
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, ErrUnauthorized) {
+			return ErrUnauthorized
 		}
 		if errors.Is(err, thermostat.ErrUnavailable) {
 			return thermostat.ErrUnavailable

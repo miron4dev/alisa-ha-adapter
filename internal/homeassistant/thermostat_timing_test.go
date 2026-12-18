@@ -3,6 +3,8 @@ package homeassistant_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptrace"
+	"sync"
 	"testing"
 	"time"
 
@@ -234,7 +236,7 @@ func TestThermostatWaitAfterReadbackMismatch(t *testing.T) {
 	})
 }
 
-// Control-field changes or ABA returns during G0 invalidate the plan before dispatch.
+// Control-field changes or ABA returns after TLS before first HTTP byte cancel the plan.
 func TestThermostatControlRevAndABABeforeWire(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -276,23 +278,19 @@ func TestThermostatControlRevAndABABeforeWire(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := startHarness(t, harnessOpts{})
-			// Enter ambiguity so the next valid action runs G0 before planning and dispatch.
-			h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusGatewayTimeout, ""))
-			expectOutcome(t, h.act(heaterID, absReq("20")), homeassistant.OutcomeUncertain, "INTERNAL_ERROR")
-			h.sim.ResetJournal()
-
-			heldG0 := h.sim.HoldNext(http.MethodGet, "/api/states/"+heaterEntity)
 			h.setPostConfirm(heaterEntity, "heat", 20.5, nil)
 
-			done := make(chan homeassistant.ActionResult, 1)
-			go func() { done <- h.act(heaterID, absReq("20.5")) }()
-			g0 := waitHeld(t, heldG0, "G0")
-			tc.mutate(h)
-			g0.Respond(simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(19))))
-
-			res := <-done
+			var once sync.Once
+			trace := &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) {
+					once.Do(func() { tc.mutate(h) })
+				},
+			}
+			ctx, cancel := homeassistant.WithBudget(httptrace.WithClientTrace(t.Context(), trace))
+			defer cancel()
+			res := h.actCtx(ctx, heaterID, absReq("20.5"))
 			if res.Outcome != homeassistant.OutcomeNotSent {
-				t.Fatalf("expected OutcomeNotSent after %s before dispatch, got Outcome=%v Code=%q", tc.name, res.Outcome, res.Code)
+				t.Fatalf("expected OutcomeNotSent after %s before wire, got Outcome=%v Code=%q", tc.name, res.Outcome, res.Code)
 			}
 			if len(h.sim.Posts()) != 0 {
 				t.Fatalf("stale plan reached HA after %s: posts=%d", tc.name, len(h.sim.Posts()))
@@ -301,7 +299,33 @@ func TestThermostatControlRevAndABABeforeWire(t *testing.T) {
 	}
 }
 
-// Unrelated entity updates and room-only measurements during G0 do not cancel a valid plan.
+// Canceling after net/http buffers headers (WroteHeaders) but before socket
+// flush must remain OutcomeNotSent and not mark the thermostat ambiguous.
+func TestThermostatCancelBeforeSocketFlushIsNotSent(t *testing.T) {
+	h := startHarness(t, harnessOpts{})
+	h.setPostConfirm(heaterEntity, "heat", 20.5, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() { cancel() },
+	}
+	res := h.actCtx(httptrace.WithClientTrace(ctx, trace), heaterID, absReq("20.5"))
+	expectOutcome(t, res, homeassistant.OutcomeNotSent, "DEVICE_UNREACHABLE")
+	if len(h.sim.Posts()) != 0 {
+		t.Fatalf("canceled request reached HA: posts=%d", len(h.sim.Posts()))
+	}
+
+	// Next action must not require a preliminary G0 read.
+	h.sim.ResetJournal()
+	h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
+	expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeDone, "")
+	if got := len(h.sim.Gets(heaterEntity)); got != 0 {
+		t.Fatalf("unsent cancel triggered unexpected ambiguity G0 reads=%d", got)
+	}
+}
+
+// Unrelated entity updates and room-only measurements after TLS before first HTTP byte do not cancel a valid plan.
 func TestThermostatRoomOnlyAndUnrelatedUpdatesAllowPlan(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -316,23 +340,20 @@ func TestThermostatRoomOnlyAndUnrelatedUpdatesAllowPlan(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := startHarness(t, harnessOpts{})
-			h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusGatewayTimeout, ""))
-			expectOutcome(t, h.act(heaterID, absReq("20")), homeassistant.OutcomeUncertain, "INTERNAL_ERROR")
-			h.sim.ResetJournal()
-
-			heldG0 := h.sim.HoldNext(http.MethodGet, "/api/states/"+heaterEntity)
 			h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
 
-			done := make(chan homeassistant.ActionResult, 1)
-			go func() { done <- h.act(heaterID, absReq("20.5")) }()
-			g0 := waitHeld(t, heldG0, "G0")
-			h.pushAndWait(tc.frame)
-			g0.Respond(simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(19))))
-
-			res := <-done
+			var once sync.Once
+			trace := &httptrace.ClientTrace{
+				GotConn: func(httptrace.GotConnInfo) {
+					once.Do(func() { h.pushAndWait(tc.frame) })
+				},
+			}
+			ctx, cancel := homeassistant.WithBudget(httptrace.WithClientTrace(t.Context(), trace))
+			defer cancel()
+			res := h.actCtx(ctx, heaterID, absReq("20.5"))
 			expectOutcome(t, res, homeassistant.OutcomeDone, "")
 			if len(h.sim.Posts()) != 1 {
-				t.Fatalf("expected 1 POST when %s changed during G0, got %d", tc.name, len(h.sim.Posts()))
+				t.Fatalf("expected 1 POST when %s changed before wire, got %d", tc.name, len(h.sim.Posts()))
 			}
 			assertPOST(t, h.sim.Posts()[0], heaterEntity, "20.5")
 		})
