@@ -129,6 +129,8 @@ func (m mock) runtime(action string) error {
 			return err
 		}
 		return program()
+	case "pairing":
+		return pairing(name)
 	case "public":
 		return publicProbe(name)
 	}
