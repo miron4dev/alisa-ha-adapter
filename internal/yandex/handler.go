@@ -1,5 +1,3 @@
-// Package yandex bounds public HTTPS traffic before handing it to OAuth
-// and device handlers. Local controls belong on a separate listener.
 package yandex
 
 import (

@@ -1,0 +1,71 @@
+# AGENTS.md
+
+Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
+
+## 1. Project Summary
+
+`alisa-ha-adapter` is a single-household Go adapter bridging **Yandex Smart Home (Alisa)** and a private **Home Assistant (HA)** instance. It runs as a single static Linux `amd64` binary in a hardened Docker container on a dedicated local Proxmox VM.
+
+- **Language & Toolchain:** Go exact-patch pinned in [go.mod](go.mod) (`go1.27.5`), enforced by [Makefile](Makefile), [Dockerfile](Dockerfile), and CI.
+- **Repository language:** All code, comments, diagnostics, docs, ADRs, commit messages, and PRs are in **English**. Never commit household data, real domains, tokens, or keys.
+
+## 2. Package Map & Implementation Status
+
+| Package | Responsibility | Status |
+| --- | --- | --- |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`) | Implemented |
+| `internal/config` | Strict YAML parsing, secret/TLS loading (`0600`/`0640` private checks), storage isolation | Implemented |
+| `internal/device` | Closed immutable device registry, Yandex discovery descriptors & 5,000-byte preflight | Implemented |
+| `internal/device/climate` | Pure room sensor mapping (`temperature`, `humidity`, `co2_level`), fallback priority & tracker | Implemented |
+| `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner, monotonic approval limits, preview | Implemented |
+| `internal/homeassistant` | Scoped HA HTTPS REST + `/api/websocket` compact stream + thermostat confirmation engine | Implemented |
+| `internal/storage` | Paired `state.json` + `installation.json` store, two-phase `"revoking"` marker, in-memory cache | Implemented |
+| `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes only; routes closed until OAuth) |
+| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz` (`os.Root`), graceful drain | Implemented |
+| `internal/oauth` / device handlers / callbacks | Pairing CLI (`link`/`revoke`), OAuth 2.0 PKCE, `/v1.0/user/*` handlers, Yandex Dialogs callbacks | **Pending (next milestone)** |
+| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (7 focused scenarios; 33 release families B01–B33 gated for v1) |
+
+## 3. Non-Negotiable Invariants
+
+Always verify changes against the authoritative specs and ADRs before editing:
+
+| Area | Invariant | Authoritative Source |
+| --- | --- | --- |
+| **Security & Trust Boundaries** | Closed entity/service allowlist; zero HTTP redirects (`http.ErrUseLastResponse`); separate HA CA pool vs public system roots; distinct credentials; zero secret/token/PII leaks in errors, logs, or health JSON; no test-only bypass routes | [docs/specification.md](docs/specification.md), [ADR-0001](docs/adr/0001-terminate-tls-in-adapter.md) |
+| **Thermostat Safety** | Exact decimal grid arithmetic; monotonic limit narrowing across restarts (never widened automatically); at most one `POST` per action (no blind retries); bounded `G0`/`G` readback within shared 1.5s budget; lock order `execLock -> stream.dispatch -> ts.mu` | [ADR-0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [docs/architecture.md](docs/architecture.md) |
+| **HA Transport** | `DisableKeepAlives: true` on HA REST calls (prevents stdlog idle leaks and silent confirming-GET retries on reset); recheck `(subGen, controlRev, preWire)` and mark `handedOff` inside `serviceConn.Write` after TLS negotiation while releasing `stream.dispatch.RLock()` before socket I/O; ignore unknown compact WS metadata keys | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md) |
+| **Storage Integrity** | Paired `state.json` + `installation.json` in separate `0700` dirs (`flock`); ordinary idle crashes restart cleanly from `"clean"`; interrupted revocations (`"revoking"`), torn commits, leftover `.tmp` files, and state-only rollbacks fail closed (`ErrInvalid`) until offline `recover` | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [docs/specification.md](docs/specification.md#installation-record-and-startup) |
+| **Public HTTP** | HTTP/1.1 over TLS 1.2+; 64 KiB max body; strict `encoding/json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` per-peer limits; sanitized panic recovery; HMAC-hashed `X-Request-Id` in logs | [docs/specification.md](docs/specification.md#resource-limits) |
+
+## 4. Verification Commands
+
+Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
+
+| Command | Purpose |
+| --- | --- |
+| `make check` | **Primary gate:** toolchain check, `go mod tidy -diff`, `go mod verify`, `gofmt`, `go vet`, **blocking `golangci-lint`**, `staticcheck`, `govulncheck`, `go test -race`, per-package coverage gates (`scripts/check-coverage.sh`), and `go build` |
+| `make lint` | Run `golangci-lint` v2 (`.golangci.yml`) across `./...` |
+| `make fuzz FUZZTIME=5s` | Run all 5 fuzz targets (`config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
+| `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
+| `make container-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
+| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls` | Run all 7 currently implemented isolated Docker Compose black-box scenarios |
+| `make integration-check` | Verify integration harness negative controls and cleanup (requires `ADAPTER_IMAGE_ID`) |
+| `go test ./internal/device -run TestGoldenDiscovery -update` | Regenerate discovery golden fixtures after intentional schema changes |
+| `make clean` | Remove build artifacts (`bin/`, `coverage.out`, legacy binary) |
+
+## 5. Coding & Testing Conventions
+
+- **Dependencies:** Keep external dependencies minimal (currently only `github.com/coder/websocket` and `go.yaml.in/yaml/v3`). Discuss before adding any new dependency.
+- **JSON:** Use `encoding/json/v2` with `RejectUnknownMembers(true)` for strict external or persisted JSON decoding; pass `Deterministic(true)` when hashing marshaled output.
+- **Errors & Contexts:** Never wrap untrusted transport/decoder errors that could carry URLs, headers, or bodies—map to sanitized sentinel errors. Always use `errors.Is`/`errors.As`. Never embed `context.Context` in structs; pass `ctx` explicitly to every I/O or store method.
+- **Redaction:** Every config/credential/client struct holding secrets must implement `String()`, `GoString()`, and `LogValue()` returning `"[redacted]"`, and `Secret` redacts `MarshalText`/`MarshalJSON`.
+- **Deterministic Tests:** Avoid `time.Sleep` synchronization in tests. Use `tests/simulator.Controlled` (`HoldNext`, `LiveSession.Push`) and deterministic channels. Test concurrency with `-race`.
+- **Coverage Floors:** `scripts/check-coverage.sh` enforces 90% on `config`/`climate`/`yandex`, 85% on `cmd`/`device`/`thermostat`/`homeassistant`/`storage`, and 80% default on all other packages.
+
+## 6. Pre-PR Checklist
+
+- [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
+- [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.
+- [ ] If touching container, storage, TLS, or runtime startup: `make container-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls`, and `make integration-check` pass.
+- [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
+- [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.

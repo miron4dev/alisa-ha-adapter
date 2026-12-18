@@ -1,4 +1,3 @@
-// Package homeassistant provides scoped access to the configured HA origin.
 package homeassistant
 
 import (

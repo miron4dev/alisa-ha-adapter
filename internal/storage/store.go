@@ -1,4 +1,3 @@
-// Package storage owns the adapter's paired state and installation record.
 package storage
 
 import (
