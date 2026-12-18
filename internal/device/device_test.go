@@ -515,6 +515,10 @@ func TestDiscoveryRanges(t *testing.T) {
 	if _, err := sensors.Discovery("id", func(string) (Range, bool) { return Range{}, false }); err != nil {
 		t.Error(err)
 	}
+	// Nil Ranges callback must return ErrNoDescriptor rather than panicking.
+	if _, err := r.Discovery("id", nil); !errors.Is(err, ErrNoDescriptor) {
+		t.Errorf("nil ranges: got %v, want ErrNoDescriptor", err)
+	}
 }
 
 func TestImmutable(t *testing.T) {

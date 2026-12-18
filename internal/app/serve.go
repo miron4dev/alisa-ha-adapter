@@ -40,7 +40,7 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	store, err := storage.Open(c)
 	if err != nil {
 		return err
@@ -48,7 +48,7 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	defer store.Close()
 	a := &adapter{reg: reg, ha: ha, store: store}
 	if err := a.restore(c); err != nil {
-		return err
+		return a.abandonStartup(err)
 	}
 
 	// No worker has been admitted yet. A bind error can finish an empty
@@ -57,10 +57,10 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	if err != nil {
 		return a.abandonStartup(err)
 	}
-	defer private.Close()
+	defer func() { _ = private.Close() }()
 	public, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.Listen)
 	if err != nil {
-		private.Close()
+		_ = private.Close()
 		return a.abandonStartup(errors.New("public HTTPS listener unavailable"))
 	}
 	return a.run(ctx, c, public, private, stdout, drainTimeout)
@@ -73,7 +73,7 @@ func (a *adapter) abandonStartup(cause error) error {
 }
 
 func (a *adapter) run(ctx context.Context, c *config.Config, public, private net.Listener, stdout io.Writer, timeout time.Duration) error {
-	logs := make(logQueue, 128)
+	logs := newLogQueue(128)
 	logCtx, stopLogs := context.WithCancel(context.Background())
 	defer stopLogs()
 	logged := make(chan struct{})
@@ -99,42 +99,45 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 
 	remaining := cap(done)
 	var failure error
+	var cause error
 	select {
 	case <-ctx.Done():
 	case <-a.store.Failed():
 		failure = errStopped
-	case <-done:
+	case err := <-done:
 		remaining--
 		failure = errStopped
+		cause = err
 	}
 	drain, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	stop()
 	go func() { done <- a.public.Shutdown(drain) }()
 	go func() { done <- control.Shutdown(drain) }()
-	a.log.Info("stopping", "terminal_failure", failure != nil)
+	a.log.Info("stopping", "terminal_failure", failure != nil, "fault", faultCode(cause))
 	for range remaining {
 		select {
 		case err := <-done:
 			if err != nil {
 				failure = errStopped
+				cause = errors.Join(cause, err)
 			}
 		case <-drain.Done():
+			logs.flush(drain, logged)
+			stopLogs()
 			// A timed-out shutdown closes admission permanently, even if a
 			// blocked writer finishes after the deadline.
-			_ = a.store.Shutdown(drain)
-			return errStopped
+			return errors.Join(errStopped, cause, a.store.Shutdown(drain))
 		}
-	}
-	if failure != nil {
-		// Stop admission and cancel any remaining store work without
-		// allowing a failed listener or monitor to publish a clean marker.
-		cancel()
-		_ = a.store.Shutdown(drain)
-		return failure
 	}
 	logs.flush(drain, logged)
 	stopLogs()
+	if failure != nil {
+		// Stop admission and wait for active writers without publishing a
+		// clean marker after a listener, monitor or storage failure.
+		a.store.Close()
+		return errors.Join(failure, cause)
+	}
 	if err := a.store.Shutdown(drain); err != nil {
 		return errors.Join(errStopped, err)
 	}

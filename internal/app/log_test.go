@@ -8,7 +8,7 @@ import (
 )
 
 func TestLogQueueCapacity(t *testing.T) {
-	q := make(logQueue, 1)
+	q := newLogQueue(1)
 	done := make(chan struct{})
 	go func() {
 		record := []byte("first")
@@ -28,6 +28,11 @@ func TestLogQueueCapacity(t *testing.T) {
 	flushed := make(chan struct{})
 	go q.run(ctx, &out, flushed)
 	q.flush(ctx, flushed)
+	// Late writes and repeated flushes after close must never panic.
+	if _, err := q.Write([]byte("late")); err != nil {
+		t.Fatalf("late write failed: %v", err)
+	}
+	q.flush(context.Background(), flushed)
 	select {
 	case <-flushed:
 		if out.String() != "first" {

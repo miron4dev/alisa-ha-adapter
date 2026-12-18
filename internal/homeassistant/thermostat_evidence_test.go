@@ -1,6 +1,7 @@
 package homeassistant_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptrace"
 	"testing"
@@ -48,8 +49,13 @@ func TestThermostatInterruptedCatchUp(t *testing.T) {
 			expectOutcome(t, h.act(heaterID, absReq("20")), homeassistant.OutcomeDone, "")
 			h.sim.ResetJournal()
 			if tc.beforeWire {
-				trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { h.pushTarget(tc.updates[0]) }}
-				ctx := httptrace.WithClientTrace(t.Context(), trace)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				trace := &httptrace.ClientTrace{GetConn: func(string) {
+					h.pushTarget(tc.updates[0])
+					cancel()
+				}}
+				ctx = httptrace.WithClientTrace(ctx, trace)
 				expectOutcome(t, h.actCtx(ctx, heaterID, absReq("21")), homeassistant.OutcomeNotSent, "DEVICE_UNREACHABLE")
 				if len(h.sim.Posts()) != 0 {
 					t.Fatal("stale plan was sent")

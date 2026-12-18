@@ -225,6 +225,16 @@ func TestHealthStatusFields(t *testing.T) {
 	if h.Linked {
 		t.Fatal("expired grant reported linked=true")
 	}
+
+	// unit_pending must not clobber a previously recorded LastFault.
+	a.status.Store(&observation{
+		generation: 0,
+		report:     report{Fault: "unit_pending", LastFault: "ha_timeout"},
+	})
+	h = a.health()
+	if h.LastFault != "ha_timeout" {
+		t.Fatalf("unit_pending clobbered LastFault: got %q, want ha_timeout", h.LastFault)
+	}
 }
 
 func TestServeStartupErrors(t *testing.T) {

@@ -77,21 +77,21 @@ func compact(data json.RawMessage, previous *climate.Entity) (*climate.Entity, e
 				return nil, entityEvent{}, ErrResponse
 			}
 			maps.Copy(next.Attributes, attrs)
-		case "c", "lc", "lu":
-			// HA context and timestamps aren't inputs to any mapping.
 		default:
-			return nil, entityEvent{}, ErrResponse
+			// Ignore HA metadata keys (e.g. c, lc, lu, lr and future fields)
+			// that are not inputs to any mapping so HA upgrades never break
+			// the live subscription.
 		}
 	}
 	for _, name := range removed {
-		if name == "" || attrs[name] != nil || next.Attributes[name] == nil {
+		if name == "" || attrs[name] != nil {
 			return nil, entityEvent{}, ErrResponse
 		}
 		delete(next.Attributes, name)
 	}
 
 	// Only attributes that planning reads advance the control revision, so
-	// room readings, hvac_action or a renamed entity leave a plan current (Q15).
+	// room readings, hvac_action or a renamed entity leave a plan current (ADR-0002).
 	ev := entityEvent{
 		controlChanged: previous == nil || stateUpdated || slices.ContainsFunc(removed, thermostat.ControlAttribute),
 		targetReported: previous == nil || attrs["temperature"] != nil || slices.Contains(removed, "temperature"),

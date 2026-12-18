@@ -3,6 +3,7 @@ package homeassistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
@@ -33,7 +34,7 @@ func (c *Client) TemperatureUnit(ctx context.Context) (string, error) {
 		} `json:"unit_system"`
 	}
 	err := c.request(ctx, http.MethodGet, "/api/config", nil, &cfg, nil)
-	if err == ErrMissing {
+	if errors.Is(err, ErrMissing) {
 		return "", ErrStatus // No entity was requested.
 	}
 	if err != nil {

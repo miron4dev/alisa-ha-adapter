@@ -105,6 +105,9 @@ type FloatParameters struct {
 func (d *Device) Descriptor(ranges Ranges) (Descriptor, error) {
 	out := Descriptor{ID: d.id, Name: d.name, Room: d.room, Type: d.typ, StatusInfo: StatusInfo{true}}
 	if d.typ == Thermostat {
+		if ranges == nil {
+			return Descriptor{}, ErrNoDescriptor
+		}
 		rg, ok := ranges(d.id)
 		if !ok {
 			return Descriptor{}, ErrNoDescriptor

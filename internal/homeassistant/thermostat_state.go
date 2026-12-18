@@ -32,16 +32,17 @@ const (
 )
 
 type activeWrite struct {
-	gen             int64
-	plan            thermostat.Plan
-	target          json.Number // canonical decimal target
-	mode            string      // active HVAC mode at planning ("heat" or "cool")
-	allowWS         bool        // false if WS match could be a delayed echo
-	hadRestAhead    bool
-	priorRestTarget json.Number
-	wsStatus        wsReport
-	wsRevoked       bool
-	notify          chan struct{}
+	gen                  int64
+	plan                 thermostat.Plan
+	target               json.Number // canonical decimal target
+	mode                 string      // active HVAC mode at planning ("heat" or "cool")
+	allowWS              bool        // false if WS match could be a delayed echo
+	startedWithRestAhead bool        // immutable record for ambiguity transition on finish
+	hadRestAhead         bool        // consumed once if the stream catches up with priorRestTarget
+	priorRestTarget      json.Number
+	wsStatus             wsReport
+	wsRevoked            bool
+	notify               chan struct{}
 }
 
 func (w *activeWrite) signal() {
@@ -136,21 +137,18 @@ func strictFullSnapshot(e *climate.Entity) thermostat.Snapshot {
 
 // mergePartialREST combines explicitly provided REST fields with omitted
 // optional metadata from the live compatible snapshot of the same subscription.
-// Explicit null or invalid REST fields always overwrite the live snapshot.
-// When keepRestTargetOnly is true, attributes.temperature is never inherited
-// from the live snapshot.
-func mergePartialREST(live, rest *climate.Entity, keepRestTargetOnly bool) thermostat.Snapshot {
+// Explicit null or invalid REST fields always overwrite the live snapshot, and
+// attributes.temperature is never inherited from the live snapshot.
+func mergePartialREST(live, rest *climate.Entity) thermostat.Snapshot {
 	attrs := make(map[string]json.RawMessage)
 	if live != nil {
 		maps.Copy(attrs, live.Attributes)
 	}
 	maps.Copy(attrs, rest.Attributes)
-	if keepRestTargetOnly {
-		if raw, ok := rest.Attributes["temperature"]; ok {
-			attrs["temperature"] = raw
-		} else {
-			delete(attrs, "temperature")
-		}
+	if raw, ok := rest.Attributes["temperature"]; ok {
+		attrs["temperature"] = raw
+	} else {
+		delete(attrs, "temperature")
 	}
 	return thermostat.Snapshot{
 		Current:    true,
@@ -266,16 +264,16 @@ func (ts *thermostatState) onPublish(entity string, next *liveSnapshot) {
 			view := celsiusSnapshot(e)
 			switch {
 			case e == nil || e.State != w.mode:
-				// A mode switch or removal excludes success for good (Q15).
+				// A mode switch or removal excludes success for good (ADR-0002).
 				w.wsStatus = wsConflicted
 				w.wsRevoked = true
 			case view.ReportsTarget(w.target):
-				// The latest ordered target on this subscription decides (Q04).
+				// The latest ordered target on this subscription decides (ADR-0002).
 				w.wsStatus = wsMatched
 			case w.wsStatus == wsNone && w.hadRestAhead && view.ReportsTarget(w.priorRestTarget):
-				// The stream catching up with the earlier REST-confirmed write
-				// before this write's own update is expected, not a conflict.
-				// finishWrite still enters target ambiguity (Q05).
+				// Forgive at most one catch-up echo from the earlier REST-confirmed
+				// write; finishWrite still enters target ambiguity (ADR-0002).
+				w.hadRestAhead = false
 			default:
 				w.wsStatus = wsConflicted
 			}
@@ -304,14 +302,15 @@ func (ts *thermostatState) beginWriteLocked(gen int64, plan thermostat.Plan, mod
 		allowWS = false
 	}
 	w := &activeWrite{
-		gen:             gen,
-		plan:            plan,
-		target:          plan.Target,
-		mode:            mode,
-		allowWS:         allowWS,
-		hadRestAhead:    ts.restAhead,
-		priorRestTarget: ts.restTarget,
-		notify:          make(chan struct{}, 1),
+		gen:                  gen,
+		plan:                 plan,
+		target:               plan.Target,
+		mode:                 mode,
+		allowWS:              allowWS,
+		startedWithRestAhead: ts.restAhead,
+		hadRestAhead:         ts.restAhead,
+		priorRestTarget:      ts.restTarget,
+		notify:               make(chan struct{}, 1),
 	}
 	ts.inFlight = w
 	return w
@@ -338,7 +337,7 @@ func (ts *thermostatState) finishWrite(w *activeWrite, outcome ActionOutcome, sr
 	// Any applied or uncertain target can be echoed later, even if the
 	// subscription only becomes ambiguous after this write.
 	ts.recordReplayLocked(w.target)
-	if outcome == OutcomeUncertain || w.hadRestAhead {
+	if outcome == OutcomeUncertain || w.startedWithRestAhead || w.wsStatus == wsConflicted || w.wsRevoked {
 		ts.targetAmbiguous = true
 	}
 	ts.restAhead = !ts.targetAmbiguous && src == confirmREST && w.wsStatus != wsMatched

@@ -36,6 +36,13 @@ func TestVersion(t *testing.T) {
 			t.Errorf("run(%q) = %d, stdout %q, stderr %q", arg, code, stdout.String(), stderr.String())
 		}
 	}
+	origVer, origCommit := version, commit
+	defer func() { version, commit = origVer, origCommit }()
+	version, commit = "1.0.0", "abcdef123456"
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"version"}, &stdout, &stderr); code != 0 || stdout.String() != "alisa-ha-adapter 1.0.0 (abcdef123456)\n" {
+		t.Errorf("ldflags version: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
 }
 
 func TestUsageErrors(t *testing.T) {

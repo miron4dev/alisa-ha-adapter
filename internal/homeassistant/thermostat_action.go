@@ -88,7 +88,7 @@ func (c *Client) VerifySubscriptionUnit(ctx context.Context, generation int64) (
 		} else {
 			ts.verifiedGen = generation
 			if e := live.entities[entity]; e != nil && !ts.corruptApproval {
-				ts.observeLimitsLocked(celsiusSnapshot(e))
+				_, _ = ts.observeLimitsLocked(celsiusSnapshot(e))
 			}
 		}
 		ts.mu.Unlock()
@@ -162,26 +162,34 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 		}
 	}
 	if plan.NoOp() {
-		// Recheck currency and eligibility before returning no-op DONE.
+		// Recheck currency, eligibility and approved limits atomically with
+		// snapshot publication before returning no-op DONE.
+		c.stream.dispatch.RLock()
 		ts.mu.Lock()
-		stillValid := c.Current(basis.Snapshot, entity) && !ts.eligibilityRevoked && !ts.gridBlocked && !ts.corruptApproval && ts.verifiedLocked(basis)
+		stillValid := c.Current(basis.Snapshot, entity) &&
+			!ts.eligibilityRevoked && !ts.gridBlocked && !ts.corruptApproval &&
+			ts.verifiedLocked(basis) && plan.TargetAllowed(ts.approved)
 		appr := ts.approved
 		ts.mu.Unlock()
+		c.stream.dispatch.RUnlock()
 		if !stillValid {
 			return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Approval: appr, Err: thermostat.ErrUnavailable}
 		}
 		return ActionResult{Outcome: OutcomeDone, Target: plan.Target, Approval: appr}
 	}
 
-	// 4. Register active write and submit single POST with pre-wire controlRev guard.
+	// 4. Register active write and submit single POST with pre-dispatch guard.
+	c.stream.dispatch.RLock()
 	ts.mu.Lock()
-	if !c.Current(basis.Snapshot, entity) || ts.eligibilityRevoked || ts.gridBlocked || ts.corruptApproval || !ts.verifiedLocked(basis) {
+	if !c.Current(basis.Snapshot, entity) || ts.eligibilityRevoked || ts.gridBlocked || ts.corruptApproval || !ts.verifiedLocked(basis) || !plan.TargetAllowed(ts.approved) {
 		appr := ts.approved
 		ts.mu.Unlock()
+		c.stream.dispatch.RUnlock()
 		return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Approval: appr, Err: thermostat.ErrUnavailable}
 	}
 	w := ts.beginWriteLocked(basis.generation, plan, mode)
 	ts.mu.Unlock()
+	c.stream.dispatch.RUnlock()
 
 	preWire := func() error {
 		ts.mu.Lock()
@@ -233,18 +241,22 @@ func (ts *thermostatState) verifiedLocked(basis thermostatBasis) bool {
 }
 
 func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, entity string, ts *thermostatState, req thermostat.Request) (thermostatBasis, thermostat.Plan, string, error) {
+	c.stream.dispatch.RLock()
 	live := c.live()
 	ts.mu.Lock()
 	if live == nil || live.generation == 0 || live.generation != ts.subGen {
 		ts.mu.Unlock()
+		c.stream.dispatch.RUnlock()
 		return thermostatBasis{}, thermostat.Plan{}, "", thermostat.ErrUnavailable
 	}
 	if ts.corruptApproval {
 		ts.mu.Unlock()
+		c.stream.dispatch.RUnlock()
 		return thermostatBasis{}, thermostat.Plan{}, "", thermostat.ErrApproval
 	}
 	if ts.verifiedGen != live.generation {
 		ts.mu.Unlock()
+		c.stream.dispatch.RUnlock()
 		return thermostatBasis{}, thermostat.Plan{}, "", thermostat.ErrMetadata
 	}
 	basis := thermostatBasis{live.Snapshot, ts.unitRev}
@@ -256,6 +268,7 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 	restAhead := ts.restAhead
 	restTarget := ts.restTarget
 	ts.mu.Unlock()
+	c.stream.dispatch.RUnlock()
 
 	if !needG0 {
 		if liveEntity == nil {
@@ -264,7 +277,8 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 		view := celsiusSnapshot(liveEntity)
 		view.Confirmed = true
 		if restAhead {
-			attrs := maps.Clone(liveEntity.Attributes)
+			attrs := make(map[string]json.RawMessage, len(liveEntity.Attributes)+1)
+			maps.Copy(attrs, liveEntity.Attributes)
 			attrs["temperature"] = []byte(restTarget)
 			view.Attributes = attrs
 		}
@@ -297,7 +311,7 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 	}
 
 	if err != nil {
-		if err == ErrMissing {
+		if errors.Is(err, ErrMissing) {
 			ts.eligibilityRevoked = true
 		}
 		return thermostatBasis{}, thermostat.Plan{}, "", err
@@ -305,7 +319,7 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 
 	// Retain valid Celsius bounds from pre-read first, even if stale or incompatible.
 	curLiveEntity := liveAfter.entities[entity]
-	boundsView := mergePartialREST(curLiveEntity, &readEntity, true)
+	boundsView := mergePartialREST(curLiveEntity, &readEntity)
 	blocked, _ := ts.observeLimitsLocked(boundsView)
 
 	// Reject stale pre-read if any control field changed on WS while it was in flight.
@@ -323,12 +337,12 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 	}
 
 	plan, prepErr := thermostat.Prepare(d, ts.approved, planView, req)
-	if blocked && (prepErr == nil || prepErr == thermostat.ErrUnconfirmed) {
+	if blocked && (prepErr == nil || errors.Is(prepErr, thermostat.ErrUnconfirmed)) {
 		prepErr = thermostat.ErrMetadata
 	}
 
 	if prepErr != nil {
-		if prepErr != thermostat.ErrUnconfirmed {
+		if !errors.Is(prepErr, thermostat.ErrUnconfirmed) {
 			ts.eligibilityRevoked = true
 		}
 		return thermostatBasis{}, thermostat.Plan{}, "", prepErr
@@ -347,77 +361,91 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 }
 
 // inspectRestEvidence applies bounds from a POST change or confirming GET and
-// verifies that no eligibility, mode, or grid contradiction occurred.
-func (c *Client) inspectRestEvidence(ts *thermostatState, basis thermostatBasis, liveEntity, restEntity *climate.Entity, plan thermostat.Plan, expectedMode string) error {
+// verifies that no eligibility, mode, or grid contradiction occurred. It also
+// reports whether the REST entity confirms plan.Target and whether the live
+// stream still allows REST confirmation without a concurrent WS conflict.
+func (c *Client) inspectRestEvidence(entity string, ts *thermostatState, basis thermostatBasis, restEntity *climate.Entity, plan thermostat.Plan, expectedMode string, w *activeWrite) (restMatched, wsMatchedNow bool, err error) {
 	c.stream.dispatch.RLock()
 	defer c.stream.dispatch.RUnlock()
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if live := c.live(); live == nil || live.generation != basis.generation || !ts.verifiedLocked(basis) {
-		return thermostat.ErrUnavailable
+	live := c.live()
+	if live == nil || live.generation != basis.generation || !ts.verifiedLocked(basis) {
+		return false, false, thermostat.ErrUnavailable
 	}
-	merged := mergePartialREST(liveEntity, restEntity, true)
+	liveEntity := live.entities[entity]
+	merged := mergePartialREST(liveEntity, restEntity)
 	blocked, supportErr := ts.observeLimitsLocked(merged)
 
 	if restEntity.State == "off" {
 		ts.eligibilityRevoked = true
-		return thermostat.ErrOff
+		return false, false, thermostat.ErrOff
 	}
 	if restEntity.State != expectedMode {
 		ts.eligibilityRevoked = true
 		if restEntity.State == "" || restEntity.State == "unavailable" || restEntity.State == "unknown" {
-			return thermostat.ErrUnavailable
+			return false, false, thermostat.ErrUnavailable
 		}
-		return thermostat.ErrMode
+		return false, false, thermostat.ErrMode
 	}
 	if supportErr != nil {
 		ts.eligibilityRevoked = true
-		return supportErr
+		return false, false, supportErr
 	}
 	if blocked {
 		ts.eligibilityRevoked = true
-		return thermostat.ErrMetadata
+		return false, false, thermostat.ErrMetadata
 	}
 	if !plan.TargetAllowed(ts.approved) {
 		// Ordinary valid narrowing that excludes this target blocks DONE
 		// without permanently revoking eligibility for narrower future targets.
-		return thermostat.ErrUnconfirmed
+		return false, false, thermostat.ErrUnconfirmed
 	}
-	return nil
+	if liveEntity == nil || w.wsRevoked || ts.eligibilityRevoked || ts.gridBlocked || w.wsStatus == wsConflicted {
+		return false, false, thermostat.ErrUnconfirmed
+	}
+	return merged.ReportsTarget(plan.Target), w.wsStatus == wsMatched && w.allowWS, nil
 }
 
 func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *climate.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
-	checkLive := func() (liveEntity *climate.Entity, ws wsReport, err error) {
+	checkLive := func() (ws wsReport, err error) {
+		c.stream.dispatch.RLock()
+		defer c.stream.dispatch.RUnlock()
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
 		live := c.live()
 		if live == nil || live.generation != basis.generation || !ts.verifiedLocked(basis) || live.entities[entity] == nil {
-			return nil, wsNone, thermostat.ErrUnavailable
+			return wsNone, thermostat.ErrUnavailable
 		}
 		if w.wsRevoked || ts.eligibilityRevoked || ts.gridBlocked || !plan.TargetAllowed(ts.approved) {
-			return live.entities[entity], w.wsStatus, thermostat.ErrUnconfirmed
+			return w.wsStatus, thermostat.ErrUnconfirmed
 		}
 		if w.wsStatus == wsConflicted {
-			return live.entities[entity], wsConflicted, thermostat.ErrUnconfirmed
+			return wsConflicted, thermostat.ErrUnconfirmed
 		}
-		return live.entities[entity], w.wsStatus, nil
+		return w.wsStatus, nil
 	}
 
-	liveEntity, ws, err := checkLive()
 	if changed != nil {
-		// Record bounds/contradictions from POST even if live stream already changed.
-		if evErr := c.inspectRestEvidence(ts, basis, liveEntity, changed, plan, expectedMode); evErr != nil {
+		// Record bounds/contradictions and evaluate confirmation atomically under lock.
+		restMatched, wsMatchedNow, evErr := c.inspectRestEvidence(entity, ts, basis, changed, plan, expectedMode, w)
+		if evErr != nil {
 			return OutcomeUncertain, confirmNone, evErr
 		}
-	}
-	if err != nil {
-		return OutcomeUncertain, confirmNone, err
-	}
-	if ws == wsMatched && w.allowWS {
-		return OutcomeDone, confirmStream, nil
-	}
-	if changed != nil && mergePartialREST(liveEntity, changed, true).ReportsTarget(plan.Target) {
-		return OutcomeDone, confirmREST, nil
+		if wsMatchedNow {
+			return OutcomeDone, confirmStream, nil
+		}
+		if restMatched {
+			return OutcomeDone, confirmREST, nil
+		}
+	} else {
+		ws, err := checkLive()
+		if err != nil {
+			return OutcomeUncertain, confirmNone, err
+		}
+		if ws == wsMatched && w.allowWS {
+			return OutcomeDone, confirmStream, nil
+		}
 	}
 
 	// Need one confirming GET within the remaining shared budget.
@@ -437,34 +465,48 @@ func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *
 		readDone <- readResult{entity: e, err: rerr}
 	}()
 
+	inspectUnwoundRead := func(r readResult) error {
+		switch {
+		case r.err == nil:
+			_, _, evErr := c.inspectRestEvidence(entity, ts, basis, &r.entity, plan, expectedMode, w)
+			return evErr
+		case errors.Is(r.err, ErrMissing):
+			c.stream.dispatch.RLock()
+			ts.mu.Lock()
+			if ts.verifiedLocked(basis) {
+				ts.eligibilityRevoked = true
+			}
+			ts.mu.Unlock()
+			c.stream.dispatch.RUnlock()
+			return r.err
+		default:
+			return nil
+		}
+	}
+
 	var gotRead *readResult
 	for gotRead == nil {
 		select {
 		case <-w.notify:
-			liveEntity, ws, err = checkLive()
+			ws, err := checkLive()
 			if err != nil {
 				cancelRead()
-				r := <-readDone
-				if r.err == nil {
-					_ = c.inspectRestEvidence(ts, basis, liveEntity, &r.entity, plan, expectedMode)
-				}
+				_ = inspectUnwoundRead(<-readDone)
 				return OutcomeUncertain, confirmNone, err
 			}
 			if ws == wsMatched && w.allowWS {
 				// Cancel stalled GET and join it so any already-received contradiction applies.
 				cancelRead()
-				r := <-readDone
-				if r.err == nil {
-					if evErr := c.inspectRestEvidence(ts, basis, liveEntity, &r.entity, plan, expectedMode); evErr != nil {
-						return OutcomeUncertain, confirmNone, evErr
+				if evErr := inspectUnwoundRead(<-readDone); evErr != nil {
+					return OutcomeUncertain, confirmNone, evErr
+				}
+				// Recheck live stream after joining GET in case a conflict arrived during unwind.
+				wsAfter, errAfter := checkLive()
+				if errAfter != nil || wsAfter != wsMatched {
+					if errAfter == nil {
+						errAfter = thermostat.ErrUnconfirmed
 					}
-				} else if r.err == ErrMissing {
-					ts.mu.Lock()
-					if ts.verifiedLocked(basis) {
-						ts.eligibilityRevoked = true
-					}
-					ts.mu.Unlock()
-					return OutcomeUncertain, confirmNone, r.err
+					return OutcomeUncertain, confirmNone, errAfter
 				}
 				return OutcomeDone, confirmStream, nil
 			}
@@ -472,51 +514,45 @@ func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *
 			gotRead = &r
 		case <-ctx.Done():
 			cancelRead()
-			r := <-readDone
-			if r.err == nil {
-				liveEntity, _, _ = checkLive()
-				_ = c.inspectRestEvidence(ts, basis, liveEntity, &r.entity, plan, expectedMode)
-			}
+			_ = inspectUnwoundRead(<-readDone)
 			return OutcomeUncertain, confirmNone, ctx.Err()
 		}
 	}
 
 	// Confirming GET completed.
-	liveEntity, ws, liveErr := checkLive()
 	if gotRead.err != nil {
-		if gotRead.err == ErrMissing {
+		if errors.Is(gotRead.err, ErrMissing) {
+			c.stream.dispatch.RLock()
 			ts.mu.Lock()
 			if ts.verifiedLocked(basis) {
 				ts.eligibilityRevoked = true
 			}
 			ts.mu.Unlock()
+			c.stream.dispatch.RUnlock()
 		}
 		return OutcomeUncertain, confirmNone, gotRead.err
 	}
-	if evErr := c.inspectRestEvidence(ts, basis, liveEntity, &gotRead.entity, plan, expectedMode); evErr != nil {
+	restMatched, wsMatchedNow, evErr := c.inspectRestEvidence(entity, ts, basis, &gotRead.entity, plan, expectedMode, w)
+	if evErr != nil {
 		return OutcomeUncertain, confirmNone, evErr
 	}
-	if liveErr != nil {
-		return OutcomeUncertain, confirmNone, liveErr
-	}
-	if ws == wsMatched && w.allowWS {
+	if wsMatchedNow {
 		return OutcomeDone, confirmStream, nil
 	}
-	mergedRead := mergePartialREST(liveEntity, &gotRead.entity, true)
-	if mergedRead.ReportsTarget(plan.Target) {
+	if restMatched {
 		return OutcomeDone, confirmREST, nil
 	}
 
 	// Confirming GET returned a valid differing target without forbidding the write.
 	// Wait for a qualifying WS event until the original deadline (no 2nd GET, no retry).
-	if _, hasNumeric := mergedRead.CanonicalTarget(); !hasNumeric {
+	if _, hasNumeric := mergePartialREST(nil, &gotRead.entity).CanonicalTarget(); !hasNumeric {
 		// GET omitted or returned non-numeric temperature -> unconfirmed.
 		return OutcomeUncertain, confirmNone, thermostat.ErrUnconfirmed
 	}
 	for {
 		select {
 		case <-w.notify:
-			_, ws, err = checkLive()
+			ws, err := checkLive()
 			if err != nil {
 				return OutcomeUncertain, confirmNone, err
 			}
@@ -533,19 +569,10 @@ func actionErrorCode(err error) string {
 	switch {
 	case err == nil:
 		return ""
-	case errors.Is(err, device.ErrNotFound):
-		return "DEVICE_NOT_FOUND"
-	case errors.Is(err, device.ErrInvalidAction), errors.Is(err, thermostat.ErrMode):
-		return "INVALID_ACTION"
-	case errors.Is(err, thermostat.ErrInvalidValue):
-		return "INVALID_VALUE"
-	case errors.Is(err, thermostat.ErrOff):
-		return "DEVICE_OFF"
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, ErrTransport), errors.Is(err, ErrMissing),
-		errors.Is(err, thermostat.ErrUnavailable), errors.Is(err, thermostat.ErrUnconfirmed):
+		errors.Is(err, ErrTransport), errors.Is(err, ErrMissing):
 		return "DEVICE_UNREACHABLE"
 	default:
-		return "INTERNAL_ERROR"
+		return thermostat.Code(err)
 	}
 }

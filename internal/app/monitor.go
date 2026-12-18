@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -35,7 +36,7 @@ func (a *adapter) verifyUnit(ctx context.Context, gen int64, results chan<- unit
 		case <-ctx.Done():
 			return
 		}
-		if err == nil || err == homeassistant.ErrUnauthorized || err == homeassistant.ErrForbidden {
+		if err == nil || errors.Is(err, homeassistant.ErrUnauthorized) || errors.Is(err, homeassistant.ErrForbidden) {
 			return
 		}
 		select {
@@ -62,7 +63,7 @@ func (a *adapter) monitor(parent context.Context) error {
 		})
 		// Explicit credential rejection has already been delivered as a
 		// fault. Stay live for the operator without retrying the bad token.
-		if err != homeassistant.ErrUnauthorized && ctx.Err() == nil {
+		if !errors.Is(err, homeassistant.ErrUnauthorized) && ctx.Err() == nil {
 			cancel()
 		}
 	})
@@ -116,14 +117,16 @@ func (a *adapter) publish(snap homeassistant.Snapshot, unit unitResult) {
 	}
 	next.LastFault, next.LastSuccess = previous.LastFault, previous.LastSuccess
 	next.Fault = unit.fault
-	if live := snap.Climate(unit.unit); live != nil {
-		next.Sources = a.sources(live)
-		for i, src := range next.Sources {
-			if src.Fault != "" && next.Fault == "" {
-				next.Fault = src.Fault
-			}
-			if i >= len(previous.Sources) || previous.Sources[i] != src {
-				a.log.Info("source_status", "device", src.Device, "property", src.Property, "role", src.Role, "selected", src.Selected, "fault", src.Fault)
+	if unit.fault != "unit_pending" {
+		if live := snap.Climate(unit.unit); live != nil {
+			next.Sources = a.sources(live)
+			for i, src := range next.Sources {
+				if src.Fault != "" && next.Fault == "" {
+					next.Fault = src.Fault
+				}
+				if i >= len(previous.Sources) || previous.Sources[i] != src {
+					a.log.Info("source_status", "device", src.Device, "property", src.Property, "role", src.Role, "selected", src.Selected, "fault", src.Fault)
+				}
 			}
 		}
 	}

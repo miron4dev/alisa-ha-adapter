@@ -76,7 +76,7 @@ func (a *adapter) health() report {
 		h.Backlog = len(v.Data.Notifications.Queue)
 	}
 	h.Ready = h.Connected && h.Snapshot && h.Fault == ""
-	if !h.Ready {
+	if !h.Ready && h.Fault != "" && h.Fault != "unit_pending" {
 		h.LastFault = h.Fault
 	}
 	return h

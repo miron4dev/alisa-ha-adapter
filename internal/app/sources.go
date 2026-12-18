@@ -13,47 +13,46 @@ import (
 // Report only local identifiers and fixed fault codes. Never serialize
 // upstream state, arbitrary attributes or error text into health or logs.
 func faultCode(err error) string {
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		return ""
-	case homeassistant.ErrUnauthorized:
+	case errors.Is(err, homeassistant.ErrUnauthorized):
 		return "ha_unauthorized"
-	case homeassistant.ErrForbidden:
+	case errors.Is(err, homeassistant.ErrForbidden):
 		return "ha_forbidden"
-	case homeassistant.ErrTLS:
+	case errors.Is(err, homeassistant.ErrTLS):
 		return "ha_tls"
-	case homeassistant.ErrSubscription:
+	case errors.Is(err, homeassistant.ErrSubscription):
 		return "ha_subscription"
-	case homeassistant.ErrHeartbeat:
+	case errors.Is(err, homeassistant.ErrHeartbeat):
 		return "ha_heartbeat"
-	case homeassistant.ErrRedirect:
+	case errors.Is(err, homeassistant.ErrRedirect):
 		return "ha_redirect"
-	case homeassistant.ErrResponse, homeassistant.ErrTooLarge:
+	case errors.Is(err, homeassistant.ErrResponse), errors.Is(err, homeassistant.ErrTooLarge):
 		return "ha_invalid_response"
-	case homeassistant.ErrMessageTimeout, context.DeadlineExceeded:
+	case errors.Is(err, homeassistant.ErrMessageTimeout), errors.Is(err, context.DeadlineExceeded):
 		return "ha_timeout"
-	case climate.ErrNoEntity:
+	case errors.Is(err, climate.ErrNoEntity):
 		return "missing_entity"
-	case climate.ErrNoValue:
+	case errors.Is(err, climate.ErrNoValue):
 		return "missing_value"
-	case climate.ErrUnavailable, thermostat.ErrUnavailable:
+	case errors.Is(err, climate.ErrUnavailable), errors.Is(err, thermostat.ErrUnavailable):
 		return "unavailable"
-	case climate.ErrUnit:
+	case errors.Is(err, climate.ErrUnit):
 		return "incompatible_unit"
-	case climate.ErrDeviceClass:
+	case errors.Is(err, climate.ErrDeviceClass):
 		return "incompatible_class"
-	case climate.ErrOutOfRange:
+	case errors.Is(err, climate.ErrOutOfRange):
 		return "out_of_range"
-	case climate.ErrNotNumeric, thermostat.ErrUnconfirmed:
+	case errors.Is(err, climate.ErrNotNumeric), errors.Is(err, thermostat.ErrUnconfirmed):
 		return "invalid_value"
-	}
-	if errors.Is(err, thermostat.ErrMode) {
+	case errors.Is(err, thermostat.ErrMode):
 		return "unsupported_mode"
-	}
-	if errors.Is(err, thermostat.ErrMetadata) {
+	case errors.Is(err, thermostat.ErrMetadata), errors.Is(err, thermostat.ErrApproval):
 		return "incompatible_metadata"
+	default:
+		return "ha_unavailable"
 	}
-	return "ha_unavailable"
 }
 
 func (a *adapter) sources(s *climate.Snapshot) []source {
@@ -63,9 +62,20 @@ func (a *adapter) sources(s *climate.Snapshot) []source {
 			fault := "missing_entity"
 			if e, present := s.Entities[id]; present {
 				view := thermostat.Snapshot{Current: true, State: e.State, Attributes: e.Attributes, Unit: s.TemperatureUnit}
-				_, err := thermostat.Preview(limits, view)
+				// Evaluate runtime availability and approved range first so an
+				// unavailable entity with empty attributes reports "unavailable"
+				// instead of "incompatible_metadata".
+				_, err := thermostat.Evaluate(limits, a.saved[d.ID()], view)
 				if err == nil {
-					_, err = thermostat.Evaluate(limits, a.saved[d.ID()], view)
+					switch e.State {
+					case "off":
+					case "heat", "cool":
+						if _, ok := view.CanonicalTarget(); !ok {
+							err = thermostat.ErrUnconfirmed
+						}
+					default:
+						err = thermostat.ErrMode
+					}
 				}
 				fault = faultCode(err)
 			}
