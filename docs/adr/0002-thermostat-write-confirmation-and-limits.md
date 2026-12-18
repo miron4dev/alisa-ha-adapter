@@ -38,7 +38,7 @@ Track per-thermostat runtime state as five independent, bounded orthogonal layer
 
 5. **Pre-wire control revision check**
    - Track a monotonic per-entity control revision (`controlRev`) incremented on changes to `state`, target, limits, step, features, modes, unit, entity removal, or subscription change — and unchanged when only room measurements (`current_temperature` or `current_humidity`) update.
-   - Check `(subGen, controlRev)` and current limits right before the first HTTP bytes leave the TLS socket, rejecting stale plans and ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
+   - Check `(subGen, controlRev)` and current limits under `stream.dispatch.RLock()` right before the first HTTP bytes leave the TLS socket (inside `serviceConn.Write`, releasing `stream.dispatch.RLock()` prior to socket I/O and recording handoff at that exact write boundary; see [ADR-0003](0003-storage-revoking-marker-and-ha-transport.md)), rejecting stale plans and ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
 
 6. **Query and callback visibility (provisional)**
    - Keep query and callbacks tied strictly to the live WebSocket snapshot. REST confirmations may act as the base for the next thermostat command, but do not overwrite the live WebSocket snapshot or invent synthetic state callbacks.

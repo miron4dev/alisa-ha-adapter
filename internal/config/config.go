@@ -1,4 +1,3 @@
-// Package config validates the adapter's local inputs without network or state access.
 package config
 
 import (

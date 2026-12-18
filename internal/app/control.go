@@ -1,6 +1,5 @@
 //go:build unix
 
-// Package app composes the running adapter and its private operator interface.
 package app
 
 import (

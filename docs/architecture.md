@@ -1,12 +1,12 @@
 # Architecture: Alisa Home Assistant Adapter
 
-This document explains how Yandex Smart Home, the HA Adapter, and Home Assistant (HA) talk to each other, the key nuances of webhooks, REST, and WebSockets, and every field involved in thermostat control.
+This document describes the package architecture, trust boundaries, runtime subsystems, Yandex/Home Assistant communication protocols, and complete thermostat control reference for `alisa-ha-adapter`.
 
 ---
 
 ## 1. High-Level System Overview
 
-The adapter runs as a single Go binary inside a private network that can reach Home Assistant while exposing only its public HTTPS routes to Yandex Smart Home and the linking browser.
+The adapter runs as a single static Go binary (`cmd/alisa-ha-adapter`) inside a hardened non-root container (`10001:10001`) on a private network that can reach Home Assistant while exposing only its public HTTPS routes to Yandex Smart Home and the linking browser.
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,50 @@ flowchart LR
     Adapter -->|"Async HTTPS Callbacks (REST)\nstate & discovery notifications"| Dialogs["Yandex Dialogs API"]
     Adapter -->|"Private HTTPS REST\n/api/config, /api/states, /api/services"| HA["Home Assistant"]
     HA -->|"Private WSS Stream\n/api/websocket (subscribe_entities)"| Adapter
+    Op["Operator CLI (health)"] -->|"Private Unix Socket\n/run/alisa-ha-adapter/control.sock"| Adapter
+    Adapter <-->|"Paired 0700 Storage\nstate.json + installation.json"| Disk["Local Volumes"]
 ```
+
+### Package Architecture & Dependency Graph
+
+Dependencies flow strictly downward from `cmd` and `internal/app` into pure domain packages (`internal/device/...`) and isolated I/O subsystems (`config`, `storage`, `homeassistant`, `yandex`):
+
+```mermaid
+flowchart TD
+    CMD["cmd/alisa-ha-adapter (CLI)"] --> APP["internal/app (Runtime & /healthz)"]
+    CMD --> CFG["internal/config (YAML, Secrets, TLS)"]
+    CMD --> DEV["internal/device (Registry & Discovery)"]
+    CMD --> HA["internal/homeassistant (REST, WS, Thermostat Engine)"]
+    CMD --> STO["internal/storage (Paired Store & Revoking Marker)"]
+    APP --> CFG
+    APP --> DEV
+    APP --> HA
+    APP --> STO
+    APP --> YDX["internal/yandex (Public HTTPS & Limits)"]
+    DEV --> CFG
+    CLIM["internal/device/climate (Pure Sensor Mapper)"] --> DEV
+    THERM["internal/device/thermostat (Pure Decimal Grid Planner)"] --> DEV
+    HA --> CFG
+    HA --> DEV
+    HA --> CLIM
+    HA --> THERM
+    STO --> CFG
+    STO --> DEV
+    STO --> THERM
+    YDX --> CFG
+```
+
+| Package | Responsibility | Key Design Choices |
+| --- | --- | --- |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`) | Sets `log.SetOutput(io.Discard)` at startup; embeds version/commit via ldflags + `debug.ReadBuildInfo()` |
+| `internal/config` | Offline validation of YAML, secrets, TLS chains, and storage isolation | Rejects YAML aliases/tags/nulls/duplicates; `O_RDONLY\|O_NONBLOCK` + `fstat` (no TOCTOU); enforces `0600`/`0640` on secrets & TLS key; clears secret byte buffers; rejects CA-issued leaf missing intermediate |
+| `internal/device` | Closed immutable device registry & Yandex discovery preflight | Pure (no I/O); validates `config.ValidEntityID`; enforces 301-device and 5,000-byte response limits; computes per-device binding fingerprints excluding `name`/`room` |
+| `internal/device/climate` | Pure room climate sensor mapper & change tracker | Independent per-property priority fallback; exact pre/post-rounding bounds; allows `climate.*` `unknown` HVAC mode when measured attributes are numeric |
+| `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner & monotonic limits | Intersects household + HA + persisted bounds; narrows immediately, never widens automatically; 64-byte numeric input cap |
+| `internal/homeassistant` | Scoped HA REST + `/api/websocket` stream + thermostat confirmation | `DisableKeepAlives: true` on REST (ADR-0003); pre-wire `serviceConn.Write` check after TLS handshake with `dispatch.RLock()` released before socket I/O; forward-compatible compact WS patches; permanent credential suspension on `401`/`auth_invalid` |
+| `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker (ADR-0003); in-memory verified snapshot cache; strict `encoding/json/v2` decoding + zero-buffer section sizing; explicit `ctx` on all methods |
+| `internal/yandex` | Public HTTPS/1.1 transport, request bounds, and TLS reloader | HTTP/1.1 over TLS 1.2+; 64 KiB body + strict `json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` rate/concurrency buckets; sanitized panic recovery (`public_panic`); HMAC-SHA-256 request IDs; 1-min TLS poll with retry |
+| `internal/app` | Composition root, HA monitor, private control socket, graceful drain | `os.Root`-anchored Unix socket (`control.sock`, `0600`); non-blocking 128-entry JSON log queue; 25s coordinated shutdown drain; mutex-protected approval persistence |
 
 ### Trust Boundaries and Credentials
 
@@ -83,7 +126,7 @@ The adapter combines a single live WebSocket stream with narrowly scoped REST ca
    - Connects once, completes `auth_required -> auth -> auth_ok`, and sends `subscribe_entities` with a non-empty deduplicated list of configured entities (an empty list in HA would subscribe to every entity in the house).
    - Waits for both `result: {success: true}` and the initial full `"a"` snapshot before marking the stream current.
    - Applies compact incremental events (`a` add, `c` change with `+` additions and `-` attribute removals, `r` remove) atomically before notifying observers.
-   - Runs periodic heartbeats. On disconnect, heartbeat timeout, or malformed frame, invalidates the current snapshot immediately and reconnects with exponential backoff (`1s` to `8s` with jitter).
+   - Runs periodic heartbeats. On disconnect, heartbeat timeout, or malformed frame, invalidates the current snapshot immediately and reconnects with exponential backoff (`1s` to `10s` with jitter).
    - **Generation isolation**: Each connection gets a new monotonic `subGen`. State is never merged across connections, and late REST responses from an old generation are discarded. There is no periodic REST polling fallback.
 
 2. **Scoped REST calls — validation, writes, and bounded readback only**:
@@ -139,7 +182,7 @@ A temperature number in HA is **not** a unique command ID. If command 1 (`20.5 �
 To handle all interleavings cleanly without a growing ledger and without trusting HA timestamps, the adapter separates thermostat state into five orthogonal layers:
 
 1. **Subscription generation (`subGen`)**: Resets per-subscription target ambiguity and eligibility flags when a fresh full WebSocket snapshot arrives after reconnect, while keeping persisted safety limits.
-2. **Monotonic control revision (`controlRev`)**: Incremented only when a field planning reads changes (`state`, target, bounds, step, features, modes, unit, dual-target fields, removal, or reconnect; see `thermostat.ControlAttribute`). Room measurements (`current_temperature`, `current_humidity`), `hvac_action` and every other attribute leave it unchanged. Checked right before the first HTTP bytes leave the TLS socket, catching ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
+2. **Monotonic control revision (`controlRev`)**: Incremented only when a field planning reads changes (`state`, target, bounds, step, features, modes, unit, dual-target fields, removal, or reconnect; see `thermostat.ControlAttribute`). Room measurements (`current_temperature`, `current_humidity`), `hvac_action` and every other attribute leave it unchanged. Checked under `stream.dispatch.RLock()` inside `serviceConn.Write` after TLS negotiation right before the first HTTP bytes enter the socket (releasing the lock prior to `Conn.Write` and recording `handedOff` at that exact boundary; see [ADR-0003](adr/0003-storage-revoking-marker-and-ha-transport.md)), catching ABA returns (`19 -> 22 -> 19` or `heat -> off -> heat`) while allowing harmless room-sensor updates.
 3. **Target certainty (`restAhead`, `targetAmbiguous`, bounded echo marker)**:
    - A single REST-confirmed write ahead of WebSocket sets `restAhead`. If the matching WS target arrives first, it syncs cleanly without ambiguity. The adapter processes these updates even when a later command is rejected or never sent.
    - An uncertain write, a second write before WS catches up, or an unexpected WS target while `restAhead` switches the thermostat to `targetAmbiguous` for the rest of that subscription.
@@ -197,7 +240,7 @@ Read from HA WebSocket (`subscribe_entities`) and scoped REST (`/api/states/{ent
 | `r` (top-level) | List of removed entity IDs (deletes the entity from the live snapshot and increments `controlRev`). |
 | `s` (inside entity) | Entity `state` string. |
 | `a` (inside entity) | Entity `attributes` map (merged on `+`, deleted by key on `-`). |
-| `c`, `lc`, `lu` | HA context and last-changed/last-updated timestamps. Accepted on the wire and intentionally ignored — confirmation and ordering never depend on HA timestamps. |
+| `c`, `lc`, `lu`, unknown metadata keys | HA context, timestamps, and future compact metadata keys (such as `lr`). Accepted on the wire and intentionally ignored — confirmation and ordering never depend on HA timestamps. |
 
 ---
 
