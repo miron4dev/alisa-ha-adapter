@@ -115,7 +115,11 @@ func TestHarness(t *testing.T) {
 			if err := p.startReady(ctx); err != nil {
 				return err
 			}
-			if err := p.finish(ctx, true); err != nil {
+			if err := p.finish(ctx, false); err != nil {
+				return err
+			}
+			// Simulate an interrupted revocation ("marker":"revoking").
+			if err := p.offline(ctx, nil, `sed 's/"marker":"clean"/"marker":"revoking"/' /installation/installation.json > /offline/revoking && cp /offline/revoking /installation/installation.json && chmod 0600 /installation/installation.json`); err != nil {
 				return err
 			}
 			if err := p.rejected(ctx); err != nil {
