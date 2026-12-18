@@ -51,14 +51,12 @@ func (a *adapter) health() report {
 		}
 	}
 	h.Live = true
-	h.Credential, h.NotifyCredential = "unknown", "unknown"
-	var authenticated bool
-	h.Connected, authenticated = a.ha.StreamStatus()
-	switch {
-	case h.Fault == "ha_unauthorized":
-		h.Credential = "rejected"
-	case authenticated:
-		h.Credential = "accepted"
+	h.NotifyCredential = "unknown"
+	h.Connected, h.Credential = a.ha.StreamStatus()
+	if h.Credential == "rejected" {
+		h.Fault = "ha_unauthorized"
+		h.Snapshot = false
+		h.Sources = nil
 	}
 	if !h.Snapshot && h.Fault == "" {
 		h.Fault = "snapshot_pending"

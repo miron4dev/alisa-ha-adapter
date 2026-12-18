@@ -69,8 +69,12 @@ func TestFaults(t *testing.T) {
 				io.WriteString(w, "private-upstream-marker")
 			})
 			checkBoth(t, c, tc.read, tc.write)
-			if calls.Load() != 2 {
-				t.Errorf("got %d requests", calls.Load())
+			want := int32(2)
+			if tc.code == http.StatusUnauthorized {
+				want = 1
+			} // GET permanently rejected this credential.
+			if calls.Load() != want {
+				t.Errorf("got %d requests, want %d", calls.Load(), want)
 			}
 		})
 	}

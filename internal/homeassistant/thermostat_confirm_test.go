@@ -526,7 +526,14 @@ func TestThermostatTransportAndFaults(t *testing.T) {
 			if len(h.sim.Posts()) != 1 || len(h.sim.Gets(heaterEntity)) != 0 {
 				t.Fatalf("code %d: posts=%d gets=%d", code, len(h.sim.Posts()), len(h.sim.Gets(heaterEntity)))
 			}
-			// Next command still works without G0 because POST was definitively rejected (Q10 A).
+			if code == http.StatusUnauthorized {
+				expectOutcome(t, h.act(heaterID, relReq("1")), homeassistant.OutcomeNotSent, "DEVICE_UNREACHABLE")
+				if len(h.sim.Posts()) != 1 || len(h.sim.Gets(heaterEntity)) != 0 {
+					t.Fatal("retried a rejected credential")
+				}
+				continue
+			}
+			// Permission or endpoint refusal leaves the authenticated base intact.
 			h.queuePostConfirm(heaterEntity, "heat", 20, nil)
 			res2 := h.act(heaterID, relReq("1"))
 			expectOutcome(t, res2, homeassistant.OutcomeDone, "")

@@ -96,7 +96,7 @@ func TestStreamRecovery(t *testing.T) {
 	defer cancel()
 	var updates []StreamUpdate
 	err := c.RunStream(ctx, func(u StreamUpdate) {
-		if connected, accepted := c.StreamStatus(); connected != (u.Fault == nil) || !accepted {
+		if connected, credential := c.StreamStatus(); connected != (u.Fault == nil) || credential != "accepted" {
 			t.Fatal("wrong connection or credential status")
 		}
 		updates = append(updates, u)

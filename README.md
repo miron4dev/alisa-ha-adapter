@@ -132,7 +132,7 @@ The observer receives complete events in order. Remap the listed devices from th
 
 The stream pings every five seconds and allows three seconds for a pong. A data message has its own three-second completion deadline starting with the first data frame. Pongs and continuation frames cannot extend that deadline. A quiet connection can remain healthy indefinitely. Transient failures trigger reconnects with jittered exponential delays of one to ten seconds. There is no REST polling fallback.
 
-An HTTP 401 during upgrade or an HA `auth_invalid` message stops automatic reconnects. `RunStream` reports `ErrUnauthorized` and refuses further attempts on the same client. Check the credential and [HA IP ban settings](https://www.home-assistant.io/integrations/http/#ip-filtering-and-banning) before restarting. Create a fresh client after replacing the credential or on an explicit operator restart.
+An HTTP 401 from HA REST or the WebSocket upgrade, or an HA `auth_invalid` message, stops the subscription and blocks further requests on both transports for that client. An HTTP 403 indicates a permission failure and leaves the credential eligible for reconnect. `RunStream` reports `ErrUnauthorized` and refuses further attempts on the same client. Check the credential and [HA IP ban settings](https://www.home-assistant.io/integrations/http/#ip-filtering-and-banning) before restarting. Create a fresh client after replacing the credential or on an explicit operator restart.
 
 Run `go test -race ./internal/homeassistant/...` for the synthetic REST and WebSocket tests. Run `go test -race ./cmd/...` for read-only CLI validation of both example files against synthetic HTTPS fixtures.
 

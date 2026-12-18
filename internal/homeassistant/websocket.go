@@ -129,6 +129,9 @@ func (c *Client) subscribe(ctx context.Context, conn *websocket.Conn, id int64) 
 			return nil, ErrResponse
 		}
 		if expected == "auth_required" {
+			if c.credential.Err() != nil {
+				return nil, ErrUnauthorized
+			}
 			auth := map[string]string{"type": "auth", "access_token": string(c.token)}
 			if wsjson.Write(ctx, conn, auth) != nil {
 				return nil, ErrTransport
