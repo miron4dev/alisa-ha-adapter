@@ -231,9 +231,19 @@ func run(action string) error {
 			if public.host == ha {
 				err = simulate(public, m)
 			}
-		case "verify":
+		case "verify", "silent":
 			err = m.verifyJournal()
 			if err == nil && public.host == ha {
+				if action == "silent" {
+					resp, e := controlClient.Get("http://control/silent")
+					if e != nil {
+						return e
+					}
+					resp.Body.Close()
+					if resp.StatusCode != http.StatusNoContent {
+						return errAssertion
+					}
+				}
 				records, e := journal()
 				if e != nil || len(records) != 0 {
 					return errAssertion
@@ -253,7 +263,9 @@ func run(action string) error {
 				return errAssertion
 			}
 		default:
-			return errAssertion
+			if public.host == ha {
+				err = m.runtime(action)
+			}
 		}
 		if err != nil {
 			return err

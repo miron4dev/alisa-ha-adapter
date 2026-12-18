@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -91,8 +92,48 @@ func TestHarness(t *testing.T) {
 			t.Fatal("expected six distinct roots")
 		}
 	})
+	t.Run("inverted subscription", func(t *testing.T) {
+		exercise(t, func(ctx context.Context, p *project) error {
+			if err := p.init(ctx); err != nil {
+				return err
+			}
+			if err := p.startReady(ctx); err != nil {
+				return err
+			}
+			if _, err := p.stop(ctx, false); err != nil {
+				return err
+			}
+			// Deliberately demand the studio filter (one extra entity).
+			return p.runner(ctx, "end-studio")
+		}, "end-studio-subscription failed")
+	})
+	t.Run("inverted lifecycle", func(t *testing.T) {
+		exercise(t, func(ctx context.Context, p *project) error {
+			if err := p.init(ctx); err != nil {
+				return err
+			}
+			if err := p.startReady(ctx); err != nil {
+				return err
+			}
+			if err := p.finish(ctx, true); err != nil {
+				return err
+			}
+			if err := p.rejected(ctx); err != nil {
+				return err
+			}
+			// Invert the CLI exit assertion on the next unclean start.
+			if err := p.configCLI(ctx, "serve", "adapter", 0); err != nil {
+				var exit *exec.ExitError
+				if errors.As(err, &exit) && exit.ExitCode() == 1 {
+					p.stage = "unclean-start"
+				}
+				return err
+			}
+			return nil
+		}, "unclean-start failed")
+	})
 	t.Run("failed assertion", func(t *testing.T) {
-		exercise(t, func(context.Context, *project) error { return errors.New("private diagnostic") }, "scenario failed")
+		exercise(t, func(context.Context, *project) error { return errors.New("mir38-private diagnostic") }, "scenario failed")
 	})
 	t.Run("unreachable dependency", func(t *testing.T) {
 		exercise(t, func(ctx context.Context, p *project) error {
@@ -118,4 +159,21 @@ func TestHarness(t *testing.T) {
 			return err
 		}, "scenario failed")
 	})
+}
+
+func TestBootstrapRegistration(t *testing.T) {
+	if _, err := selectScenarios("bootstrap,subscription,recovery,tls,storage", scenarios); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRedaction(t *testing.T) {
+	for _, s := range []string{"Bearer mir38-ha_token-private", "-----BEGIN PRIVATE KEY-----", "https://ha.test/?code=mir38-code"} {
+		if safeOutput(s) {
+			t.Fatal("secret passed redaction check")
+		}
+	}
+	if !safeOutput("HA authentication failed") {
+		t.Fatal("safe diagnostic rejected")
+	}
 }

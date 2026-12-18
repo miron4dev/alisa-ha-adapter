@@ -7,6 +7,7 @@ networks:
 
 volumes:
   tools:
+  offline:
   config:
   secrets:
   tls:
@@ -60,11 +61,10 @@ services:
       - config:/etc/alisa-ha-adapter:ro
       - secrets:/run/secrets:ro
       - tls:/run/tls:ro
-      - state:/var/lib/alisa-ha-adapter
+      - state:/var/lib/alisa-ha-adapter:${TEST_STATE_MODE:-rw}
       - installation:/var/lib/alisa-ha-installation
     dns: [127.0.0.1]
-    logging: !override
-      driver: none
+    command: [serve, --config, "/etc/alisa-ha-adapter/${TEST_CONFIG:-adapter}.yaml"]
     environment:
       SSL_CERT_FILE: /run/tls/dialogs-ca.pem
 
@@ -79,6 +79,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=4m
     volumes:
       - tools:/tools
+      - offline:/offline
       - config:/config
       - secrets:/secrets
       - tls:/tls
@@ -120,7 +121,7 @@ services:
     networks:
       backend:
       default:
-        aliases: [ha.test]
+        aliases: [ha.test, wrong.test]
 
   dialogs:
     <<: *mock
