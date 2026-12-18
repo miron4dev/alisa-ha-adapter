@@ -42,7 +42,7 @@ func (w *stalledLog) Write(p []byte) (int, error) {
 }
 
 func TestRun(t *testing.T) {
-	for _, scenario := range []string{"normal", "deadline", "listener_failure", "listener_failure_blocked_storage", "block_started", "block_stopping"} {
+	for _, scenario := range []string{"normal", "deadline", "listener_failure", "control_failure", "listener_failure_blocked_storage", "block_started", "block_stopping"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, c := newTestAdapter(t)
 			sim := simulator.New("fake", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +66,8 @@ func TestRun(t *testing.T) {
 			}
 			c.TLS.Certificate = ha.TLS.Certificates[0]
 			c.TLS.Certificate.Leaf = ha.Certificate()
-			var out io.Writer = io.Discard
+			var logs bytes.Buffer
+			var out io.Writer = &logs
 			message, stall := strings.CutPrefix(scenario, "block_")
 			w := &stalledLog{message, make(chan struct{}), make(chan struct{})}
 			if stall {
@@ -107,6 +108,7 @@ func TestRun(t *testing.T) {
 				t.Fatalf("health did not converge: %s", buf.String())
 			}
 			wait(true)
+			var wantFault string
 			switch scenario {
 			case "normal":
 				close(drop)
@@ -141,7 +143,11 @@ func TestRun(t *testing.T) {
 				<-started
 				cancel()
 			case "listener_failure":
+				wantFault = "public_listener_failed"
 				public.Close()
+			case "control_failure":
+				wantFault = "control_listener_failed"
+				private.Close()
 			case "listener_failure_blocked_storage":
 				started, release := make(chan struct{}), make(chan struct{})
 				defer close(release)
@@ -155,6 +161,15 @@ func TestRun(t *testing.T) {
 			case err := <-done:
 				if (err == nil) != (scenario == "normal" || stall) {
 					t.Fatalf("shutdown: %v", err)
+				}
+				if wantFault != "" {
+					if err.Error() != errStopped.Error()+"\n"+wantFault {
+						t.Errorf("unexpected CLI diagnostic: %v", err)
+					}
+					if !strings.Contains(logs.String(), `"msg":"stopping","terminal_failure":true,"fault":"`+wantFault+`"`) ||
+						strings.Contains(logs.String(), public.Addr().String()) || strings.Contains(logs.String(), private.Addr().String()) {
+						t.Errorf("incorrect or unsafe listener log: %s", logs.String())
+					}
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("shutdown exceeded deadline")
