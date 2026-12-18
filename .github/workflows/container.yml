@@ -12,7 +12,7 @@ jobs:
   smoke:
     name: Container smoke test
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,10 +23,10 @@ jobs:
           cache: false
       - id: container
         run: make container-check
-      - name: Run focused integration smoke on the tested image
+      - name: Run focused Compose scenarios on the tested image
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
-        run: make integration SCENARIOS=smoke,simulator
+        run: make integration SCENARIOS=smoke,simulator,bootstrap,subscription,recovery,tls,storage
       - name: Check isolation and failure handling
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}

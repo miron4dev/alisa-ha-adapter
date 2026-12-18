@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
@@ -49,7 +50,44 @@ func serveSimulator() error {
 		return err
 	}
 	defer control.Close()
+	// Synchronize updates with external health observations, without
+	// sleeps between compact events or any adapter-side test hooks.
+	live := make(chan simulator.Frame)
+	reset := func(script []simulator.Session) {
+		for i := range script {
+			script[i].Live = live
+		}
+		s.Reset(script)
+	}
+	if _, err := os.Stat("/control/restarted"); err == nil {
+		reset([]simulator.Session{{Frames: []simulator.Frame{buildSnapshot("household", true)}}})
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	// Include even failed TLS handshakes in offline-start assertions.
+	var connections atomic.Uint64
 	admin := http.NewServeMux()
+	admin.HandleFunc("GET /silent", func(w http.ResponseWriter, r *http.Request) {
+		if connections.Load() != 0 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	admin.HandleFunc("POST /frame", func(w http.ResponseWriter, r *http.Request) {
+		var frame simulator.Frame
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&frame) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		select {
+		case live <- frame:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusConflict)
+		}
+	})
 	admin.HandleFunc("POST /acknowledge-probe", func(w http.ResponseWriter, r *http.Request) {
 		if !s.AcknowledgeProbe() {
 			w.WriteHeader(http.StatusConflict)
@@ -63,7 +101,8 @@ func serveSimulator() error {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		s.Reset(script)
+		reset(script)
+		connections.Store(0)
 		w.WriteHeader(http.StatusNoContent)
 	})
 	admin.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +114,11 @@ func serveSimulator() error {
 	})
 	private := http.Server{Handler: admin, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second}
 	public := http.Server{
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections.Add(1)
+			}
+		},
 		Addr: ":443", Handler: s, ErrorLog: log.New(io.Discard, "", 0),
 		ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second,
 	}

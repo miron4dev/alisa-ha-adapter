@@ -32,8 +32,13 @@ func smoke(ctx context.Context, p *project) error {
 }
 
 var scenarios = map[string]scenario{
-	"smoke":     smoke,
-	"simulator": func(ctx context.Context, p *project) error { return p.runner(ctx, "simulate") },
+	"bootstrap":    bootstrap,
+	"storage":      storage,
+	"subscription": subscription,
+	"recovery":     recovery,
+	"tls":          rotation,
+	"smoke":        smoke,
+	"simulator":    func(ctx context.Context, p *project) error { return p.runner(ctx, "simulate") },
 }
 
 func selectScenarios(names string, registered map[string]scenario) ([]string, error) {

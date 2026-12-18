@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,8 @@ func docker(ctx context.Context, timeout time.Duration, env []string, input []by
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = env
 	if input != nil {
@@ -49,6 +52,12 @@ func docker(ctx context.Context, timeout time.Duration, env []string, input []by
 	output, err := cmd.Output()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
+	}
+	if !safeOutput(string(output)) || !safeOutput(stderr.String()) {
+		return "", errors.New("unsafe output")
+	}
+	if args[0] == "compose" && slices.Contains(args, "run") && slices.Contains(args, "adapter") {
+		output = append(output, stderr.Bytes()...)
 	}
 	return string(output), err
 }
@@ -81,15 +90,17 @@ func imageID(ctx context.Context) (string, error) {
 }
 
 type project struct {
-	name  string
-	env   []string
-	stage string
+	name     string
+	env      []string
+	stage    string
+	id       string
+	recovery time.Duration
 }
 
 func newProject(digest string) *project {
 	var env []string
 	for _, v := range os.Environ() {
-		if !strings.HasPrefix(v, "COMPOSE_") {
+		if !strings.HasPrefix(v, "COMPOSE_") && !strings.HasPrefix(v, "TEST_CONFIG=") && !strings.HasPrefix(v, "TEST_STATE_MODE=") {
 			env = append(env, v)
 		}
 	}
@@ -104,7 +115,7 @@ func (p *project) compose(ctx context.Context, timeout time.Duration, input []by
 
 func (p *project) runner(ctx context.Context, action string) error {
 	p.stage = action
-	_, err := p.compose(ctx, time.Minute, nil, "run", "--rm", "-T", "--no-deps", "runner", action)
+	_, err := p.compose(ctx, 90*time.Second, nil, "run", "--rm", "-T", "--no-deps", "runner", action)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		reason := map[int]string{
@@ -135,19 +146,27 @@ func (p *project) start(ctx context.Context, binary []byte) error {
 }
 
 func (p *project) cli(ctx context.Context, wantCode int, want string, args ...string) error {
-	p.stage = "cli"
+	return p.command(ctx, nil, wantCode, []string{want}, args...)
+}
+
+func (p *project) command(ctx context.Context, input []byte, wantCode int, wants []string, args ...string) error {
+	p.stage = "cli-" + args[0]
 	cmd := append([]string{"run", "--rm", "-T", "--no-deps", "adapter"}, args...)
-	output, err := p.compose(ctx, 20*time.Second, nil, cmd...)
+	output, err := p.compose(ctx, 20*time.Second, input, cmd...)
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == wantCode {
-		output += string(exit.Stderr)
-	} else if err != nil {
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != wantCode) {
 		return err
-	} else if wantCode != 0 {
+	}
+	if err == nil && wantCode != 0 {
 		return errors.New("unexpected CLI success")
 	}
-	if !strings.Contains(output, want) {
-		return errors.New("unexpected CLI output")
+	if args[0] == "serve" && strings.Contains(output, `"msg":"started"`) {
+		return errMismatch
+	}
+	for _, want := range wants {
+		if !strings.Contains(output, want) {
+			return errors.New("unexpected CLI output")
+		}
 	}
 	return nil
 }
@@ -217,6 +236,14 @@ func (p *project) report(ctx context.Context, out io.Writer, name string, binary
 	} else if err != nil {
 		status = p.stage + " failed"
 	}
-	fmt.Fprintf(out, "%s %s %.2fs\n", name, status, time.Since(start).Seconds())
+	if p.recovery > 0 {
+		fmt.Fprintf(out, "HA recovery %.2fs\n", p.recovery.Seconds())
+	}
+	line := fmt.Sprintf("%s %s %.2fs\n", name, status, time.Since(start).Seconds())
+	if !safeOutput(line) {
+		fmt.Fprintln(out, "unsafe report suppressed")
+		return false
+	}
+	fmt.Fprint(out, line)
 	return err == nil
 }

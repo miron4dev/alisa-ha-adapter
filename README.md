@@ -181,7 +181,7 @@ By default this builds the production image once and prints its ID. To reuse a l
 
 ```sh
 export ADAPTER_IMAGE_ID="$image"
-make integration SCENARIOS=smoke,simulator
+make integration SCENARIOS=bootstrap,subscription,recovery,tls,storage
 make integration-check
 ```
 
@@ -191,6 +191,20 @@ Docker can download pinned helper images before the tests start. Each scenario g
 
 Run `make integration SCENARIOS=simulator` to exercise the [HA simulator](tests/simulator) with a synthetic client. The client authenticates at `wss://ha.test/api/websocket`, subscribes to one entity, receives a snapshot and deletions, then reconnects after an interrupted update. It verifies the changed snapshot and a delayed REST failure at the same origin. The runner checks the exact subscription and the WireMock request count, method, path, headers and body.
 
+The following focused scenarios exercise the production binary before account linking. CI runs them on the same image as the smoke test. For a repeatability check, run the focused command twice with the same `ADAPTER_IMAGE_ID`.
+
+| Scenario | External checks |
+| --- | --- |
+| `bootstrap` | Load both examples with a test HA origin and CA. Check invalid configurations, conflicting writers, shared readers, live diagnostics, fallback selection and unchanged storage. Rejected starts must leave the HA connection counter and all request journals empty. |
+| `subscription` | Reject credentials over REST, upgrade and WebSocket authentication. Recover from HA unavailability, subscription refusal, missing or mismatched acknowledgments, missing snapshots, wrong event IDs and malformed patches. Verify exact filters and primary, fallback and target selection through compact changes. |
+| `recovery` | Interrupt a partial frame, withhold pongs and stop the simulator. Change the snapshot while offline. The same adapter must select the fallback and recover the primary within 30 seconds, measured from the simulator start command. |
+| `tls` | Reject wrong-host and untrusted HA certificates. Probe private routes on public HTTPS. Check that bad replacements retain the serving pair, then verify a valid replacement with fresh handshakes. Allow three one-minute production reload cycles. |
+| `storage` | Check empty, missing, corrupt, read-only, locked and rolled-back storage. Compare the running marker and state digest after SIGKILL. Repeat rejected starts, cancel recovery, then confirm offline recovery and unlinked readiness. |
+
+Every serving run checks the container user, privileges, mounts and read-only root. The harness scans CLI output, private health and container logs for synthetic secret markers and private keys. Reports contain only the image ID, fixed scenario and stage names, outcomes and timings. Raw logs and journals stay in the disposable project or in memory.
+
+These checks observe selection and availability through private health. Authenticated suites must still check exact values in queries, target writes, stale relative actions, linked grant preservation and rejection, relinking and callback ordering. The focused names leave those release requirements open.
+
 To script a scenario, pass one `simulator.Session` per connection to [`program`](tests/integration/runner/simulator.go). Use `Frame.Event` for compact payloads or `Frame.Raw` for malformed messages. An empty frame list withholds the snapshot. Use `journal()` to verify the observed filters before calling `program()` to close active connections and clear the script and journal. Verify and reset WireMock separately. The [self-test](tests/integration/runner/selftest.go) shows both steps.
 
 The [stream fixtures](tests/simulator/stream.go) are shared with the Go client tests. For B19, use `program(simulator.Session{Frames: simulator.EntityChanges(zone)})` to send partial changes, deletions, removals and a new entity. Set `OmitResult` or `ResultID` to test a missing or mismatched acknowledgment. For B20, `program(simulator.Recovery(zone)...)` interrupts an update, returns HTTP 503 on the next upgrade and restores a changed target. Set `StallHeartbeat` on a session to withhold pongs or `Stall` on a frame to withhold the final fragment while answering pings.
@@ -199,9 +213,9 @@ The WebSocket journal flags query strings and credential headers without storing
 
 Only the runner and simulator share the control socket during tests. HA WireMock uses a separate internal network and certificate. Select the trusted test root with `newMock(host, trust)`. The adapter receives the HA root through its configuration and trusts the Dialogs root separately. No journals are exported.
 
-`make integration-check` requires a prebuilt image. It repeats the smoke and injects failures to check cleanup and output redaction. Reports include the image ID, outcomes and elapsed times. Docker removes test containers, volumes and networks after each scenario. Ordinary `make check` runs the registration and input tests without starting Docker.
+`make integration-check` requires a prebuilt image. It repeats the smoke and injects failures to check cleanup and output redaction. Two negative controls deliberately expect a different subscription and a successful start after SIGKILL. Each must fail at the intended assertion and leave no project resources. Reports include the image ID, outcomes and elapsed times. Docker removes test containers, volumes and networks after each scenario. Ordinary `make check` runs the registration and input tests without starting Docker.
 
-**Release gate** — `make integration` requires all [33 acceptance families](docs/acceptance.md#black-box-scenarios). It fails before starting Docker while any family is missing. Register completed families in [integration_test.go](tests/integration/integration_test.go). Use `SCENARIOS` with comma-separated registered names for focused runs. The focused scenarios are `smoke` and `simulator`.
+**Release gate** — `make integration` requires all [33 acceptance families](docs/acceptance.md#black-box-scenarios). It fails before starting Docker while any family is missing. Register completed families in [integration_test.go](tests/integration/integration_test.go). Use `SCENARIOS` with comma-separated registered names for focused runs.
 
 ### Directory ownership on the Linux VM
 

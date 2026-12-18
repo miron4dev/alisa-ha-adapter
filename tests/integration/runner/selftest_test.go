@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
@@ -39,5 +40,23 @@ func TestIsolationProbeCredentials(t *testing.T) {
 	}
 	if err := client.admin("GET", "requests", "", nil); err != errAssertion {
 		t.Fatal("admin client must reject non-backend destinations")
+	}
+}
+
+func TestSubscriptionJournal(t *testing.T) {
+	valid := simulator.Record{At: time.Now(), ID: 1, Authorized: true, Entities: []string{zone, wall}}
+	if !subscriptionOK(valid, filters["studio"]) {
+		t.Fatal("valid filter rejected")
+	}
+	for _, ids := range [][]string{nil, {zone}, {zone, zone}, {zone, wall, "sensor.unrelated"}} {
+		r := valid
+		r.Entities = ids
+		if subscriptionOK(r, filters["studio"]) {
+			t.Fatal("invalid subscription accepted")
+		}
+	}
+	valid.Unexpected = true
+	if subscriptionOK(valid, filters["studio"]) {
+		t.Fatal("unexpected upgrade accepted")
 	}
 }

@@ -32,6 +32,14 @@ func issue(name, host string) error {
 		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
+	if name == "expired" {
+		leaf.NotBefore = now.Add(-2 * time.Hour)
+		leaf.NotAfter = now.Add(-time.Hour)
+	}
+	if name == "rotated" {
+		leaf.SerialNumber = big.NewInt(3)
+		leaf.NotAfter = now.Add(12 * time.Hour)
+	}
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
@@ -57,6 +65,12 @@ func issue(name, host string) error {
 	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 	if err := os.WriteFile("/roots/"+name+".pem", root, 0600); err != nil {
 		return err
+	}
+	if name == "rotated" || name == "expired" {
+		if err := os.WriteFile("/offline/"+name+".key", key, 0600); err != nil {
+			return err
+		}
+		return os.WriteFile("/offline/"+name+".pem", chain, 0600)
 	}
 	if name == "adapter" {
 		if err := os.WriteFile("/tls/privkey.pem", key, 0600); err != nil {
@@ -88,13 +102,13 @@ func issue(name, host string) error {
 }
 
 func fixtures() error {
-	for name, host := range map[string]string{"adapter": "adapter", "ha": ha, "ha-rest": "ha-rest", "dialogs": dialogs} {
+	for name, host := range map[string]string{"adapter": "adapter", "expired": "adapter", "rotated": "adapter", "ha": ha, "ha-rest": "ha-rest", "dialogs": dialogs} {
 		if err := issue(name, host); err != nil {
 			return err
 		}
 	}
 	for _, name := range []string{"ha_token", "notify_token", "oauth_client_secret"} {
-		value := []byte(rand.Text())
+		value := []byte("mir38-" + name + "-" + rand.Text())
 		if name == "ha_token" {
 			if err := os.WriteFile("/roots/ha_token", value, 0600); err != nil {
 				return err
@@ -107,7 +121,7 @@ func fixtures() error {
 	if err := os.WriteFile("/config/adapter.yaml", config, 0600); err != nil {
 		return err
 	}
-	for _, dir := range []string{"/config", "/secrets", "/tls", "/roots", "/state", "/installation", "/ha", "/ha-rest", "/control", "/dialogs"} {
+	for _, dir := range []string{"/offline", "/config", "/secrets", "/tls", "/roots", "/state", "/installation", "/ha", "/ha-rest", "/control", "/dialogs"} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}
