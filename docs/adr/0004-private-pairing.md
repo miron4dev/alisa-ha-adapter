@@ -8,7 +8,11 @@ The linking browser needs public HTTPS access. Only the local operator can start
 
 ## Decision
 
-Use the existing private Unix socket for `link`. Keep the challenge, failure counter, fresh generation and up to eight browser transactions together in the serving process. Bind the process to the installation, HA origin, skill and OAuth client verified at startup. The browser supplies the challenge on a POST with a matching cookie and CSRF token. Count wrong codes across all valid transactions. Invalid bindings cannot spend the household’s attempts.
+Require a successful terminal ioctl on stdout before `link` can contact the private Unix socket. This prevents accidental redirection to a file or pipe from exposing a challenge or replacing an existing window. An operator or wrapper controlling a pseudo-terminal can still capture its output.
+
+Keep the challenge, failure counter, fresh generation and up to eight browser transactions together in the serving process. Bind the process to the installation, HA origin, skill and OAuth client verified at startup. The browser supplies the challenge on a POST with a matching cookie and CSRF token. Count wrong codes across all valid transactions. Invalid bindings cannot spend the household’s attempts.
+
+Limit each peer to two outstanding transactions. This leaves room for a second browser behind the same NAT while reserving six slots for other peers. Use the same socket-derived IPv4 `/32` or IPv6 `/64` as the public rate limits. A valid GET with a matching cookie can replace its transaction even at capacity. Rotate the cookie and CSRF token together, check the destination peer’s capacity before moving a slot and preserve the original deadline and failure count.
 
 Serialize all transitions under one mutex. Check the deadline under that lock even if timer cleanup runs late. Successful approval discards all forms and replaces the window with one 60-second authorization. A new `link` supersedes either state. Discard both on shutdown. The adapter records the route, status and timing in logs. Pairing credentials and query strings stay out of logs and persistent storage.
 
