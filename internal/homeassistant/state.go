@@ -49,11 +49,26 @@ func (c *Client) TemperatureUnit(ctx context.Context) (string, error) {
 // Read fetches one configured entity for validation or targeted readback.
 // A successful read says nothing about stream freshness or compatibility.
 func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {
+	ctx, cancel := WithBudget(ctx)
+	defer cancel()
+	e, err := c.readState(ctx, id)
+	if err != nil {
+		return climate.Entity{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return climate.Entity{}, err
+	}
+	return e, nil
+}
+
+// readState preserves fully validated evidence for a confirming GET even
+// when a WebSocket match cancels its child context. The action owns the budget.
+func (c *Client) readState(ctx context.Context, id string) (climate.Entity, error) {
 	if len(c.registry.Dependents(id)) == 0 {
 		return climate.Entity{}, ErrDenied
 	}
 	var s state
-	if err := c.request(ctx, http.MethodGet, "/api/states/"+id, nil, &s, nil); err != nil {
+	if err := c.requestJSON(ctx, http.MethodGet, "/api/states/"+id, nil, &s, nil); err != nil {
 		return climate.Entity{}, err
 	}
 	if !s.valid() || s.EntityID != id {

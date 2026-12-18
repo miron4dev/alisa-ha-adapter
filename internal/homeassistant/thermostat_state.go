@@ -272,7 +272,7 @@ func (ts *thermostatState) onPublish(entity string, next *liveSnapshot) {
 				w.wsStatus = wsMatched
 			case w.wsStatus == wsNone && w.hadRestAhead && view.ReportsTarget(w.priorRestTarget):
 				// Forgive at most one catch-up echo from the earlier REST-confirmed
-				// write; finishWrite still enters target ambiguity (ADR-0002).
+				// write; finishWriteLocked still enters target ambiguity (ADR-0002).
 				w.hadRestAhead = false
 			default:
 				w.wsStatus = wsConflicted
@@ -316,14 +316,12 @@ func (ts *thermostatState) beginWriteLocked(gen int64, plan thermostat.Plan, mod
 	return w
 }
 
-func (ts *thermostatState) finishWrite(w *activeWrite, outcome ActionOutcome, src confirmSource) thermostat.Approval {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+func (ts *thermostatState) finishWriteLocked(w *activeWrite, outcome ActionOutcome, src confirmSource) {
 	if ts.inFlight == w {
 		ts.inFlight = nil
 	}
 	if ts.subGen != w.gen {
-		return ts.approved
+		return
 	}
 	if outcome == OutcomeNotSent || outcome == OutcomeRejected {
 		// With no uncertain write to reconcile, the next request can use
@@ -331,7 +329,7 @@ func (ts *thermostatState) finishWrite(w *activeWrite, outcome ActionOutcome, sr
 		if !ts.targetAmbiguous {
 			ts.eligibilityRevoked = false
 		}
-		return ts.approved
+		return
 	}
 
 	// Any applied or uncertain target can be echoed later, even if the
@@ -345,5 +343,4 @@ func (ts *thermostatState) finishWrite(w *activeWrite, outcome ActionOutcome, sr
 	if ts.restAhead {
 		ts.restTarget = w.target
 	}
-	return ts.approved
 }

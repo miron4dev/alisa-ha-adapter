@@ -208,26 +208,43 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 
 	postRes, postErr := c.setTemperature(ctx, deviceID, plan, basis.Snapshot, preWire)
 	if postErr != nil {
+		outcome := OutcomeUncertain
 		switch {
 		case !postRes.handedOff:
-			appr := ts.finishWrite(w, OutcomeNotSent, confirmNone)
-			return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(postErr), Approval: appr, Err: postErr}
+			outcome = OutcomeNotSent
 		case postRes.rejected:
-			appr := ts.finishWrite(w, OutcomeRejected, confirmNone)
-			return ActionResult{Outcome: OutcomeRejected, Code: "INTERNAL_ERROR", Approval: appr, Err: postErr}
-		default:
-			appr := ts.finishWrite(w, OutcomeUncertain, confirmNone)
-			return ActionResult{Outcome: OutcomeUncertain, Code: actionErrorCode(postErr), Approval: appr, Err: postErr}
+			outcome = OutcomeRejected
 		}
+		return c.finishThermostatWrite(ctx, entity, ts, basis, w, outcome, confirmNone, postErr)
 	}
 
 	// 5. Confirm via POST evidence, WS event, or at most one bounded GET.
 	outcome, src, confirmErr := c.confirmThermostatWrite(ctx, entity, ts, basis, plan, mode, postRes.Changed, w)
-	appr := ts.finishWrite(w, outcome, src)
+	return c.finishThermostatWrite(ctx, entity, ts, basis, w, outcome, src, confirmErr)
+}
+
+// Confirmation is provisional until the write is retired. Order the final
+// decision, approval and ambiguity transition together with stream publication.
+func (c *Client) finishThermostatWrite(ctx context.Context, entity string, ts *thermostatState, basis thermostatBasis, w *activeWrite, outcome ActionOutcome, src confirmSource, err error) ActionResult {
+	c.stream.dispatch.RLock()
+	defer c.stream.dispatch.RUnlock()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	if outcome == OutcomeDone {
-		return ActionResult{Outcome: OutcomeDone, Target: plan.Target, Approval: appr}
+		err = c.validateWriteLocked(entity, ts, basis, w)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			outcome, src = OutcomeUncertain, confirmNone
+		}
 	}
-	return ActionResult{Outcome: outcome, Code: actionErrorCode(confirmErr), Approval: appr, Err: confirmErr}
+	ts.finishWriteLocked(w, outcome, src)
+	result := ActionResult{Outcome: outcome, Approval: ts.approved, Err: err, Code: actionErrorCode(err)}
+	if outcome == OutcomeDone {
+		result.Target = w.target
+	}
+	return result
 }
 
 // A unit change invalidates a plan independently of WebSocket updates.
@@ -407,23 +424,27 @@ func (c *Client) inspectRestEvidence(entity string, ts *thermostatState, basis t
 	return merged.ReportsTarget(plan.Target), w.wsStatus == wsMatched && w.allowWS, nil
 }
 
+// Caller holds dispatch and ts.mu. A matching report can advance the control
+// revision, so validate the active write against the current subscription.
+func (c *Client) validateWriteLocked(entity string, ts *thermostatState, basis thermostatBasis, w *activeWrite) error {
+	live := c.live()
+	if live == nil || live.generation != basis.generation || !ts.verifiedLocked(basis) || live.entities[entity] == nil {
+		return thermostat.ErrUnavailable
+	}
+	if ts.inFlight != w || w.wsRevoked || w.wsStatus == wsConflicted || ts.eligibilityRevoked ||
+		ts.corruptApproval || ts.gridBlocked || !w.plan.TargetAllowed(ts.approved) {
+		return thermostat.ErrUnconfirmed
+	}
+	return nil
+}
+
 func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *climate.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
 	checkLive := func() (ws wsReport, err error) {
 		c.stream.dispatch.RLock()
 		defer c.stream.dispatch.RUnlock()
 		ts.mu.Lock()
 		defer ts.mu.Unlock()
-		live := c.live()
-		if live == nil || live.generation != basis.generation || !ts.verifiedLocked(basis) || live.entities[entity] == nil {
-			return wsNone, thermostat.ErrUnavailable
-		}
-		if w.wsRevoked || ts.eligibilityRevoked || ts.gridBlocked || !plan.TargetAllowed(ts.approved) {
-			return w.wsStatus, thermostat.ErrUnconfirmed
-		}
-		if w.wsStatus == wsConflicted {
-			return wsConflicted, thermostat.ErrUnconfirmed
-		}
-		return w.wsStatus, nil
+		return w.wsStatus, c.validateWriteLocked(entity, ts, basis, w)
 	}
 
 	if changed != nil {
@@ -461,7 +482,7 @@ func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *
 	}
 	readDone := make(chan readResult, 1)
 	go func() {
-		e, rerr := c.Read(readCtx, entity)
+		e, rerr := c.readState(readCtx, entity)
 		readDone <- readResult{entity: e, err: rerr}
 	}()
 

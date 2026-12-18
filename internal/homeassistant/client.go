@@ -155,6 +155,16 @@ func statusError(method string, code int) error {
 func (c *Client) request(ctx context.Context, method, path string, body io.Reader, dst any, guard *writeGuard) error {
 	ctx, cancel := WithBudget(ctx)
 	defer cancel()
+	if err := c.requestJSON(ctx, method, path, body, dst, guard); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+// requestJSON uses the caller's bounded context. Once a complete response
+// has arrived, decode it even if cancellation races with EOF or decoding.
+// The caller decides whether that evidence can authorize success.
+func (c *Client) requestJSON(ctx context.Context, method, path string, body io.Reader, dst any, guard *writeGuard) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -221,7 +231,7 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	switch {
-	case ctx.Err() != nil:
+	case err != nil && ctx.Err() != nil:
 		return ctx.Err()
 	case err != nil:
 		return ErrTransport
@@ -230,5 +240,5 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	case json.Unmarshal(data, dst) != nil:
 		return ErrResponse
 	}
-	return ctx.Err()
+	return nil
 }

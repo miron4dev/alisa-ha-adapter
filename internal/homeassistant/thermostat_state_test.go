@@ -18,7 +18,7 @@ func TestFinishWriteForcesAmbiguityOnConflictOrPriorRestAhead(t *testing.T) {
 		w := ts.beginWriteLocked(1, plan, "heat")
 		w.wsStatus = wsConflicted
 
-		ts.finishWrite(w, OutcomeDone, confirmREST)
+		ts.finishWriteLocked(w, OutcomeDone, confirmREST)
 		if !ts.targetAmbiguous {
 			t.Fatal("expected targetAmbiguous=true when wsConflicted arrived before finishWrite")
 		}
@@ -33,7 +33,7 @@ func TestFinishWriteForcesAmbiguityOnConflictOrPriorRestAhead(t *testing.T) {
 		w := ts.beginWriteLocked(1, plan, "heat")
 		w.wsRevoked = true
 
-		ts.finishWrite(w, OutcomeDone, confirmREST)
+		ts.finishWriteLocked(w, OutcomeDone, confirmREST)
 		if !ts.targetAmbiguous {
 			t.Fatal("expected targetAmbiguous=true when wsRevoked arrived before finishWrite")
 		}
@@ -51,7 +51,7 @@ func TestFinishWriteForcesAmbiguityOnConflictOrPriorRestAhead(t *testing.T) {
 		// Simulate one catch-up echo consuming hadRestAhead while keeping startedWithRestAhead.
 		w.hadRestAhead = false
 
-		ts.finishWrite(w, OutcomeDone, confirmREST)
+		ts.finishWriteLocked(w, OutcomeDone, confirmREST)
 		if !ts.targetAmbiguous {
 			t.Fatal("expected targetAmbiguous=true after write started while restAhead")
 		}
