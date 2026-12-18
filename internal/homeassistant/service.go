@@ -51,8 +51,12 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, err
 	}
 
+	// A completed POST can narrow the range even on cancellation. The action
+	// checks its shared deadline when finalizing the result.
+	ctx, cancel := WithBudget(ctx)
+	defer cancel()
 	var changes []state
-	if err := c.request(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes, guard); err != nil {
+	if err := c.requestJSON(ctx, http.MethodPost, "/api/services/climate/set_temperature", bytes.NewReader(body), &changes, guard); err != nil {
 		return ServiceResult{handedOff: guard.handedOff.Load(), rejected: guard.rejected}, err
 	}
 	if changes == nil {

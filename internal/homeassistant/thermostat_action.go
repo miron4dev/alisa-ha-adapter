@@ -170,8 +170,12 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 			!ts.eligibilityRevoked && !ts.gridBlocked && !ts.corruptApproval &&
 			ts.verifiedLocked(basis) && plan.TargetAllowed(ts.approved)
 		appr := ts.approved
+		ctxErr := ctx.Err()
 		ts.mu.Unlock()
 		c.stream.dispatch.RUnlock()
+		if ctxErr != nil {
+			return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(ctxErr), Approval: appr, Err: ctxErr}
+		}
 		if !stillValid {
 			return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Approval: appr, Err: thermostat.ErrUnavailable}
 		}
@@ -313,7 +317,7 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 	if err := ctx.Err(); err != nil {
 		return thermostatBasis{}, thermostat.Plan{}, "", err
 	}
-	readEntity, err := c.Read(ctx, entity)
+	readEntity, err := c.readState(ctx, entity)
 
 	// Validate the read and update eligibility as one operation relative to
 	// incoming stream events and unit changes.
@@ -371,6 +375,10 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 		return thermostatBasis{}, thermostat.Plan{}, "", thermostat.ErrMode
 	}
 
+	// Keep any narrower limits even when cancellation prevents dispatch.
+	if err := ctx.Err(); err != nil {
+		return thermostatBasis{}, thermostat.Plan{}, "", err
+	}
 	// If eligibility was revoked, only the strict plan above can reach here.
 	ts.eligibilityRevoked = false
 

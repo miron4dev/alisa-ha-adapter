@@ -88,6 +88,29 @@ type readbackReader func([]byte) (int, error)
 
 func (read readbackReader) Read(p []byte) (int, error) { return read(p) }
 
+func TestCanceledPreReadRetainsLimits(t *testing.T) {
+	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })
+	plan, snap := planned(t, c)
+	ts := c.stream.thermostats[heater]
+	ts.verifiedGen = snap.generation
+	ts.approved = plan.Approval
+	ts.targetAmbiguous = true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.http.Transport = readbackTransport{
+		body:  `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20,"max_temp":20}}`,
+		onEOF: cancel,
+	}
+	// A canceled pre-read may narrow the range but cannot authorize a no-op.
+	got := c.ExecuteThermostatAction(ctx, "heater", thermostat.Request{
+		Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("20"),
+	})
+	if got.Outcome != OutcomeNotSent || !errors.Is(got.Err, context.Canceled) ||
+		got.Approval.Range.Max != "20" || ts.currentApproval().Range.Max != "20" {
+		t.Fatalf("unexpected canceled pre-read: %+v", got)
+	}
+}
+
 func TestCanceledConfirmationRetainsLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

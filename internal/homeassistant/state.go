@@ -28,16 +28,21 @@ func (s state) entity() climate.Entity {
 // TemperatureUnit reads only the installation unit used by climate entities.
 // The rest of /api/config can include private installation details.
 func (c *Client) TemperatureUnit(ctx context.Context) (string, error) {
+	ctx, cancel := WithBudget(ctx)
+	defer cancel()
 	var cfg struct {
 		Units struct {
 			Temperature string `json:"temperature"`
 		} `json:"unit_system"`
 	}
-	err := c.request(ctx, http.MethodGet, "/api/config", nil, &cfg, nil)
+	err := c.requestJSON(ctx, http.MethodGet, "/api/config", nil, &cfg, nil)
 	if errors.Is(err, ErrMissing) {
 		return "", ErrStatus // No entity was requested.
 	}
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if cfg.Units.Temperature == "" {
@@ -61,8 +66,8 @@ func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {
 	return e, nil
 }
 
-// readState preserves fully validated evidence for a confirming GET even
-// when a WebSocket match cancels its child context. The action owns the budget.
+// readState preserves validated bounds from both preliminary and confirming
+// GETs even on cancellation. The caller owns the budget and success decision.
 func (c *Client) readState(ctx context.Context, id string) (climate.Entity, error) {
 	if len(c.registry.Dependents(id)) == 0 {
 		return climate.Entity{}, ErrDenied
