@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/peeraddr"
 )
 
 func install(t *testing.T, files config.TLS, serial int64, expiry time.Time) *x509.Certificate {
@@ -321,16 +322,16 @@ func TestStalledClients(t *testing.T) {
 func TestGlobalConnections(t *testing.T) {
 	s := NewServer(&config.Config{}, rejectHandler(t), slog.New(slog.DiscardHandler))
 	for i := range 64 {
-		ip := peerBucket(netip.AddrFrom4([4]byte{192, 0, 2, byte(i / 8)}))
+		ip := peeraddr.Bucket(netip.AddrFrom4([4]byte{192, 0, 2, byte(i / 8)}))
 		if s.connections.acquire(ip) != 0 {
 			t.Fatalf("connection %d rejected", i+1)
 		}
 	}
-	other := peerBucket(netip.MustParseAddr("192.0.2.9"))
+	other := peeraddr.Bucket(netip.MustParseAddr("192.0.2.9"))
 	if s.connections.acquire(other) == 0 {
 		t.Error("allowed 65th connection")
 	}
-	s.connections.release(peerBucket(netip.MustParseAddr("192.0.2.1")))
+	s.connections.release(peeraddr.Bucket(netip.MustParseAddr("192.0.2.1")))
 	if s.connections.acquire(other) != 0 {
 		t.Error("capacity not released")
 	}

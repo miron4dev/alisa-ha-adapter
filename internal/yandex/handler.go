@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/peeraddr"
 )
 
 const (
@@ -81,7 +83,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 
-	peer, err := peerKey(r.RemoteAddr)
+	peer, err := peeraddr.Key(r.RemoteAddr)
 	if err != nil {
 		out.reject(r, 400)
 		return

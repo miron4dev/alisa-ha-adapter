@@ -48,6 +48,7 @@ const usage = `Usage: alisa-ha-adapter [command]
   version, --version  Print the adapter version
 
   health                   Print private readiness JSON
+  link                     Open pairing for ten minutes and print the code
   check --config <file>    Validate local inputs and read live HA metadata
   init --config <file>     Initialize empty storage offline
   recover --config <file>  Reset storage offline after confirmation
@@ -73,6 +74,12 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		switch args[0] {
 		case "help", "-h", "--help":
 			fmt.Fprint(stdout, usage)
+			return 0
+		case "link":
+			if err := app.Link(stdout); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
 			return 0
 		case "health":
 			ready, err := app.Health(stdout)

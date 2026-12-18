@@ -243,7 +243,7 @@ func testPublic(t *testing.T, dir, addr string) {
 		method, path string
 		status       int
 	}{
-		{"HEAD", "/v1.0", 200}, {"GET", "/healthz", 404}, {"POST", "/revoke", 404}, {"POST", "/link", 404}, {"GET", "/oauth/authorize?code=private-marker", 404},
+		{"HEAD", "/v1.0", 200}, {"GET", "/healthz", 404}, {"POST", "/revoke", 404}, {"POST", "/link", 404}, {"GET", "/oauth/authorize?code=private-marker", 400},
 	} {
 		req, err := http.NewRequest(tc.method, "https://"+addr+tc.path, nil)
 		if err != nil {

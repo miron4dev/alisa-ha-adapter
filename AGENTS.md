@@ -13,17 +13,18 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 
 | Package | Responsibility | Status |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`) | Implemented |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`) | Implemented |
 | `internal/config` | Strict YAML parsing, secret/TLS loading (`0600`/`0640` private checks), storage isolation | Implemented |
 | `internal/device` | Closed immutable device registry, Yandex discovery descriptors & 5,000-byte preflight | Implemented |
 | `internal/device/climate` | Pure room sensor mapping (`temperature`, `humidity`, `co2_level`), fallback priority & tracker | Implemented |
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner, monotonic approval limits, preview | Implemented |
 | `internal/homeassistant` | Scoped HA HTTPS REST + `/api/websocket` compact stream + thermostat confirmation engine | Implemented |
 | `internal/storage` | Paired `state.json` + `installation.json` store, two-phase `"revoking"` marker, in-memory cache | Implemented |
-| `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes only; routes closed until OAuth) |
-| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz` (`os.Root`), graceful drain | Implemented |
-| `internal/oauth` / device handlers / callbacks | Pairing CLI (`link`/`revoke`), OAuth 2.0 PKCE, `/v1.0/user/*` handlers, Yandex Dialogs callbacks | **Pending (next milestone)** |
-| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (7 focused scenarios; 33 release families B01–B33 gated for v1) |
+| `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes and browser authorization) |
+| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz` and `/link` (`os.Root`), graceful drain | Implemented |
+| `internal/oauth` | Transient pairing window, browser consent, one-use code and S256 binding | Implemented |
+| Token exchange / device handlers / callbacks | `revoke`, OAuth token families, `/v1.0/user/*` handlers, Yandex Dialogs callbacks | **Pending (next milestone)** |
+| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (8 focused scenarios; 33 release families B01–B33 gated for v1) |
 
 ## 3. Non-Negotiable Invariants
 
@@ -48,7 +49,7 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 | `make fuzz FUZZTIME=5s` | Run all 5 fuzz targets (`config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
 | `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
 | `make image-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
-| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls` | Run all 7 currently implemented isolated Docker Compose black-box scenarios |
+| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing` | Run all 8 currently implemented isolated Docker Compose black-box scenarios |
 | `make integration-selftest` | Self-test integration harness negative controls, redaction, and cleanup (requires `ADAPTER_IMAGE_ID`) |
 | `go test ./internal/device -run TestGoldenDiscovery -update` | Regenerate discovery golden fixtures after intentional schema changes |
 | `make clean` | Remove build artifacts (`bin/`, `coverage.out`, legacy binary) |
@@ -66,6 +67,6 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 
 - [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
 - [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.
-- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls`, and `make integration-selftest` pass.
+- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing`, and `make integration-selftest` pass.
 - [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
 - [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.

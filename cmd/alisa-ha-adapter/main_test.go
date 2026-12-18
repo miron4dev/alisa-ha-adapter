@@ -46,7 +46,7 @@ func TestVersion(t *testing.T) {
 }
 
 func TestUsageErrors(t *testing.T) {
-	for _, args := range [][]string{{""}, {"unknown"}, {"--bad"}, {"serve"}, {"recover"}, {"recover", "--config", "x", "--yes"}, {"init"}, {"init", "--config", ""}, {"help", "extra"}, {"version", "extra"}} {
+	for _, args := range [][]string{{""}, {"unknown"}, {"--bad"}, {"serve"}, {"recover"}, {"recover", "--config", "x", "--yes"}, {"init"}, {"init", "--config", ""}, {"link", "extra"}, {"help", "extra"}, {"version", "extra"}} {
 		var stdout, stderr bytes.Buffer
 		code := run(args, &stdout, &stderr)
 		if code != 2 || stdout.Len() != 0 || stderr.String() != "Invalid command or arguments.\n"+usage {
@@ -238,5 +238,17 @@ func TestOfflineCommands(t *testing.T) {
 		if err != nil || bytes.Contains(data, []byte("synthetic-")) || bytes.Contains(data, []byte("climate.zone_7")) {
 			t.Fatal("missing record or private input persisted")
 		}
+	}
+}
+
+func TestLinkRequiresTerminalBeforeDial(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ALISA_HA_RUNTIME_DIR", dir)
+	var out, diag bytes.Buffer
+	if run([]string{"link"}, &out, &diag) != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "terminal") {
+		t.Fatal("link must refuse redirected output before contacting the socket")
 	}
 }

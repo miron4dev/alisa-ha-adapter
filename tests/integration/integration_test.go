@@ -33,6 +33,7 @@ func smoke(ctx context.Context, p *project) error {
 
 var scenarios = map[string]scenario{
 	"bootstrap":    bootstrap,
+	"pairing":      pairing,
 	"storage":      storage,
 	"subscription": subscription,
 	"recovery":     recovery,

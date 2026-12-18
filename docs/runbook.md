@@ -63,7 +63,21 @@ docker compose -f compose.yaml run --rm adapter check --config /etc/alisa-ha-ada
 docker compose -f compose.yaml -f /path/to/compose.override.yaml up -d
 ```
 
-For local runs outside Compose, set `ALISA_HA_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user in both the `serve` and `health` terminals.
+For local runs outside Compose, set `ALISA_HA_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user for `serve`, `health` and `link`.
+
+### Browser authorization
+
+This milestone supports consent through the authorization redirect. Token exchange is pending in MIR-41. Approval alone leaves `health` and any existing link unchanged.
+
+Run this command in a private, unrecorded terminal against the running container. The CLI refuses files, pipes and other non-terminal output before it contacts the adapter. A wrapper that allocates a pseudo-terminal can still record the code. Avoid logged sessions and output redirection.
+
+```sh
+docker compose -f compose.yaml exec adapter alisa-ha-adapter link
+```
+
+The command prints eight digits once. Keep leading zeroes. Enter them only on your own adapter’s HTTPS page after starting the skill’s linking flow. Review the household permissions before approving. Never paste the code, browser URL or cookies into logs, tickets or chat.
+
+The window closes after ten minutes, five incorrect entries across all browsers, success or a restart. Running `link` again invalidates every earlier form and any unredeemed code. Start the browser flow again after replacement. A browser with its current cookie can reload the form. Use the newest form only. Two browsers can start at the same time from one public IPv4 address or IPv6 `/64`, with eight slots across the household. For HTTP 429, wait for the one-minute request limit to clear. If abandoned forms still occupy the available slots, run `link` again from the private terminal.
 
 ---
 

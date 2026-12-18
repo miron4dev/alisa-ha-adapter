@@ -56,7 +56,12 @@ func TestControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ready := range []bool{false, true} {
-		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} })
+		pins := make(chan string, 4)
+		for _, value := range []string{"00123456", "bad-code", "00123456extra", ""} {
+			pins <- value
+		}
+		close(pins)
+		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func() string { return <-pins })
 		ln, err := lock.listen(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -68,6 +73,25 @@ func TestControl(t *testing.T) {
 		var h report
 		if err != nil || ok != ready || json.Unmarshal(buf.Bytes(), &h) != nil || h.Ready != ready {
 			t.Errorf("health ready=%v: %v %s", ok, err, buf.String())
+		}
+		if _, status, err := controlRequest(http.MethodGet, "/link", 128); err != nil || status != http.StatusMethodNotAllowed {
+			t.Fatal("link requires POST")
+		}
+		if _, status, err := controlRequest(http.MethodPost, "/link?unexpected", 128); err != nil || status != http.StatusBadRequest {
+			t.Fatal("link accepted query parameters")
+		}
+		buf.Reset()
+		// A rejected invocation must leave the first challenge untouched.
+		if err := Link(&buf); err == nil || buf.Len() != 0 {
+			t.Fatal("redirected link opened a window")
+		}
+		if pin, err := requestChallenge(); err != nil || string(pin) != "00123456" {
+			t.Fatal("link did not preserve leading zeroes")
+		}
+		for range 3 {
+			if pin, err := requestChallenge(); !errors.Is(err, errSocket) || len(pin) != 0 {
+				t.Fatal("accepted an invalid or unavailable challenge")
+			}
 		}
 		if err := s.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)
@@ -135,5 +159,30 @@ func TestControlDirectoryReplacement(t *testing.T) {
 				t.Fatal("replacement received socket")
 			}
 		})
+	}
+}
+
+func TestLinkRefusesNonTerminals(t *testing.T) {
+	t.Setenv("ALISA_HA_RUNTIME_DIR", "invalid")
+	file, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	for _, out := range []*os.File{file, null, w} {
+		if err := Link(out); err == nil || errors.Is(err, errRuntime) || errors.Is(err, errSocket) {
+			t.Fatal("link reached private control with redirected stdout")
+		}
 	}
 }
