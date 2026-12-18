@@ -23,6 +23,7 @@ type Session struct {
 	RejectAuth         bool
 	RejectSubscription bool
 	OmitResult         bool // send scripted frames without acknowledging
+	EventBeforeResult  bool // send first frame before the matching result ack
 	ResultID           int  // zero echoes the requested subscription ID
 	StallHeartbeat     bool
 	Frames             []Frame         // omit to withhold the snapshot
@@ -203,7 +204,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if session.OnSubscribe != nil {
 		session.OnSubscribe(id)
 	}
-	for _, frame := range session.Frames {
+	startFrame := 0
+	if session.EventBeforeResult && len(session.Frames) > 0 {
+		startFrame = 1
+	}
+	for _, frame := range session.Frames[startFrame:] {
 		if !frame.send(ctx, c, id) {
 			return
 		}
@@ -269,6 +274,11 @@ func (s *Server) subscribe(ctx context.Context, c *websocket.Conn, session Sessi
 	}
 	if session.OmitResult {
 		return sub.ID
+	}
+	if session.EventBeforeResult && len(session.Frames) > 0 {
+		if !session.Frames[0].send(ctx, c, sub.ID) {
+			return 0
+		}
 	}
 	id := session.ResultID
 	if id == 0 {

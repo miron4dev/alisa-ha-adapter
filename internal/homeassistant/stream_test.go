@@ -265,3 +265,26 @@ func TestStreamConcurrentReaders(t *testing.T) {
 		t.Fatal(err, seen)
 	}
 }
+
+func TestStreamEventBeforeResult(t *testing.T) {
+	frames := []simulator.Frame{{Event: json.RawMessage(`{"a":{"sensor.room":{"s":"20.4"},"climate.heater":{"s":"heat","a":{"temperature":21}}}}`)}}
+	c, _ := streamClient(t, simulator.Session{EventBeforeResult: true, Frames: frames})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	seen := 0
+	err := c.RunStream(ctx, func(u StreamUpdate) {
+		if u.Fault != nil {
+			t.Errorf("stream failed: %v", u.Fault)
+			cancel()
+			return
+		}
+		seen++
+		if e, ok := u.Snapshot.Entity(heater); !ok || e.State != "heat" {
+			t.Errorf("missing initial heater state: %+v %v", e, ok)
+		}
+		cancel()
+	})
+	if err != context.Canceled || seen != 1 {
+		t.Fatalf("err=%v seen=%d", err, seen)
+	}
+}

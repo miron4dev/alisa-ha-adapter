@@ -69,10 +69,53 @@ func TestRestoreLink(t *testing.T) {
 	save()
 	c.HomeAssistant.Token = "rotated"
 	check(true)
+
+	// Changing SkillID revokes the grant, and reverting does not resurrect it.
 	c.Yandex.SkillID = "replacement"
 	check(false)
 	c.Yandex.SkillID = "test"
 	check(false)
+
+	// Changing HA URL revokes the grant.
+	save()
+	origURL := c.HomeAssistant.URL
+	c.HomeAssistant.URL = "https://other-ha.example:443"
+	check(false)
+	c.HomeAssistant.URL = origURL
+
+	// Changing OAuthClientID revokes the grant.
+	save()
+	origClient := c.Yandex.OAuthClientID
+	c.Yandex.OAuthClientID = "other-client"
+	check(false)
+	c.Yandex.OAuthClientID = origClient
+
+	// Startup prunes obsolete notifications when device mapping changes while preserving matching ones.
+	d, err := a.reg.Lookup("heat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	validNote := storage.NewNotification(d, 100, storage.Projection{Online: true})
+	staleNote := storage.Notification{
+		Time: 101, Device: "removed-device",
+		MappedProjection: storage.MappedProjection{
+			Mapping:    d.Fingerprint(),
+			Projection: storage.Projection{Online: true},
+		},
+	}
+	if err := store.Update(func(data *storage.Data) error {
+		data.Grant = &g
+		data.Notifications.Queue = []storage.Notification{validNote, staleNote}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	vAfter, err := store.Read()
+	if err != nil || len(vAfter.Data.Notifications.Queue) != 1 || vAfter.Data.Notifications.Queue[0].Device != "heat" {
+		t.Fatalf("expected stale notification pruned on restore, got %+v err=%v", vAfter.Data.Notifications.Queue, err)
+	}
+
 	g.RefreshExpires = 1
 	save()
 	check(false)

@@ -134,20 +134,27 @@ func TestThermostatSharedBudgetAndEchoRejection(t *testing.T) {
 		h.sim.ResetJournal()
 
 		// New command ALSO requests =20.5 (possible delayed echo of the 504 write!).
-		// G0(19) -> P(20.5) empty -> G(19) -> WS S(20.5) arrives, MUST NOT confirm without REST proof!
+		// G0(19) -> P(20.5) empty -> held G -> WS S(20.5) arrives (verified processed!) -> G(19).
+		// Delayed echo S(20.5) MUST NOT confirm without REST proof!
 		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity,
 			simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(19))),
-			simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19})),
 		)
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
-		go func() {
-			time.Sleep(80 * time.Millisecond)
-			h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
-		}()
+		heldP := h.sim.HoldNext(http.MethodPost, "/api/services/climate/set_temperature")
 
-		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
 		defer cancel()
-		res := h.actCtx(ctx, heaterID, absReq("20.5"))
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.actCtx(ctx, heaterID, absReq("20.5")) }()
+
+		p := waitHeld(t, heldP, "POST")
+		heldG := h.sim.HoldNext(http.MethodGet, "/api/states/"+heaterEntity)
+		p.Respond(simulator.JSONResponse(`[]`))
+		g := waitHeld(t, heldG, "G")
+		h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+		g.Respond(simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19})))
+
+		res := <-done
 		expectOutcome(t, res, homeassistant.OutcomeUncertain, "DEVICE_UNREACHABLE")
 		if len(h.sim.Posts()) != 1 || len(h.sim.Gets(heaterEntity)) != 2 {
 			t.Fatalf("posts=%d gets=%d, want 1 P and 2 G (G0+G)", len(h.sim.Posts()), len(h.sim.Gets(heaterEntity)))

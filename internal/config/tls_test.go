@@ -2,8 +2,12 @@ package config
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -121,5 +125,125 @@ func TestServerCertificate(t *testing.T) {
 				t.Errorf("want valid=%v, got %v", tc.valid, err)
 			}
 		})
+	}
+}
+
+func TestServerChainThreeCertsAndKeyTypes(t *testing.T) {
+	now := time.Now()
+	rootTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Root CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	rootPub, rootKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, rootPub, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCert, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	interTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Intermediate CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	interPub, interKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, interPub, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interCert, err := x509.ParseCertificate(interDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeLeaf := func(pub crypto.PublicKey) []byte {
+		t.Helper()
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(3), DNSNames: []string{"test.example.org"},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			KeyUsage:    x509.KeyUsageDigitalSignature,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, leafTmpl, interCert, pub, interKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	interPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interDER})
+	rootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})
+
+	// 3-cert chain ordering: valid [leaf, inter, root] vs reversed [leaf, root, inter] vs missing inter.
+	edPub, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPKCS8, err := x509.MarshalPKCS8PrivateKey(edKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: edPKCS8})
+	leafPEM := makeLeaf(edPub)
+
+	dir := t.TempDir()
+	pair := TLS{CertFile: filepath.Join(dir, "chain.pem"), KeyFile: filepath.Join(dir, "key.pem")}
+	writeFile(t, pair.KeyFile, edKeyPEM)
+
+	writeFile(t, pair.CertFile, bytes.Join([][]byte{leafPEM, interPEM, rootPEM}, nil))
+	if _, err := pair.LoadCertificate(); err != nil {
+		t.Fatalf("3-cert chain rejected: %v", err)
+	}
+	writeFile(t, pair.CertFile, bytes.Join([][]byte{leafPEM, rootPEM, interPEM}, nil))
+	if _, err := pair.LoadCertificate(); err == nil {
+		t.Fatal("out-of-order 3-cert chain accepted")
+	}
+	writeFile(t, pair.CertFile, bytes.Join([][]byte{leafPEM, rootPEM}, nil))
+	if _, err := pair.LoadCertificate(); err == nil {
+		t.Fatal("broken chain missing intermediate accepted")
+	}
+
+	// RSA PRIVATE KEY (PKCS#1) and EC PRIVATE KEY (SEC1) blocks must be accepted;
+	// encrypted/headered PEM key blocks must be rejected.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, pair.CertFile, bytes.Join([][]byte{makeLeaf(&rsaKey.PublicKey), interPEM}, nil))
+	writeFile(t, pair.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}))
+	if _, err := pair.LoadCertificate(); err != nil {
+		t.Fatalf("RSA PRIVATE KEY rejected: %v", err)
+	}
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecDER, err := x509.MarshalECPrivateKey(ecKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, pair.CertFile, bytes.Join([][]byte{makeLeaf(&ecKey.PublicKey), interPEM}, nil))
+	writeFile(t, pair.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ecDER}))
+	if _, err := pair.LoadCertificate(); err != nil {
+		t.Fatalf("EC PRIVATE KEY rejected: %v", err)
+	}
+
+	writeFile(t, pair.KeyFile, pem.EncodeToMemory(&pem.Block{
+		Type:    "EC PRIVATE KEY",
+		Headers: map[string]string{"Proc-Type": "4,ENCRYPTED"},
+		Bytes:   ecDER,
+	}))
+	if _, err := pair.LoadCertificate(); err == nil {
+		t.Fatal("encrypted/headered PEM key accepted")
 	}
 }

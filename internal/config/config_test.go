@@ -165,9 +165,23 @@ func TestOrigin(t *testing.T) {
 		"https://ha/path", "https://ha//", "https://ha/%2F", "https://ha.", "https://ha..local",
 		"https://-ha", "https://ha_name", "https://ха", "https://127.1", "https://0127.0.0.1",
 		"https://0x7f000001", "https://[ha]", "https://[fe80::1%25en0]", "https://::1",
+		"https://[::ffff:127.0.0.1]", "https://[::ffff:127.0.0.1]:8443",
 	} {
 		if _, err := origin(raw); err == nil || strings.Contains(err.Error(), "private-marker") {
 			t.Errorf("bad origin %q: %v", raw, err)
+		}
+	}
+}
+
+func TestValidListen(t *testing.T) {
+	for _, addr := range []string{":8443", "127.0.0.1:8443", "[::1]:8443", "localhost:443", "HA.Local:8443"} {
+		if !validListen(addr) {
+			t.Errorf("validListen(%q) = false, want true", addr)
+		}
+	}
+	for _, addr := range []string{"", "8443", ":0", ":08443", ":65536", "0127.0.0.1:8443", "127.1:8443", "ha..local:8443", "[::ffff:127.0.0.1]:8443", "https://localhost:8443"} {
+		if validListen(addr) {
+			t.Errorf("validListen(%q) = true, want false", addr)
 		}
 	}
 }

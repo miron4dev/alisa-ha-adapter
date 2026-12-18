@@ -1,0 +1,37 @@
+name: Mutation testing
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '13 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutate:
+    name: Gremlins mutation check (experimental)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run diff-scoped mutation tests on PR
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: make mutate MUTATE_FLAGS="--diff origin/$BASE_REF"
+      - name: Run core package mutation tests on schedule
+        if: github.event_name != 'pull_request'
+        run: make mutate
