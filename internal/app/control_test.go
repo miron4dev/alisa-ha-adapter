@@ -56,7 +56,12 @@ func TestControl(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ready := range []bool{false, true} {
-		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} })
+		pins := make(chan string, 4)
+		for _, value := range []string{"00123456", "bad-code", "00123456extra", ""} {
+			pins <- value
+		}
+		close(pins)
+		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func() string { return <-pins })
 		ln, err := lock.listen(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -68,6 +73,22 @@ func TestControl(t *testing.T) {
 		var h report
 		if err != nil || ok != ready || json.Unmarshal(buf.Bytes(), &h) != nil || h.Ready != ready {
 			t.Errorf("health ready=%v: %v %s", ok, err, buf.String())
+		}
+		if _, status, err := controlRequest(http.MethodGet, "/link", 128); err != nil || status != http.StatusMethodNotAllowed {
+			t.Fatal("link requires POST")
+		}
+		if _, status, err := controlRequest(http.MethodPost, "/link?unexpected", 128); err != nil || status != http.StatusBadRequest {
+			t.Fatal("link accepted query parameters")
+		}
+		buf.Reset()
+		if err := Link(&buf); err != nil || buf.String() != "00123456\n" {
+			t.Fatal("link did not preserve leading zeroes")
+		}
+		buf.Reset()
+		for range 3 {
+			if err := Link(&buf); !errors.Is(err, errSocket) || buf.Len() != 0 {
+				t.Fatal("printed an invalid or unavailable challenge")
+			}
 		}
 		if err := s.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)

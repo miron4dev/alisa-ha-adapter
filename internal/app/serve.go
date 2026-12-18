@@ -12,6 +12,7 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
 )
@@ -42,7 +43,7 @@ func listenerResult(err error, failure runFault) runFault {
 }
 
 // Serve completes all local checks and durable startup before opening either
-// listener or contacting HA. Only the two public probes are enabled.
+// listener or contacting HA.
 func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	c, err := config.Load(path)
 	if err != nil {
@@ -99,8 +100,11 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	logged := make(chan struct{})
 	go logs.run(logCtx, stdout, logged)
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
-	a.public = yandex.NewServer(c, http.NotFoundHandler(), a.log)
-	control := controlServer(a.health)
+	pairing := oauth.NewPairing(c.Yandex.OAuthClientID, a.identity)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/authorize", pairing.Authorize)
+	a.public = yandex.NewServer(c, mux, a.log)
+	control := controlServer(a.health, pairing.Open)
 	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	// Collect both Serve loops (including the certificate reloader), both
@@ -133,6 +137,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 			fault = "unexpected_stop"
 		}
 	}
+	pairing.Stop()
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	stop()

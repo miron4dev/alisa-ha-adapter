@@ -38,6 +38,7 @@ flowchart TD
     APP --> THERM
     APP --> HA
     APP --> STO
+    APP --> OAUTH["internal/oauth (Browser Authorization)"]
     APP --> YDX["internal/yandex (Public HTTPS & Limits)"]
     DEV --> CFG
     CLIM --> DEV
@@ -54,15 +55,22 @@ flowchart TD
 
 | Package | Responsibility | Key Design Choices |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`) | Sets `log.SetOutput(io.Discard)` at startup; embeds version/commit via ldflags + `debug.ReadBuildInfo()` |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`) | Sets `log.SetOutput(io.Discard)` at startup; embeds version/commit via ldflags + `debug.ReadBuildInfo()` |
 | `internal/config` | Offline validation of YAML, secrets, TLS chains, and storage isolation | Rejects YAML aliases/tags/nulls/duplicates; `O_RDONLY\|O_NONBLOCK` + `fstat` (no TOCTOU); enforces `0600`/`0640` on secrets & TLS key; clears secret byte buffers; rejects CA-issued leaf missing intermediate |
 | `internal/device` | Closed immutable device registry & Yandex discovery preflight | Pure (no I/O); validates `config.ValidEntityID`; enforces 301-device and 5,000-byte response limits; computes per-device binding fingerprints excluding `name`/`room` |
 | `internal/device/climate` | Pure room climate sensor mapper & change tracker | Independent per-property priority fallback; exact pre/post-rounding bounds; allows `climate.*` `unknown` HVAC mode when measured attributes are numeric |
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner & monotonic limits | Intersects household + HA + persisted bounds; narrows immediately, never widens automatically; 64-byte numeric input cap |
 | `internal/homeassistant` | Scoped HA REST + `/api/websocket` stream + thermostat confirmation | `DisableKeepAlives: true` on REST (ADR-0003); pre-wire `serviceConn.Write` check after TLS handshake with `dispatch.RLock()` released before socket I/O; forward-compatible compact WS patches; permanent credential suspension on `401`/`auth_invalid` |
 | `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker across revocation, unlink, and grant replacement (ADR-0003); in-memory verified snapshot cache; strict `encoding/json/v2` decoding + zero-buffer section sizing; explicit `ctx` on all methods |
+| `internal/oauth` | [Private pairing and browser authorization](adr/0004-private-pairing.md) | One process-local window with eight browser transactions or one pending code digest. A mutex serializes replacement, approval, expiry, consumption and shutdown. |
 | `internal/yandex` | Public HTTPS/1.1 transport, request bounds, and TLS reloader | HTTP/1.1 over TLS 1.2+; 64 KiB body + strict `json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` rate/concurrency buckets; sanitized panic recovery (`public_panic`); HMAC-SHA-256 request IDs; 1-min TLS poll with retry |
 | `internal/app` | Composition root, HA monitor, private control socket, graceful drain | `os.Root`-anchored Unix socket (`control.sock`, `0600`); non-blocking 128-entry JSON log queue; 25s coordinated shutdown drain; mutex-protected approval persistence |
+
+### Browser authorization
+
+The CLI opens a pairing window through `POST /link` on the owner-only Unix socket. The public listener exposes only the probes and `GET` and `POST /oauth/authorize` at this milestone. Its existing limits and browser headers apply before dispatch, including on rejected requests.
+
+The browser receives an independent CSRF token and a host-only cookie. Only their digests, the optional state and the S256 challenge survive the GET. Successful consent returns a 303 to the registered broker and replaces the entire window with a single pending authorization. The future authenticated token handler can consume it using the code digest, client ID, exact redirect and optional verifier. Browser approval alone leaves storage, HA and the current link unchanged.
 
 ### Trust Boundaries and Credentials
 

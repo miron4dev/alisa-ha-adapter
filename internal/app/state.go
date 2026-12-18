@@ -18,14 +18,15 @@ import (
 )
 
 type adapter struct {
-	reg     *device.Registry
-	ha      *homeassistant.Client
-	store   *storage.Store
-	public  *yandex.Server
-	log     *slog.Logger
-	status  atomic.Pointer[observation]
-	savedMu sync.Mutex
-	saved   map[string]thermostat.Approval
+	reg      *device.Registry
+	ha       *homeassistant.Client
+	store    *storage.Store
+	identity storage.Digest
+	public   *yandex.Server
+	log      *slog.Logger
+	status   atomic.Pointer[observation]
+	savedMu  sync.Mutex
+	saved    map[string]thermostat.Approval
 }
 
 // The installation digest has fixed width. The validated origin and client
@@ -39,13 +40,13 @@ func (a *adapter) restore(ctx context.Context, c *config.Config) error {
 	if err != nil {
 		return err
 	}
+	a.identity = binding(c, v.InstallationID)
 	if g := v.Data.Grant; g != nil {
-		key := binding(c, v.InstallationID)
-		if key != g.Binding || g.RefreshExpires <= time.Now().Unix() {
+		if a.identity != g.Binding || g.RefreshExpires <= time.Now().Unix() {
 			if err := a.store.Revoke(ctx, g.Generation); err != nil {
 				return err
 			}
-		} else if _, err := a.store.PendingNotifications(ctx, key, g.Generation, a.reg); err != nil {
+		} else if _, err := a.store.PendingNotifications(ctx, a.identity, g.Generation, a.reg); err != nil {
 			return err
 		}
 	}

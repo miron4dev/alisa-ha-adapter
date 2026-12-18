@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"syscall"
 	"time"
 )
@@ -172,8 +173,22 @@ func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
 	return conn, nil
 }
 
-func controlServer(health func(context.Context) report) *http.Server {
+func controlServer(health func(context.Context) report, openWindow func() string) *http.Server {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /link", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if r.ContentLength != 0 || r.URL.RawQuery != "" || r.URL.ForceQuery {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		pin := openWindow()
+		if pin == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, pin)
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		h := health(r.Context())
 		w.Header().Set("Content-Type", "application/json")
@@ -191,8 +206,7 @@ func controlServer(health func(context.Context) report) *http.Server {
 	}
 }
 
-// Health uses only the local socket, without loading config or opening storage.
-func Health(out io.Writer) (bool, error) {
+func controlRequest(method, path string, limit int64) ([]byte, int, error) {
 	transport := &http.Transport{
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: 4096,
@@ -200,23 +214,51 @@ func Health(out io.Writer) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/healthz", http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, method, "http://localhost"+path, http.NoBody)
 	if err != nil {
-		return false, errSocket
+		return nil, 0, errSocket
 	}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		if errors.Is(err, errRuntime) {
-			return false, errRuntime
+			return nil, 0, errRuntime
 		}
-		return false, errSocket
+		return nil, 0, errSocket
 	}
 	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
+		return nil, 0, errSocket
+	}
+	return body, resp.StatusCode, nil
+}
+
+// Health uses only the local socket, without loading config or opening storage.
+func Health(out io.Writer) (bool, error) {
+	body, status, err := controlRequest(http.MethodGet, "/healthz", 2<<20)
+	if err != nil {
+		return false, err
+	}
 	var h report
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil || json.Unmarshal(body, &h) != nil || !h.Live ||
-		(h.Ready && resp.StatusCode != 200) || (!h.Ready && resp.StatusCode != 503) {
+	if json.Unmarshal(body, &h) != nil || !h.Live || (h.Ready && status != 200) || (!h.Ready && status != 503) {
 		return false, errSocket
 	}
 	return h.Ready, json.NewEncoder(out).Encode(h)
+}
+
+var challengePattern = regexp.MustCompile(`^[0-9]{8}$`)
+
+// Link sends a private request and writes only the validated challenge.
+func Link(out io.Writer) error {
+	body, status, err := controlRequest(http.MethodPost, "/link", 8)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK || !challengePattern.Match(body) {
+		return errSocket
+	}
+	if _, err := out.Write(append(body, '\n')); err != nil {
+		return errors.New("could not print pairing code")
+	}
+	return nil
 }
