@@ -60,8 +60,7 @@ func TestRun(t *testing.T) {
 			c.HomeAssistant.Roots = x509.NewCertPool()
 			c.HomeAssistant.Roots.AddCert(ha.Certificate())
 			var err error
-			a.ha, err = homeassistant.New(c.HomeAssistant, a.reg)
-			if err != nil {
+			if a.ha, err = homeassistant.New(c.HomeAssistant, a.reg); err != nil {
 				t.Fatal(err)
 			}
 			c.TLS.Certificate = ha.TLS.Certificates[0]
@@ -85,7 +84,7 @@ func TestRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer lock.Close()
-			private, err := lock.listen()
+			private, err := lock.listen(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -120,7 +119,7 @@ func TestRun(t *testing.T) {
 				if err := a.public.ReloadCertificate(); err == nil {
 					t.Fatal("missing replacement accepted")
 				}
-				if h := a.health(); h.Ready || h.Fault != "tls_reload_failed" {
+				if h := a.health(t.Context()); h.Ready || h.Fault != "tls_reload_failed" {
 					t.Fatal("TLS fault missing")
 				}
 				cancel()
@@ -138,24 +137,24 @@ func TestRun(t *testing.T) {
 				started, release := make(chan struct{}), make(chan struct{})
 				defer close(release)
 				go func() {
-					_ = a.store.Do(func(context.Context) error { close(started); <-release; return nil })
+					_ = a.store.Do(t.Context(), func(context.Context) error { close(started); <-release; return nil })
 				}()
 				<-started
 				cancel()
 			case "listener_failure":
 				wantFault = "public_listener_failed"
-				public.Close()
+				_ = public.Close()
 			case "control_failure":
 				wantFault = "control_listener_failed"
-				private.Close()
+				_ = private.Close()
 			case "listener_failure_blocked_storage":
 				started, release := make(chan struct{}), make(chan struct{})
 				defer close(release)
 				go func() {
-					_ = a.store.Do(func(context.Context) error { close(started); <-release; return nil })
+					_ = a.store.Do(t.Context(), func(context.Context) error { close(started); <-release; return nil })
 				}()
 				<-started
-				public.Close()
+				_ = public.Close()
 			}
 			select {
 			case err := <-done:
@@ -175,8 +174,8 @@ func TestRun(t *testing.T) {
 				t.Fatal("shutdown exceeded deadline")
 			}
 			record, err := os.ReadFile(filepath.Join(c.InstallationDir, "installation.json"))
-			if err != nil || bytes.Contains(record, []byte(`"marker":"clean"`)) != (scenario == "normal" || stall) {
-				t.Fatal("wrong final marker")
+			if err != nil || !bytes.Contains(record, []byte(`"marker":"clean"`)) {
+				t.Fatal("expected clean marker when no revocation was interrupted")
 			}
 			if scenario == "normal" {
 				restarted, err := storage.Open(c)
@@ -184,7 +183,7 @@ func TestRun(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer restarted.Close()
-				v, err := restarted.Read()
+				v, err := restarted.Read(t.Context())
 				if err != nil || v.Data.Approvals["heat"].Range.Min != "15" {
 					t.Fatal("lost approval")
 				}
@@ -200,7 +199,7 @@ func TestHealthStatusFields(t *testing.T) {
 	a.public = yandex.NewServer(c, http.NotFoundHandler(), a.log)
 
 	// Expired serving certificate must report tls_expired and not ready.
-	h := a.health()
+	h := a.health(t.Context())
 	if h.Ready || h.Fault != "tls_expired" {
 		t.Fatalf("expired cert health = %+v, want fault=tls_expired ready=false", h)
 	}
@@ -208,7 +207,7 @@ func TestHealthStatusFields(t *testing.T) {
 	// Valid cert + linked grant + callback backlog must surface accurately.
 	c.TLS.Certificate.Leaf = &x509.Certificate{NotAfter: now.Add(time.Hour)}
 	a.public = yandex.NewServer(c, http.NotFoundHandler(), a.log)
-	v, err := a.store.Read()
+	v, err := a.store.Read(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +220,7 @@ func TestHealthStatusFields(t *testing.T) {
 		Access: storage.Digest{2}, Refresh: storage.Digest{3}, ConsumedCode: storage.Digest{4},
 		AccessExpires: now.Unix() + 100, RefreshExpires: now.Unix() + 1000,
 	}
-	if err := a.store.Update(func(data *storage.Data) error {
+	if err := a.store.Update(t.Context(), func(data *storage.Data) error {
 		data.Grant = g
 		data.Notifications.Queue = []storage.Notification{
 			storage.NewNotification(d, 10, storage.Projection{Online: true}),
@@ -231,20 +230,20 @@ func TestHealthStatusFields(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h = a.health()
+	h = a.health(t.Context())
 	if !h.Linked || h.Backlog != 2 {
 		t.Fatalf("expected linked=true backlog=2, got linked=%v backlog=%d", h.Linked, h.Backlog)
 	}
 
 	// Expired grant must report Linked=false.
 	g.RefreshExpires = now.Unix() - 10
-	if err := a.store.Update(func(data *storage.Data) error {
+	if err := a.store.Update(t.Context(), func(data *storage.Data) error {
 		data.Grant = g
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h = a.health()
+	h = a.health(t.Context())
 	if h.Linked {
 		t.Fatal("expired grant reported linked=true")
 	}
@@ -254,7 +253,7 @@ func TestHealthStatusFields(t *testing.T) {
 		generation: 0,
 		report:     report{Fault: "unit_pending", LastFault: "ha_timeout"},
 	})
-	h = a.health()
+	h = a.health(t.Context())
 	if h.LastFault != "ha_timeout" {
 		t.Fatalf("unit_pending clobbered LastFault: got %q, want ha_timeout", h.LastFault)
 	}

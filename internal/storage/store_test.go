@@ -2,7 +2,6 @@ package storage
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,7 +29,7 @@ func dirs(t *testing.T) *config.Config {
 	t.Helper()
 	c := &config.Config{StateDir: t.TempDir(), InstallationDir: t.TempDir()}
 	for _, path := range []string{c.StateDir, c.InstallationDir} {
-		must(t, os.Chmod(path, 0700))
+		must(t, os.Chmod(path, 0o700))
 	}
 	return c
 }
@@ -45,7 +44,7 @@ func openStore(t *testing.T, c *config.Config) *Store {
 
 func read(t *testing.T, s *Store) Snapshot {
 	t.Helper()
-	v, err := s.Read()
+	v, err := s.Read(t.Context())
 	must(t, err)
 	return v
 }
@@ -59,7 +58,7 @@ func pair(t *testing.T, c *config.Config) [2]string {
 		result[i] = string(data)
 		info, err := os.Lstat(path)
 		must(t, err)
-		if info.Mode() != 0600 {
+		if info.Mode() != 0o600 {
 			t.Fatal("unprotected store file")
 		}
 	}
@@ -74,7 +73,9 @@ func TestInitAndUpdate(t *testing.T) {
 		t.Fatal("repeat init overwrote pair")
 	}
 	s := openStore(t, c)
-	old = pair(t, c)
+	if pair(t, c) != old {
+		t.Fatal("open mutated clean pair")
+	}
 	initial := read(t, s)
 	if initial.Version != 1 || initial.Revision != 1 || initial.InstallationID == (Digest{}) || initial.Data.Grant != nil {
 		t.Fatal("invalid initial state")
@@ -85,29 +86,33 @@ func TestInitAndUpdate(t *testing.T) {
 		t.Fatal("reused identity")
 	}
 	stop := errors.New("abort")
-	if err := s.Update(func(d *Data) error { d.Grant = &Grant{}; return stop }); err != stop || pair(t, c) != old {
+	if err := s.Update(t.Context(), func(d *Data) error { d.Grant = &Grant{}; return stop }); !errors.Is(err, stop) || pair(t, c) != old {
 		t.Fatal("partial transaction")
 	}
 	var retained *Data
-	must(t, s.Update(func(d *Data) error {
+	must(t, s.Update(t.Context(), func(d *Data) error {
 		retained = d
 		d.Approvals = map[string]thermostat.Approval{"heater": {Limits: device.Limits{Min: "12", Max: "25"}, Range: device.Range{Min: "16", Max: "22", Precision: "0.5"}}}
 		return nil
 	}))
 	after := pair(t, c)
 	var r record
-	must(t, json.Unmarshal([]byte(after[1]), &r))
-	if r.Version != 1 || r.Marker != "running" || r.InstallationID != initial.InstallationID || r.Revision != 2 || r.Digest != sha256.Sum256([]byte(after[0])) {
+	must(t, strictUnmarshal([]byte(after[1]), &r))
+	if r.Version != 1 || r.Marker != markerClean || r.InstallationID != initial.InstallationID || r.Revision != 2 || r.Digest != sha256.Sum256([]byte(after[0])) {
 		t.Fatal("incorrect installation record")
 	}
 	saved := read(t, s)
 	if !reflect.DeepEqual(saved.Data, *retained) || saved.Revision != 2 {
 		t.Fatal("lost update")
 	}
+	// Mutating returned copies must never affect cached state.
 	clear(retained.Approvals)
 	clear(saved.Data.Approvals)
+	if got := read(t, s); len(got.Data.Approvals) != 1 {
+		t.Fatal("caller mutation leaked into cached snapshot")
+	}
 	must(t, s.Shutdown(t.Context()))
-	if _, err := s.Read(); err == nil {
+	if _, err := s.Read(t.Context()); err == nil {
 		t.Fatal("read after close")
 	}
 	if got := read(t, openStore(t, c)); len(got.Data.Approvals) != 1 || got.Revision != 2 {
@@ -125,21 +130,21 @@ func TestInitRefusesUnsafeDirectories(t *testing.T) {
 				c.InstallationDir = c.StateDir
 			case "nested":
 				c.InstallationDir = filepath.Join(c.StateDir, "nested")
-				must(t, os.Mkdir(c.InstallationDir, 0700))
+				must(t, os.Mkdir(c.InstallationDir, 0o700))
 			case "alias":
 				c.InstallationDir = filepath.Join(t.TempDir(), "alias")
 				must(t, os.Symlink(original.InstallationDir, c.InstallationDir))
 			case "public":
-				must(t, os.Chmod(c.StateDir, 0750))
+				must(t, os.Chmod(c.StateDir, 0o750))
 			case "read only":
-				must(t, os.Chmod(c.InstallationDir, 0500))
-				defer os.Chmod(c.InstallationDir, 0700)
+				must(t, os.Chmod(c.InstallationDir, 0o500))
+				defer func() { _ = os.Chmod(c.InstallationDir, 0o700) }()
 			default:
 				dir := c.StateDir
 				if tc == "nonempty installation" {
 					dir = c.InstallationDir
 				}
-				must(t, os.WriteFile(filepath.Join(dir, ".existing"), []byte("keep"), 0600))
+				must(t, os.WriteFile(filepath.Join(dir, ".existing"), []byte("keep"), 0o600))
 			}
 			if err := Init(c); err == nil {
 				t.Fatal("unsafe init")
@@ -164,7 +169,7 @@ func TestConcurrentTransactions(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 12 {
 		wg.Go(func() {
-			if err := s.Update(func(d *Data) error { return nil }); err != nil {
+			if err := s.Update(t.Context(), func(*Data) error { return nil }); err != nil {
 				t.Error(err)
 			}
 		})
@@ -192,9 +197,9 @@ func TestProcessLocks(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	must(t, s.Update(func(*Data) error { return nil }))
+	must(t, s.Update(t.Context(), func(*Data) error { return nil }))
 	before := pair(t, c)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestProcessLocks$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestProcessLocks$")
 	cmd.Env = append(os.Environ(), "TEST_MIR35_STATE="+c.StateDir, "TEST_MIR35_RECORD="+c.InstallationDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
@@ -222,7 +227,7 @@ func TestCommitFailure(t *testing.T) {
 			}
 			return f.Sync()
 		}
-		if s.Update(func(*Data) error { return nil }) == nil {
+		if s.Update(t.Context(), func(*Data) error { return nil }) == nil {
 			t.Fatal("acknowledged failed flush")
 		}
 		if !slices.Equal(calls, []bool{false, true, false, true}[:failAt]) {
@@ -237,16 +242,30 @@ func TestCommitFailure(t *testing.T) {
 		if (after[0] != before[0]) != (failAt >= 2) || (after[1] != before[1]) != (failAt == 4) {
 			t.Fatalf("incorrect replacement at flush %d", failAt)
 		}
-		if _, err := s.Read(); err == nil {
+		if _, err := s.Read(t.Context()); err == nil {
 			t.Fatal("served failed store")
 		}
-		if s.Update(func(*Data) error { t.Fatal("ran callback after failure"); return nil }) == nil {
+		if s.Update(t.Context(), func(*Data) error { t.Fatal("ran callback after failure"); return nil }) == nil {
 			t.Fatal("retried commit")
 		}
 		s.Close()
-		for range 2 {
-			if _, err := Open(c); err == nil || pair(t, c) != after {
-				t.Fatal("accepted or modified interrupted pair")
+		// Mid-commit torn pairs (failAt 2 and 3) must fail closed until recover.
+		if failAt == 2 || failAt == 3 {
+			for range 2 {
+				if _, err := Open(c); !errors.Is(err, ErrInvalid) || pair(t, c) != after {
+					t.Fatalf("accepted or modified torn pair at flush %d: %v", failAt, err)
+				}
+			}
+		} else {
+			// failAt 1 aborted before any rename (still rev 1); failAt 4 renamed
+			// both files atomically (consistent rev 2).
+			reopened := openStore(t, c)
+			wantRev := uint64(1)
+			if failAt == 4 {
+				wantRev = 2
+			}
+			if got := read(t, reopened).Revision; got != wantRev {
+				t.Fatalf("failAt %d reopened revision %d, want %d", failAt, got, wantRev)
 			}
 		}
 	}
@@ -280,7 +299,7 @@ func TestBoundedSections(t *testing.T) {
 	for i := range 4096 {
 		want.Grant.Spent = append(want.Grant.Spent, sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
 	}
-	must(t, s.Update(func(d *Data) error { *d = want; return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = want; return nil }))
 	if !reflect.DeepEqual(read(t, s).Data, want) {
 		t.Fatal("lost linked data")
 	}
@@ -292,30 +311,31 @@ func TestBoundedSections(t *testing.T) {
 		func(d *Data) { d.Notifications.Queue = slices.Repeat(d.Notifications.Queue, 1025) },
 		func(d *Data) { d.Approvals = map[string]thermostat.Approval{"bad": {}} },
 	} {
-		if err := s.Update(func(d *Data) error { change(d); return nil }); !errors.Is(err, ErrData) || before != pair(t, c) {
+		if err := s.Update(t.Context(), func(d *Data) error { change(d); return nil }); !errors.Is(err, ErrData) || before != pair(t, c) {
 			t.Fatal("invalid update", err)
 		}
 	}
-	must(t, s.Update(func(d *Data) error { *d = Data{}; return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = Data{}; return nil }))
 	if !reflect.DeepEqual(read(t, s).Data, Data{}) {
 		t.Fatal("incomplete cleanup")
 	}
 }
 
-// Normal data commits must never reset a running marker.
-func TestCommitPreservesRunning(t *testing.T) {
+func TestClosePreservesCleanRestart(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	must(t, s.Update(func(*Data) error { return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
+	want := read(t, s)
 	s.Close()
 	var r record
-	must(t, json.Unmarshal([]byte(pair(t, c)[1]), &r))
-	if r.Marker != "running" || r.Revision != 2 {
-		t.Fatal("commit changed lifecycle marker")
+	must(t, strictUnmarshal([]byte(pair(t, c)[1]), &r))
+	if r.Marker != markerClean || r.Revision != 2 {
+		t.Fatalf("unexpected marker=%q rev=%d", r.Marker, r.Revision)
 	}
-	if _, err := Open(c); !errors.Is(err, ErrInvalid) {
-		t.Fatal("reopened running store")
+	reopened := openStore(t, c)
+	if !reflect.DeepEqual(read(t, reopened), want) {
+		t.Fatal("restart after Close lost committed data")
 	}
 }
 
@@ -352,8 +372,13 @@ func TestDataValidationInvariants(t *testing.T) {
 	}{
 		{"access expires zero", func(d *Data) { d.Grant.AccessExpires = 0 }},
 		{"refresh expires zero", func(d *Data) { d.Grant.RefreshExpires = -1 }},
+		{"access equals refresh", func(d *Data) { d.Grant.Access = d.Grant.Refresh }},
+		{"access equals consumed code", func(d *Data) { d.Grant.Access = d.Grant.ConsumedCode }},
+		{"refresh equals consumed code", func(d *Data) { d.Grant.Refresh = d.Grant.ConsumedCode }},
 		{"spent zero digest", func(d *Data) { d.Grant.Spent = []Digest{{}} }},
 		{"spent equals refresh", func(d *Data) { d.Grant.Spent = []Digest{d.Grant.Refresh} }},
+		{"spent equals access", func(d *Data) { d.Grant.Spent = []Digest{d.Grant.Access} }},
+		{"spent equals consumed code", func(d *Data) { d.Grant.Spent = []Digest{d.Grant.ConsumedCode} }},
 		{"spent duplicate", func(d *Data) { d.Grant.Spent = []Digest{{9}, {9}} }},
 		{"duplicate request id", func(d *Data) { d.Requests = append(d.Requests, d.Requests[0]) }},
 		{"request expires zero", func(d *Data) { d.Requests[0].Expires = 0 }},

@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -16,7 +18,7 @@ func TestRedactedDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range []any{cfg, *cfg, cfg.TLS, &cfg.TLS, cfg.HomeAssistant.Token} {
+	for _, v := range []any{cfg, *cfg, cfg.TLS, &cfg.TLS, cfg.HomeAssistant, &cfg.HomeAssistant, cfg.Yandex, &cfg.Yandex, cfg.HomeAssistant.Token} {
 		for _, format := range []string{"%v", "%+v", "%#v"} {
 			if fmt.Sprintf(format, v) != "[redacted]" {
 				t.Errorf("%T with %s did not redact the entire value", v, format)
@@ -30,6 +32,40 @@ func TestRedactedDiagnostics(t *testing.T) {
 				t.Errorf("%T not redacted by %T", v, handler)
 			}
 		}
+	}
+	if text, err := cfg.HomeAssistant.Token.MarshalText(); err != nil || string(text) != "[redacted]" {
+		t.Errorf("Secret.MarshalText = %q, %v", text, err)
+	}
+	if raw, err := json.Marshal(cfg.HomeAssistant.Token); err != nil || string(raw) != `"[redacted]"` {
+		t.Errorf("Secret.MarshalJSON = %q, %v", raw, err)
+	}
+}
+
+func TestPrivateFilePermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		file string
+		mode os.FileMode
+		ok   bool
+	}{
+		{"secret 0600", "ha_token", 0o600, true},
+		{"secret 0640", "ha_token", 0o640, true},
+		{"secret 0644 rejected", "ha_token", 0o644, false},
+		{"secret 0660 rejected", "ha_token", 0o660, false},
+		{"key 0640", "privkey.pem", 0o640, true},
+		{"key 0644 rejected", "privkey.pem", 0o644, false},
+		{"key 0660 rejected", "privkey.pem", 0o660, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, doc := fixture(t, "studio")
+			if err := os.Chmod(filepath.Join(dir, tc.file), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(writeFile(t, filepath.Join(dir, "input.yaml"), []byte(doc)))
+			if (err == nil) != tc.ok {
+				t.Fatalf("mode %#o on %s: err=%v, want ok=%v", tc.mode, tc.file, err, tc.ok)
+			}
+		})
 	}
 }
 
@@ -100,8 +136,8 @@ func TestStorageRechecksAtOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer state.Close()
-	defer record.Close()
+	defer func() { _ = state.Close() }()
+	defer func() { _ = record.Close() }()
 	if err := os.Rename(installation, installation+"-original"); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +151,7 @@ func TestStorageRechecksAtOpen(t *testing.T) {
 	if opened, err := record.Stat("."); err != nil || !os.SameFile(opened, original) {
 		t.Fatal("opened record directory followed a path replacement")
 	}
-	if _, _, err := cfg.OpenStorageDirs(); err != errStorageOverlap {
+	if _, _, err := cfg.OpenStorageDirs(); !errors.Is(err, errStorageOverlap) {
 		t.Errorf("expected overlap after symlink replacement, got %v", err)
 	}
 }

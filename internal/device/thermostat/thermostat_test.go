@@ -302,7 +302,7 @@ func TestPrepareErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			last := Approval{}
-			if tc.err == ErrApproval {
+			if errors.Is(tc.err, ErrApproval) {
 				_, l, _ := tc.d.Thermostat()
 				last = Approval{l, rng("17", "23", "0")}
 			}

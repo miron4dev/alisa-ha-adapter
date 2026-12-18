@@ -28,7 +28,7 @@ type upgradedBody struct{ io.ReadWriteCloser }
 
 func (b upgradedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadWriteCloser.Read(p)
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		err = io.ErrUnexpectedEOF
 	}
 	return n, err

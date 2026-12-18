@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,7 +45,7 @@ func TestStreamChanges(t *testing.T) {
 			t.Fatalf("unexpected stream update: %v", u.Fault)
 		}
 		if len(updates) == 0 {
-			if err := c.RunStream(ctx, nil); err != ErrStreamRunning {
+			if err := c.RunStream(ctx, nil); !errors.Is(err, ErrStreamRunning) {
 				t.Fatalf("second stream: %v", err)
 			}
 			if !slices.Equal(u.Devices, []string{"room", "heater"}) {
@@ -70,7 +71,7 @@ func TestStreamChanges(t *testing.T) {
 			}
 		}
 	})
-	if err != context.Canceled || len(updates) != 5 || c.Snapshot().Generation() != 0 {
+	if !errors.Is(err, context.Canceled) || len(updates) != 5 || c.Snapshot().Generation() != 0 {
 		t.Fatal(err, len(updates))
 	}
 	for i, want := range []string{"21", "22", "22", "", "20"} {
@@ -110,11 +111,11 @@ func TestStreamRecovery(t *testing.T) {
 			cancel()
 		}
 	})
-	if err != context.Canceled || len(updates) != 4 {
+	if !errors.Is(err, context.Canceled) || len(updates) != 4 {
 		t.Fatal(err, len(updates))
 	}
 	for i, want := range []error{nil, ErrTransport, ErrStatus, nil} {
-		if updates[i].Fault != want {
+		if !errors.Is(updates[i].Fault, want) {
 			t.Fatalf("unexpected outcome at %d: %v", i, updates[i].Fault)
 		}
 	}
@@ -186,7 +187,7 @@ func TestStreamRejectsStalePlans(t *testing.T) {
 				t.Fatal("expected changed target")
 			}
 		case 4:
-			if u.Fault != ErrResponse || c.Snapshot().Generation() != 0 {
+			if !errors.Is(u.Fault, ErrResponse) || c.Snapshot().Generation() != 0 {
 				t.Fatal("expected disconnect")
 			}
 		case 5:
@@ -195,11 +196,11 @@ func TestStreamRejectsStalePlans(t *testing.T) {
 			}
 			defer cancel()
 		}
-		if _, err := c.setTemperature(ctx, "heater", plan, basis, nil); err != thermostat.ErrUnavailable {
+		if _, err := c.setTemperature(ctx, "heater", plan, basis, nil); !errors.Is(err, thermostat.ErrUnavailable) {
 			t.Fatalf("stale dispatch at %d: %v", count, err)
 		}
 	}, timing)
-	if err != context.Canceled || count != 5 {
+	if !errors.Is(err, context.Canceled) || count != 5 {
 		t.Fatal(err, count)
 	}
 }
@@ -261,7 +262,7 @@ func TestStreamConcurrentReaders(t *testing.T) {
 	})
 	cancel()
 	readers.Wait()
-	if err != context.Canceled || seen != len(frames) {
+	if !errors.Is(err, context.Canceled) || seen != len(frames) {
 		t.Fatal(err, seen)
 	}
 }
@@ -284,7 +285,7 @@ func TestStreamEventBeforeResult(t *testing.T) {
 		}
 		cancel()
 	})
-	if err != context.Canceled || seen != 1 {
+	if !errors.Is(err, context.Canceled) || seen != 1 {
 		t.Fatalf("err=%v seen=%d", err, seen)
 	}
 }

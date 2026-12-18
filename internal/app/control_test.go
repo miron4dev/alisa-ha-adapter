@@ -2,7 +2,9 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -16,20 +18,23 @@ func runtimeDir(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv("ALISA_HA_RUNTIME_DIR", dir)
 	return dir
 }
 
 func TestControl(t *testing.T) {
 	dir := runtimeDir(t)
-	if err := os.Chmod(dir, 0755); err != nil {
+	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openControl(); err != errRuntime {
+	if _, err := openControl(); !errors.Is(err, errRuntime) {
 		t.Fatal("accepted shared directory")
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
+	if _, err := Health(new(bytes.Buffer)); !errors.Is(err, errRuntime) {
+		t.Fatalf("expected errRuntime from Health on shared dir, got %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "control.sock")
@@ -37,22 +42,22 @@ func TestControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
-	if _, err := lockControl(); err != errSocket {
+	defer func() { _ = lock.Close() }()
+	if _, err := lockControl(); !errors.Is(err, errSocket) {
 		t.Fatal("second server admitted")
 	}
 	if err := os.Symlink(filepath.Join(dir, "other"), path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lock.listen(); err != errSocket {
+	if _, err := lock.listen(t.Context()); !errors.Is(err, errSocket) {
 		t.Fatal("replaced a symlink")
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	for _, ready := range []bool{false, true} {
-		s := controlServer(func() report { return report{Live: true, Ready: ready} })
-		ln, err := lock.listen()
+		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} })
+		ln, err := lock.listen(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,10 +72,10 @@ func TestControl(t *testing.T) {
 		if err := s.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-done; err != http.ErrServerClosed {
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
 			t.Fatal(err)
 		}
-		if _, err := Health(&buf); err != errSocket {
+		if _, err := Health(&buf); !errors.Is(err, errSocket) {
 			t.Fatal("socket survived shutdown")
 		}
 	}
@@ -84,28 +89,28 @@ func TestControlDirectoryReplacement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer lock.Close()
+			defer func() { _ = lock.Close() }()
 			moved := dir + ".moved"
 			var listener net.Listener
 			if scenario == "after_bind" {
-				listener, err = lock.listen()
+				listener, err = lock.listen(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer listener.Close()
+				defer func() { _ = listener.Close() }()
 			}
 			if err := os.Rename(dir, moved); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { os.RemoveAll(moved) })
-			if err := os.Mkdir(dir, 0700); err != nil {
+			t.Cleanup(func() { _ = os.RemoveAll(moved) })
+			if err := os.Mkdir(dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if scenario == "after_bind" {
-				if err := os.WriteFile(filepath.Join(dir, "control.sock"), []byte("keep"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, "control.sock"), []byte("keep"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				listener.Close()
+				_ = listener.Close()
 				if _, err := os.Lstat(filepath.Join(moved, "control.sock")); !os.IsNotExist(err) {
 					t.Error("original socket survived close")
 				}
@@ -116,13 +121,13 @@ func TestControlDirectoryReplacement(t *testing.T) {
 				return
 			}
 			if scenario == "shared" {
-				if err := os.Chmod(dir, 0755); err != nil {
+				if err := os.Chmod(dir, 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if ln, err := lock.listen(); err != errRuntime {
+			if ln, err := lock.listen(t.Context()); !errors.Is(err, errRuntime) {
 				if ln != nil {
-					ln.Close()
+					_ = ln.Close()
 				}
 				t.Fatal("bound a socket after directory replacement")
 			}

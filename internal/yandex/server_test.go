@@ -158,6 +158,9 @@ func TestTLSRotation(t *testing.T) {
 	if expiry, failed := f.server.CertificateStatus(); failed || !expiry.Equal(next.NotAfter) {
 		t.Error("replacement did not clear reload fault")
 	}
+	if !strings.Contains(logs.String(), `"msg":"tls_reloaded"`) {
+		t.Errorf("expected tls_reloaded log entry, got %s", logs.String())
+	}
 	if strings.Count(logs.String(), "tls_reload_failed") != 2 || strings.Contains(logs.String(), "private-marker") {
 		t.Error("missing or unsafe reload fault")
 	}
@@ -310,16 +313,16 @@ func TestStalledClients(t *testing.T) {
 func TestGlobalConnections(t *testing.T) {
 	s := NewServer(&config.Config{}, rejectHandler(t), slog.New(slog.DiscardHandler))
 	for i := range 64 {
-		ip := netip.AddrFrom4([4]byte{192, 0, 2, byte(i / 8)})
+		ip := peerBucket(netip.AddrFrom4([4]byte{192, 0, 2, byte(i / 8)}))
 		if s.connections.acquire(ip) != 0 {
 			t.Fatalf("connection %d rejected", i+1)
 		}
 	}
-	other := netip.MustParseAddr("192.0.2.9")
+	other := peerBucket(netip.MustParseAddr("192.0.2.9"))
 	if s.connections.acquire(other) == 0 {
 		t.Error("allowed 65th connection")
 	}
-	s.connections.release(netip.MustParseAddr("192.0.2.1"))
+	s.connections.release(peerBucket(netip.MustParseAddr("192.0.2.1")))
 	if s.connections.acquire(other) != 0 {
 		t.Error("capacity not released")
 	}

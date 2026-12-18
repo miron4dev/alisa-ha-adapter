@@ -3,6 +3,7 @@ package homeassistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -37,7 +38,7 @@ func TestStreamRequiresAuthChallenge(t *testing.T) {
 		}
 	})
 	timing := streamTiming{setup: time.Second}
-	if live, err := c.session(ctx, 1, nil, timing); live || err != ErrResponse {
+	if live, err := c.session(ctx, 1, nil, timing); live || !errors.Is(err, ErrResponse) {
 		t.Fatalf("unexpected prompt: live=%v err=%v", live, err)
 	}
 	select {
@@ -83,7 +84,7 @@ func TestStreamFaults(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			timing := streamTiming{setup: 2 * time.Second, interval: time.Second, timeout: time.Second, retry: retryDelay}
-			if tc.want == context.DeadlineExceeded {
+			if errors.Is(tc.want, context.DeadlineExceeded) {
 				timing.setup = 300 * time.Millisecond
 			}
 			live := 0
@@ -103,10 +104,10 @@ func TestStreamFaults(t *testing.T) {
 				cancel()
 			}, timing)
 			wantExit := context.Canceled
-			if tc.want == ErrUnauthorized {
+			if errors.Is(tc.want, ErrUnauthorized) {
 				wantExit = ErrUnauthorized
 			}
-			if err != wantExit || fault != tc.want || (live == 1) != tc.live {
+			if !errors.Is(err, wantExit) || !errors.Is(fault, tc.want) || (live == 1) != tc.live {
 				t.Fatalf("run=%v, fault=%v, snapshots=%d", err, fault, live)
 			}
 			journal := s.Journal()
@@ -163,7 +164,7 @@ func TestStreamLossDuringDispatch(t *testing.T) {
 	lock.RUnlock()
 	select {
 	case err := <-done:
-		if err != ErrTransport || c.stream.latest.Load() != nil {
+		if !errors.Is(err, ErrTransport) || c.stream.latest.Load() != nil {
 			t.Fatalf("unexpected session cleanup: %v", err)
 		}
 	case <-ctx.Done():
@@ -190,10 +191,10 @@ func TestStreamSlowUnauthorizedUpgrade(t *testing.T) {
 	timing := streamTiming{setup: 300 * time.Millisecond, retry: func(time.Duration) time.Duration { return 0 }}
 	var faults []error
 	err := c.runStream(ctx, func(u StreamUpdate) { faults = append(faults, u.Fault) }, timing)
-	if err != ErrUnauthorized || len(faults) != 1 || faults[0] != ErrUnauthorized || attempts.Load() != 1 {
+	if !errors.Is(err, ErrUnauthorized) || len(faults) != 1 || !errors.Is(faults[0], ErrUnauthorized) || attempts.Load() != 1 {
 		t.Fatalf("run returned %v, faults %v, attempts %d", err, faults, attempts.Load())
 	}
-	if err := c.RunStream(ctx, nil); err != ErrUnauthorized || attempts.Load() != 1 {
+	if err := c.RunStream(ctx, nil); !errors.Is(err, ErrUnauthorized) || attempts.Load() != 1 {
 		t.Fatal("the rejected client retried on restart")
 	}
 }
@@ -217,18 +218,18 @@ func TestStreamSuspendsRejectedCredential(t *testing.T) {
 				},
 			}
 			err := c.runStream(ctx, func(u StreamUpdate) {
-				if u.Fault != ErrUnauthorized || u.Snapshot.Generation() != 0 {
+				if !errors.Is(u.Fault, ErrUnauthorized) || u.Snapshot.Generation() != 0 {
 					t.Fatal("expected an offline credential fault")
 				}
 				faults++
 			}, timing)
-			if err != ErrUnauthorized || faults != 1 {
+			if !errors.Is(err, ErrUnauthorized) || faults != 1 {
 				t.Fatalf("run returned %v with %d credential faults", err, faults)
 			}
-			if err := c.RunStream(ctx, nil); err != ErrUnauthorized || len(s.Journal()) != 1 {
+			if err := c.RunStream(ctx, nil); !errors.Is(err, ErrUnauthorized) || len(s.Journal()) != 1 {
 				t.Fatal("restarting the same client retried rejected authentication")
 			}
-			if _, err := c.TemperatureUnit(ctx); err != ErrUnauthorized {
+			if _, err := c.TemperatureUnit(ctx); !errors.Is(err, ErrUnauthorized) {
 				t.Fatal("REST retried after WebSocket credential rejection")
 			}
 			// A new client created by an explicit operator restart may reconnect.
@@ -244,7 +245,7 @@ func TestStreamSuspendsRejectedCredential(t *testing.T) {
 				}
 				cancel()
 			})
-			if err != context.Canceled || len(s.Journal()) != 2 {
+			if !errors.Is(err, context.Canceled) || len(s.Journal()) != 2 {
 				t.Fatalf("restart returned %v, attempts %d", err, len(s.Journal()))
 			}
 		})
@@ -290,7 +291,7 @@ func TestStreamHeartbeatAndBackoff(t *testing.T) {
 	go func() {
 		done <- c.runStream(ctx, func(u StreamUpdate) {
 			if len(u.Devices) == 0 {
-				if u.Fault != ErrStatus {
+				if !errors.Is(u.Fault, ErrStatus) {
 					t.Errorf("wrong fault: %v", u.Fault)
 				}
 				return
@@ -300,7 +301,7 @@ func TestStreamHeartbeatAndBackoff(t *testing.T) {
 			} else if c.Current(old, heater) {
 				t.Error("old generation reused despite disconnect")
 			}
-			if u.Snapshot.Generation() == 0 && u.Fault != ErrHeartbeat {
+			if u.Snapshot.Generation() == 0 && !errors.Is(u.Fault, ErrHeartbeat) {
 				t.Errorf("expected heartbeat failure: %v", u.Fault)
 			}
 			change := tracker.Update(u.Snapshot.Climate("°C"))
@@ -324,7 +325,7 @@ func TestStreamHeartbeatAndBackoff(t *testing.T) {
 				cancel()
 			}
 		case err := <-done:
-			if err != context.Canceled || !slices.Equal(transitions, []climate.Status{climate.Online, climate.Offline, climate.Online}) {
+			if !errors.Is(err, context.Canceled) || !slices.Equal(transitions, []climate.Status{climate.Online, climate.Offline, climate.Online}) {
 				t.Fatalf("stream: %v, transitions: %v", err, transitions)
 			}
 			if !slices.Equal(delays, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second, time.Second}) {
@@ -359,12 +360,12 @@ func TestStreamIncompleteMessageWithHealthyPongs(t *testing.T) {
 			cancel()
 		}
 	}, timing)
-	if err != context.Canceled || len(events) != 3 {
+	if !errors.Is(err, context.Canceled) || len(events) != 3 {
 		t.Fatalf("stream returned %v after %d events, journal %+v", err, len(events), s.Journal())
 	}
 	lost := events[1]
 	elapsed := lost.At.Sub(events[0].At)
-	if lost.Fault != ErrMessageTimeout || elapsed < idle+messageTimeout-200*time.Millisecond || elapsed > idle+messageTimeout+time.Second || len(lost.Devices) == 0 {
+	if !errors.Is(lost.Fault, ErrMessageTimeout) || elapsed < idle+messageTimeout-200*time.Millisecond || elapsed > idle+messageTimeout+time.Second || len(lost.Devices) == 0 {
 		t.Fatalf("unexpected disconnect after %v: %v", lost.At.Sub(events[0].At), lost.Fault)
 	}
 	journal := s.Journal()

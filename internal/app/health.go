@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
@@ -38,10 +39,10 @@ type observation struct {
 	report
 }
 
-func (a *adapter) health() report {
+func (a *adapter) health(ctx context.Context) report {
 	// Read storage first. Verification can wait behind a durable commit,
 	// so sample volatile connection and source status afterwards.
-	v, err := a.store.Read()
+	v, err := a.store.Read(ctx)
 	var h report
 	if obs := a.status.Load(); obs != nil {
 		h = obs.report

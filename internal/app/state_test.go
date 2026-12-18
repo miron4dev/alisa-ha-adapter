@@ -45,23 +45,23 @@ func newTestAdapter(t *testing.T) (*adapter, *config.Config) {
 func TestRestoreLink(t *testing.T) {
 	a, c := newTestAdapter(t)
 	store := a.store
-	v, err := store.Read()
+	v, err := store.Read(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	g := storage.Grant{Binding: binding(c, v.InstallationID), Generation: storage.Digest{1}, Access: storage.Digest{2}, Refresh: storage.Digest{3}, ConsumedCode: storage.Digest{4}, AccessExpires: 1, RefreshExpires: time.Now().Unix() + 1000}
 	save := func() {
 		t.Helper()
-		if err := store.Update(func(data *storage.Data) error { data.Grant = &g; return nil }); err != nil {
+		if err := store.Update(t.Context(), func(data *storage.Data) error { data.Grant = &g; return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
 	check := func(linked bool) {
 		t.Helper()
-		if err := a.restore(c); err != nil {
+		if err := a.restore(t.Context(), c); err != nil {
 			t.Fatal(err)
 		}
-		v, err := store.Read()
+		v, err := store.Read(t.Context())
 		if err != nil || (v.Data.Grant != nil) != linked {
 			t.Fatalf("wanted linked=%t, read error %v", linked, err)
 		}
@@ -103,7 +103,7 @@ func TestRestoreLink(t *testing.T) {
 			Projection: storage.Projection{Online: true},
 		},
 	}
-	if err := store.Update(func(data *storage.Data) error {
+	if err := store.Update(t.Context(), func(data *storage.Data) error {
 		data.Grant = &g
 		data.Notifications.Queue = []storage.Notification{validNote, staleNote}
 		return nil
@@ -111,7 +111,7 @@ func TestRestoreLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(true)
-	vAfter, err := store.Read()
+	vAfter, err := store.Read(t.Context())
 	if err != nil || len(vAfter.Data.Notifications.Queue) != 1 || vAfter.Data.Notifications.Queue[0].Device != "heat" {
 		t.Fatalf("expected stale notification pruned on restore, got %+v err=%v", vAfter.Data.Notifications.Queue, err)
 	}

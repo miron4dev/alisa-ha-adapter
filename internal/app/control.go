@@ -1,3 +1,5 @@
+//go:build unix
+
 // Package app composes the running adapter and its private operator interface.
 package app
 
@@ -5,17 +7,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"syscall"
 	"time"
 )
+
+const controlSocketName = "control.sock"
 
 var (
 	errRuntime = errors.New("private runtime directory must be absolute, owned by this user and mode 0700")
@@ -23,57 +25,71 @@ var (
 )
 
 type controlDir struct {
-	*os.File
-	anchor string
+	dir  string
+	root *os.Root
+	lock *os.File
+}
+
+func runtimeDirPath() string {
+	if dir := os.Getenv("ALISA_HA_RUNTIME_DIR"); dir != "" {
+		return filepath.Clean(dir)
+	}
+	return "/run/alisa-ha-adapter"
 }
 
 func openControl() (*controlDir, error) {
-	dir := os.Getenv("ALISA_HA_RUNTIME_DIR")
-	if dir == "" {
-		dir = "/run/alisa-ha-adapter"
-	}
-	dir = filepath.Clean(dir)
-	info, err := os.Lstat(dir)
-	if err != nil || !filepath.IsAbs(dir) || !privateDir(info) {
+	dir := runtimeDirPath()
+	if !filepath.IsAbs(dir) {
 		return nil, errRuntime
 	}
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	info, err := os.Lstat(dir) //nolint:gosec // Runtime directory path is validated as absolute, owner-only 0700, and non-symlink.
+	if err != nil || !privateDir(info) {
+		return nil, errRuntime
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, errRuntime
 	}
-	// Unix bind and connect take paths, not directory descriptors. Address
-	// the open directory by identity, including for automatic unlink on Close.
-	d := &controlDir{File: f, anchor: fmt.Sprintf("/proc/self/fd/%d", f.Fd())}
-	if runtime.GOOS == "darwin" {
-		stat := info.Sys().(*syscall.Stat_t)
-		d.anchor = fmt.Sprintf("/.vol/%d/%d", stat.Dev, stat.Ino)
+	f, err := root.Open(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, errRuntime
 	}
+	d := &controlDir{dir: dir, root: root, lock: f}
 	opened, err := f.Stat()
 	if err != nil || !os.SameFile(info, opened) || !d.valid() {
-		f.Close()
+		_ = d.Close()
 		return nil, errRuntime
 	}
 	return d, nil
 }
 
+func (d *controlDir) Close() error {
+	var err error
+	if d.lock != nil {
+		err = d.lock.Close()
+	}
+	if d.root != nil {
+		err = errors.Join(err, d.root.Close())
+	}
+	return err
+}
+
 func privateDir(info os.FileInfo) bool {
-	return info.Mode() == os.ModeDir|0700 && int(info.Sys().(*syscall.Stat_t).Uid) == os.Geteuid()
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode() == os.ModeDir|0o700 && int(stat.Uid) == os.Geteuid()
 }
 
 func (d *controlDir) valid() bool {
-	opened, err := d.Stat()
+	opened, err := d.lock.Stat()
 	if err != nil || !privateDir(opened) {
 		return false
 	}
-	current, err := os.Lstat(d.Name())
-	if err != nil || !os.SameFile(opened, current) {
-		return false
-	}
-	anchored, err := os.Stat(d.anchor)
-	return err == nil && os.SameFile(opened, anchored)
+	current, err := os.Lstat(d.dir)
+	return err == nil && os.SameFile(opened, current)
 }
 
-func (d *controlDir) socket() string { return filepath.Join(d.anchor, "control.sock") }
+func (d *controlDir) socketPath() string { return filepath.Join(d.dir, controlSocketName) }
 
 // Hold the lock until the listener closes, including stale socket cleanup.
 func lockControl() (*controlDir, error) {
@@ -81,35 +97,55 @@ func lockControl() (*controlDir, error) {
 	if err != nil {
 		return nil, err
 	}
-	if syscall.Flock(int(d.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		d.Close()
+	if syscall.Flock(int(d.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		_ = d.Close()
 		return nil, errSocket
 	}
 	return d, nil
 }
 
-func (d *controlDir) listen() (net.Listener, error) {
+// controlListener unlinks the socket through the original os.Root directory
+// descriptor on Close, so replacing the directory path never unlinks another
+// directory's file.
+type controlListener struct {
+	net.Listener
+	root *os.Root
+}
+
+func (l *controlListener) Close() error {
+	err := l.Listener.Close()
+	if removeErr := l.root.Remove(controlSocketName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		err = errors.Join(err, removeErr)
+	}
+	return err
+}
+
+func (d *controlDir) listen(ctx context.Context) (net.Listener, error) {
 	if !d.valid() {
 		return nil, errRuntime
 	}
-	path := d.socket()
-	info, err := os.Lstat(path)
+	info, err := d.root.Lstat(controlSocketName)
 	if err == nil {
-		if info.Mode()&os.ModeSocket == 0 || os.Remove(path) != nil {
+		if info.Mode()&os.ModeSocket == 0 || d.root.Remove(controlSocketName) != nil {
 			return nil, errSocket
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, errSocket
 	}
-	ln, err := net.Listen("unix", path)
+	path := d.socketPath()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "unix", path)
 	if err != nil {
 		return nil, errSocket
 	}
-	if os.Chmod(path, 0600) != nil || !d.valid() {
-		ln.Close()
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	if os.Chmod(path, 0o600) != nil || !d.valid() {
+		_ = ln.Close()
+		_ = d.root.Remove(controlSocketName)
 		return nil, errSocket
 	}
-	return ln, nil
+	return &controlListener{Listener: ln, root: d.root}, nil
 }
 
 func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -117,29 +153,33 @@ func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer d.Close()
-	path := d.socket()
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode() != os.ModeSocket|0600 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+	defer func() { _ = d.Close() }()
+	info, err := d.root.Lstat(controlSocketName)
+	if err != nil {
 		return nil, errSocket
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || info.Mode() != os.ModeSocket|0o600 || int(stat.Uid) != os.Geteuid() {
+		return nil, errSocket
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", d.socketPath())
 	if err != nil {
 		return nil, errSocket
 	}
 	if !d.valid() {
-		conn.Close()
+		_ = conn.Close()
 		return nil, errRuntime
 	}
 	return conn, nil
 }
 
-func controlServer(health func() report) *http.Server {
+func controlServer(health func(context.Context) report) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		h := health()
+		h := health(r.Context())
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if !h.Ready {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -161,12 +201,18 @@ func Health(out io.Writer) (bool, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/healthz", nil)
-	resp, err := transport.RoundTrip(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/healthz", http.NoBody)
 	if err != nil {
 		return false, errSocket
 	}
-	defer resp.Body.Close()
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		if errors.Is(err, errRuntime) {
+			return false, errRuntime
+		}
+		return false, errSocket
+	}
+	defer func() { _ = resp.Body.Close() }()
 	var h report
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil || json.Unmarshal(body, &h) != nil || !h.Live ||

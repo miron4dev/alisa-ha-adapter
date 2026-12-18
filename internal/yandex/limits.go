@@ -13,14 +13,14 @@ import (
 type budget struct {
 	mu            sync.Mutex
 	limit, active int
-	peers         map[netip.Addr]int
+	peers         map[netip.Prefix]int
 }
 
 func newBudget(limit int) *budget {
-	return &budget{limit: limit, peers: make(map[netip.Addr]int)}
+	return &budget{limit: limit, peers: make(map[netip.Prefix]int)}
 }
 
-func (b *budget) acquire(peer netip.Addr) int {
+func (b *budget) acquire(peer netip.Prefix) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.peers[peer] >= 8 {
@@ -34,7 +34,7 @@ func (b *budget) acquire(peer netip.Addr) int {
 	return 0
 }
 
-func (b *budget) release(peer netip.Addr) {
+func (b *budget) release(peer netip.Prefix) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.active--
@@ -44,13 +44,29 @@ func (b *budget) release(peer netip.Addr) {
 	}
 }
 
-func peerIP(remote string) (netip.Addr, error) {
-	addr, err := netip.ParseAddrPort(remote)
-	return addr.Addr().Unmap(), err
+// peerKey normalizes a remote address into a rate-limit bucket: /32 for IPv4
+// and /64 for IPv6 so one IPv6 host cannot evade per-peer caps by rotating
+// interface identifiers.
+func peerKey(remote string) (netip.Prefix, error) {
+	ap, err := netip.ParseAddrPort(remote)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return peerBucket(ap.Addr()), nil
+}
+
+func peerBucket(addr netip.Addr) netip.Prefix {
+	addr = addr.Unmap()
+	bits := 32
+	if addr.Is6() {
+		bits = 64
+	}
+	p, _ := addr.Prefix(bits)
+	return p.Masked()
 }
 
 type visit struct {
-	peer netip.Addr
+	peer netip.Prefix
 	at   time.Time
 }
 
@@ -61,7 +77,7 @@ type linkLimits struct {
 	authorize, token []visit
 }
 
-func (l *linkLimits) allow(peer netip.Addr, path string, now time.Time) bool {
+func (l *linkLimits) allow(peer netip.Prefix, path string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	window := &l.authorize

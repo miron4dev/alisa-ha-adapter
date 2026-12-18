@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"context"
 	"errors"
 	"os"
 
@@ -26,20 +25,15 @@ func (s *Store) reset() error {
 	if err := d.discard(d.name); err != nil || s.syncFile(d.lock) != nil {
 		return errCommit
 	}
-	if err := d.discard(cleanStage); err != nil {
-		return err
-	}
 	for _, dir := range []directory{d, s.state} {
 		if err := dir.discard(dir.temporary()); err != nil {
 			return err
 		}
 	}
-	s.current.Marker = "running"
-	// commit flushes each directory and verifies the exact new pair.
 	if err := s.commit(fresh(), false); err != nil {
 		return err
 	}
-	return s.mark(context.Background(), "clean")
+	return s.verifyDisk()
 }
 
 // Remove only known adapter files, never subdirectories or link targets.

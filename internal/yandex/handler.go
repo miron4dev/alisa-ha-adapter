@@ -45,7 +45,7 @@ type handler struct {
 
 func newHandler(next http.Handler, logger *slog.Logger) *handler {
 	h := &handler{requests: newBudget(32), next: next, log: logger}
-	rand.Read(h.logKey[:])
+	_, _ = rand.Read(h.logKey[:])
 	return h
 }
 
@@ -59,22 +59,31 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	out := &response{ResponseWriter: w}
 	var id string
 	defer func() {
+		if recover() != nil {
+			// Never log panic values or stack frames: they can carry tokens or payloads.
+			h.log.Error("public_panic", "route", path, "request_id", id)
+			if out.status == 0 {
+				out.reject(r, http.StatusInternalServerError)
+			}
+		}
 		status := out.status
 		if status == 0 {
-			status = 500
+			status = http.StatusInternalServerError
 		}
 		h.log.Info("public request", "route", path, "request_id", id, "status", status, "duration", time.Since(start))
 	}()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if path == "/oauth/authorize" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
-	if strings.HasPrefix(path, "/oauth/") {
+	user := strings.HasPrefix(path, "/v1.0/user/")
+	if user || strings.HasPrefix(path, "/oauth/") {
 		w.Header().Set("Cache-Control", "no-store")
 	}
 
-	peer, err := peerIP(r.RemoteAddr)
+	peer, err := peerKey(r.RemoteAddr)
 	if err != nil {
 		out.reject(r, 400)
 		return
@@ -93,7 +102,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.reject(r, 405)
 		return
 	}
-	user := strings.HasPrefix(path, "/v1.0/user/")
 	if !validMetadata(r, user) {
 		out.reject(r, 400)
 		return

@@ -65,19 +65,36 @@ func storage(ctx context.Context, p *project) error {
 	if err := p.finish(ctx, false); err != nil {
 		return err
 	}
-	// A clean restart accepts the same installation. Compare the exact state
-	// and digest before and after SIGKILL, without exporting either file.
+	// Ordinary idle crash (SIGKILL) preserves the clean pair and restarts cleanly
+	// without forcing destructive recovery.
 	if err := p.startReady(ctx); err != nil {
 		return err
 	}
-	if err := p.offline(ctx, nil, "cp /state/state.json /offline/live && cp /installation/installation.json /offline/running"); err != nil {
+	if err := p.offline(ctx, nil, "cp /state/state.json /offline/live && cp /installation/installation.json /offline/clean"); err != nil {
 		return err
 	}
 	if err := p.finish(ctx, true); err != nil {
 		return err
 	}
-	const intact = `cmp /offline/live /state/state.json && cmp /offline/running /installation/installation.json &&
- grep -q '"marker":"running"' /installation/installation.json &&
+	const cleanAfterCrash = `cmp /offline/live /state/state.json && cmp /offline/clean /installation/installation.json &&
+ grep -q '"marker":"clean"' /installation/installation.json &&
+ grep -q "$(sha256sum /state/state.json | cut -d' ' -f1)" /installation/installation.json`
+	if err := p.offline(ctx, nil, cleanAfterCrash); err != nil {
+		return err
+	}
+	if err := p.startReady(ctx); err != nil {
+		return err
+	}
+	if err := p.finish(ctx, false); err != nil {
+		return err
+	}
+	// An interrupted revocation ("marker":"revoking") must fail closed and require
+	// explicit offline recovery before the adapter can serve again.
+	if err := p.offline(ctx, nil, `sed 's/"marker":"clean"/"marker":"revoking"/' /installation/installation.json > /offline/revoking && cp /offline/revoking /installation/installation.json && chmod 0600 /installation/installation.json`); err != nil {
+		return err
+	}
+	const intact = `cmp /offline/live /state/state.json && cmp /offline/revoking /installation/installation.json &&
+ grep -q '"marker":"revoking"' /installation/installation.json &&
  grep -q "$(sha256sum /state/state.json | cut -d' ' -f1)" /installation/installation.json`
 	for range 2 {
 		if err := p.rejected(ctx); err != nil {

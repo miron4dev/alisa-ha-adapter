@@ -49,7 +49,7 @@ func serveSimulator() error {
 	if err != nil {
 		return err
 	}
-	defer control.Close()
+	defer func() { _ = control.Close() }()
 	// Synchronize updates with external health observations, without
 	// sleeps between compact events or any adapter-side test hooks.
 	live := make(chan simulator.Frame)
@@ -148,7 +148,7 @@ func program(sessions ...simulator.Session) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusNoContent {
 		return errAssertion
 	}
@@ -160,7 +160,7 @@ func journal() ([]simulator.Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var records []simulator.Record
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&records) != nil || records == nil {
 		return nil, errAssertion
@@ -179,7 +179,7 @@ func (m mock) probeAdmin() error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		return errAssertion
 	}
@@ -194,7 +194,7 @@ func (m mock) prepareSimulator() error {
 	if err != nil {
 		return err
 	}
-	ack.Body.Close()
+	_ = ack.Body.Close()
 	if ack.StatusCode != http.StatusNoContent {
 		return errAssertion
 	}
@@ -204,7 +204,7 @@ func (m mock) prepareSimulator() error {
 	}
 	resp, err := wrong.request("GET", "/", "", false)
 	if resp != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	var unknown x509.UnknownAuthorityError
 	if !errors.As(err, &unknown) {

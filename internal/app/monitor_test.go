@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,7 +59,7 @@ func TestSubscriptionUnitRejection(t *testing.T) {
 			wait := func(fault, credential string, connected bool) {
 				t.Helper()
 				for {
-					h := a.health()
+					h := a.health(ctx)
 					if h.Fault == fault && h.Credential == credential && h.Connected == connected && h.Ready == (fault == "") {
 						return
 					}
@@ -80,15 +81,15 @@ func TestSubscriptionUnitRejection(t *testing.T) {
 			}
 			wait("ha_unauthorized", "rejected", false)
 			close(drop)
-			if _, err := a.ha.TemperatureUnit(ctx); err != homeassistant.ErrUnauthorized {
+			if _, err := a.ha.TemperatureUnit(ctx); !errors.Is(err, homeassistant.ErrUnauthorized) {
 				t.Fatal("REST rejection forgotten")
 			}
 			for {
 				err := a.ha.RunStream(ctx, nil)
-				if err == homeassistant.ErrUnauthorized {
+				if errors.Is(err, homeassistant.ErrUnauthorized) {
 					break
 				}
-				if err != homeassistant.ErrStreamRunning || ctx.Err() != nil {
+				if !errors.Is(err, homeassistant.ErrStreamRunning) || ctx.Err() != nil {
 					t.Fatalf("stream did not stop on rejection: %v", err)
 				}
 				time.Sleep(10 * time.Millisecond)

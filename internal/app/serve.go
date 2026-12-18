@@ -67,41 +67,41 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	}
 	defer store.Close()
 	a := &adapter{reg: reg, ha: ha, store: store}
-	if err := a.restore(c); err != nil {
-		return a.abandonStartup(err)
+	if err := a.restore(ctx, c); err != nil {
+		return a.abandonStartup(ctx, err)
 	}
 
 	// No worker has been admitted yet. A bind error can finish an empty
 	// drain without forcing destructive recovery for a port conflict.
-	private, err := lock.listen()
+	private, err := lock.listen(ctx)
 	if err != nil {
-		return a.abandonStartup(err)
+		return a.abandonStartup(ctx, err)
 	}
 	defer func() { _ = private.Close() }()
 	public, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.Listen)
 	if err != nil {
 		_ = private.Close()
-		return a.abandonStartup(errors.New("public HTTPS listener unavailable"))
+		return a.abandonStartup(ctx, errors.New("public HTTPS listener unavailable"))
 	}
 	return a.run(ctx, c, public, private, stdout, drainTimeout)
 }
 
-func (a *adapter) abandonStartup(cause error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+func (a *adapter) abandonStartup(ctx context.Context, cause error) error {
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainTimeout)
 	defer cancel()
-	return errors.Join(cause, a.store.Shutdown(ctx))
+	return errors.Join(cause, a.store.Shutdown(shutdownCtx))
 }
 
 func (a *adapter) run(ctx context.Context, c *config.Config, public, private net.Listener, stdout io.Writer, timeout time.Duration) error {
 	logs := newLogQueue(128)
-	logCtx, stopLogs := context.WithCancel(context.Background())
+	logCtx, stopLogs := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopLogs()
 	logged := make(chan struct{})
 	go logs.run(logCtx, stdout, logged)
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
 	a.public = yandex.NewServer(c, http.NotFoundHandler(), a.log)
 	control := controlServer(a.health)
-	worker, stop := context.WithCancel(context.Background())
+	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	// Collect both Serve loops (including the certificate reloader), both
 	// HTTP drains and the HA monitor under one deadline.
@@ -133,7 +133,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 			fault = "unexpected_stop"
 		}
 	}
-	drain, cancel := context.WithTimeout(context.Background(), timeout)
+	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	stop()
 	go func() { done <- listenerResult(a.public.Shutdown(drain), publicFailure) }()

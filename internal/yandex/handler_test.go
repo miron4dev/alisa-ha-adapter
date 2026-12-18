@@ -92,6 +92,31 @@ func TestDispatch(t *testing.T) {
 		if w.Code != 204 {
 			t.Errorf("%s %s: %d", tc.method, tc.path, w.Code)
 		}
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("missing nosniff header: %v", w.Header())
+		}
+	}
+}
+
+func TestPanicRecoverySanitizesLogs(t *testing.T) {
+	var logs bytes.Buffer
+	h := newHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("secret-token-value-must-not-appear")
+	}), slog.New(slog.NewJSONHandler(&logs, nil)))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, request("GET", discovery, ""))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("got status %d, want 500", w.Code)
+	}
+	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing security headers on /v1.0/user/*: %v", w.Header())
+	}
+	out := logs.String()
+	if !strings.Contains(out, `"msg":"public_panic"`) {
+		t.Fatalf("missing public_panic log: %s", out)
+	}
+	if strings.Contains(out, "secret-token-value-must-not-appear") {
+		t.Fatalf("panic value leaked into logs: %s", out)
 	}
 }
 

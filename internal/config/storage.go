@@ -23,15 +23,15 @@ func (c *Config) OpenStorageDirs() (state, installation *os.Root, err error) {
 	}
 	installation, err = os.OpenRoot(c.InstallationDir)
 	if err != nil {
-		state.Close()
+		_ = state.Close()
 		return nil, nil, errStorageOpen
 	}
 	if err = checkAncestors(state, installation); err == nil {
 		err = checkAncestors(installation, state)
 	}
 	if err != nil {
-		state.Close()
-		installation.Close()
+		_ = state.Close()
+		_ = installation.Close()
 		return nil, nil, err
 	}
 	return state, installation, nil

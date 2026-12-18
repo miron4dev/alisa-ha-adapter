@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"log/slog"
 	"maps"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,14 +18,14 @@ import (
 )
 
 type adapter struct {
-	reg    *device.Registry
-	ha     *homeassistant.Client
-	store  *storage.Store
-	public *yandex.Server
-	log    *slog.Logger
-	status atomic.Pointer[observation]
-	// Only startup and the stream monitor update the committed limits.
-	saved map[string]thermostat.Approval
+	reg     *device.Registry
+	ha      *homeassistant.Client
+	store   *storage.Store
+	public  *yandex.Server
+	log     *slog.Logger
+	status  atomic.Pointer[observation]
+	savedMu sync.Mutex
+	saved   map[string]thermostat.Approval
 }
 
 // The installation digest has fixed width. The validated origin and client
@@ -33,31 +34,36 @@ func binding(c *config.Config, id storage.Digest) storage.Digest {
 	return sha256.Sum256(append(id[:], c.HomeAssistant.URL+"\x00"+c.Yandex.SkillID+"\x00"+c.Yandex.OAuthClientID...))
 }
 
-func (a *adapter) restore(c *config.Config) error {
-	v, err := a.store.Read()
+func (a *adapter) restore(ctx context.Context, c *config.Config) error {
+	v, err := a.store.Read(ctx)
 	if err != nil {
 		return err
 	}
 	if g := v.Data.Grant; g != nil {
 		key := binding(c, v.InstallationID)
 		if key != g.Binding || g.RefreshExpires <= time.Now().Unix() {
-			if err := a.store.Revoke(context.Background(), g.Generation); err != nil {
+			if err := a.store.Revoke(ctx, g.Generation); err != nil {
 				return err
 			}
-		} else if _, err := a.store.PendingNotifications(key, g.Generation, a.reg); err != nil {
+		} else if _, err := a.store.PendingNotifications(ctx, key, g.Generation, a.reg); err != nil {
 			return err
 		}
 	}
-	a.saved = v.Data.Approvals
-	if err := a.ha.RestoreApprovals(a.saved); err != nil {
+	a.savedMu.Lock()
+	a.saved = maps.Clone(v.Data.Approvals)
+	restored := maps.Clone(a.saved)
+	a.savedMu.Unlock()
+	if err := a.ha.RestoreApprovals(restored); err != nil {
 		return err
 	}
-	return a.persistLimits()
+	return a.persistLimits(ctx)
 }
 
 // Rebuild from the approved ranges, never from unverified HA attributes.
 // This also discards removed bindings and explicitly revised limits.
-func (a *adapter) persistLimits() error {
+func (a *adapter) persistLimits(ctx context.Context) error {
+	a.savedMu.Lock()
+	defer a.savedMu.Unlock()
 	next := make(map[string]thermostat.Approval)
 	for _, d := range a.reg.Devices() {
 		if approval, ok := a.ha.ThermostatApproval(d.ID()); ok {
@@ -67,7 +73,7 @@ func (a *adapter) persistLimits() error {
 	if maps.Equal(next, a.saved) {
 		return nil
 	}
-	if err := a.store.Update(func(data *storage.Data) error {
+	if err := a.store.Update(ctx, func(data *storage.Data) error {
 		data.Approvals = next
 		return nil
 	}); err != nil {

@@ -2,12 +2,10 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -17,22 +15,18 @@ func TestCleanRestart(t *testing.T) {
 	must(t, Init(c))
 	initial := pair(t, c)
 	s := openStore(t, c)
-	running := pair(t, c)
-	var r record
-	must(t, json.Unmarshal([]byte(initial[1]), &r))
-	r.Marker = "running"
-	if running != [2]string{initial[0], encode(t, r)} {
-		t.Fatal("startup changed more than the marker")
+	if pair(t, c) != initial {
+		t.Fatal("startup mutated clean storage pair")
 	}
-	must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
 	want := read(t, s)
 	offline := errors.New("HA offline")
-	if s.Do(func(context.Context) error { return offline }) != offline {
+	if !errors.Is(s.Do(t.Context(), func(context.Context) error { return offline }), offline) {
 		t.Fatal("lost transport error")
 	}
-	must(t, s.Do(func(ctx context.Context) error { return ctx.Err() }))
+	must(t, s.Do(t.Context(), func(ctx context.Context) error { return ctx.Err() }))
 	must(t, s.Shutdown(t.Context()))
-	if err := s.Do(func(context.Context) error { t.Fatal("work after shutdown"); return nil }); err == nil {
+	if err := s.Do(t.Context(), func(context.Context) error { t.Fatal("work after shutdown"); return nil }); err == nil {
 		t.Fatal("admitted after shutdown")
 	}
 	restarted := openStore(t, c)
@@ -50,11 +44,11 @@ func TestDrainRevocation(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
 	worker := make(chan error, 1)
 	ready := make(chan struct{})
 	go func() {
-		worker <- s.Do(func(ctx context.Context) error {
+		worker <- s.Do(t.Context(), func(ctx context.Context) error {
 			close(ready)
 			<-ctx.Done()
 			return ctx.Err()
@@ -73,10 +67,10 @@ func TestDrainRevocation(t *testing.T) {
 	go func() { revoked <- s.Revoke(t.Context(), Digest{2}) }()
 	<-writing
 	go func() { stopped <- s.Shutdown(t.Context()) }()
-	if err := <-worker; err != context.Canceled {
+	if err := <-worker; !errors.Is(err, context.Canceled) {
 		t.Fatal("worker was not cancelled")
 	}
-	if err := s.Update(func(*Data) error { t.Fatal("new writer"); return nil }); err != errClosed {
+	if err := s.Update(t.Context(), func(*Data) error { t.Fatal("new writer"); return nil }); !errors.Is(err, errClosed) {
 		t.Fatal("admission still open")
 	}
 	select {
@@ -99,7 +93,7 @@ func TestDrainTimeout(t *testing.T) {
 	writing, resume := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Update(func(*Data) error {
+		done <- s.Update(t.Context(), func(*Data) error {
 			close(writing)
 			<-resume
 			return nil
@@ -112,38 +106,40 @@ func TestDrainTimeout(t *testing.T) {
 		t.Fatal("missed drain timeout", err)
 	}
 	s.Close()
-	if err := Recover(c); err != ErrBusy {
+	if err := Recover(c); !errors.Is(err, ErrBusy) {
 		t.Fatal("released lock with live writer", err)
 	}
 	close(resume)
 	if <-done == nil || s.Shutdown(t.Context()) == nil {
 		t.Fatal("late writer or second shutdown succeeded")
 	}
+	// Once the aborted writer exits without mutating disk, locks release and
+	// the last atomically committed clean pair remains valid.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, err := Open(c)
-		if err != ErrBusy || time.Now().After(deadline) {
-			if err != ErrInvalid {
-				t.Fatal("timed-out run reopened or did not release locks", err)
-			}
+		reopened, err := Open(c)
+		if !errors.Is(err, ErrBusy) || time.Now().After(deadline) {
+			must(t, err)
+			reopened.Close()
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
 }
 
-// Abort is the terminal-failure stop. It drains like Shutdown but must leave
-// the run unclean so the next start requires offline recovery.
-func TestAbortNeverMarksClean(t *testing.T) {
+// Abort is the terminal-failure stop. It drains like Shutdown but never
+// writes, so the last committed pair stays valid for the next start.
+func TestAbortLeavesStoreUntouched(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
-	running := pair(t, c)
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
+	want := read(t, s)
+	committed := pair(t, c)
 	worker := make(chan error, 1)
 	ready := make(chan struct{})
 	go func() {
-		worker <- s.Do(func(ctx context.Context) error {
+		worker <- s.Do(t.Context(), func(ctx context.Context) error {
 			close(ready)
 			<-ctx.Done()
 			return ctx.Err()
@@ -161,31 +157,31 @@ func TestAbortNeverMarksClean(t *testing.T) {
 	default:
 		t.Fatal("abort did not latch terminal failure")
 	}
-	if err := s.Update(func(*Data) error { t.Fatal("new writer"); return nil }); err == nil {
+	if err := s.Update(t.Context(), func(*Data) error { t.Fatal("new writer"); return nil }); err == nil {
 		t.Fatal("admission still open")
 	}
-	if s.Abort(t.Context()) != errClosed || s.Shutdown(t.Context()) != errClosed {
+	if !errors.Is(s.Abort(t.Context()), errClosed) || !errors.Is(s.Shutdown(t.Context()), errClosed) {
 		t.Fatal("stopped store finalized again")
 	}
-	if pair(t, c) != running {
-		t.Fatal("abort rewrote the store or published a clean marker")
+	if pair(t, c) != committed {
+		t.Fatal("abort rewrote the store")
 	}
-	// Both locks are free, but the unclean run must not reopen.
-	if _, err := Open(c); err != ErrInvalid {
-		t.Fatal("aborted run reopened without recovery", err)
+	// Both locks are free and the last commit reopens unchanged.
+	reopened := openStore(t, c)
+	if !reflect.DeepEqual(read(t, reopened), want) {
+		t.Fatal("aborted run lost committed data")
 	}
-	must(t, Recover(c))
 }
 
 func TestAbortTimeout(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	running := pair(t, c)
+	committed := pair(t, c)
 	writing, resume := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- s.Update(func(d *Data) error {
+		done <- s.Update(t.Context(), func(d *Data) error {
 			close(writing)
 			<-resume
 			*d = linked()
@@ -198,23 +194,26 @@ func TestAbortTimeout(t *testing.T) {
 	if err := s.Abort(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("abort waited past its deadline", err)
 	}
-	if err := Recover(c); err != ErrBusy {
+	if err := Recover(c); !errors.Is(err, ErrBusy) {
 		t.Fatal("released lock with live writer", err)
 	}
 	close(resume)
 	if err := <-done; !errors.Is(err, errClosed) {
 		t.Fatal("late writer committed after abort", err)
 	}
-	if pair(t, c) != running {
+	if pair(t, c) != committed {
 		t.Fatal("late writer changed the store")
 	}
+	// Once the late writer exits, locks release and the last commit reopens.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, err := Open(c)
-		if err != ErrBusy || time.Now().After(deadline) {
-			if err != ErrInvalid {
-				t.Fatal("aborted run reopened or did not release locks", err)
+		reopened, err := Open(c)
+		if !errors.Is(err, ErrBusy) || time.Now().After(deadline) {
+			must(t, err)
+			if !reflect.DeepEqual(read(t, reopened).Data, Data{}) {
+				t.Fatal("late writer survived abort")
 			}
+			reopened.Close()
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -227,7 +226,7 @@ func TestUnsafeRevocation(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
 			s := openStore(t, c)
-			must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
 			before := pair(t, c)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -235,20 +234,26 @@ func TestUnsafeRevocation(t *testing.T) {
 			case "cancelled":
 				cancel()
 			case "permissions":
-				must(t, os.Chmod(c.StateDir, 0500))
-				must(t, os.Chmod(c.InstallationDir, 0500))
+				must(t, os.Chmod(c.StateDir, 0o500))
+				must(t, os.Chmod(c.InstallationDir, 0o500))
 			case "between commits":
+				// Let phase 1 ("revoking") succeed, then fail phase 2's
+				// installation.json staging flush after state.json is replaced.
+				instTmpFlushes := 0
 				s.syncFile = func(f *os.File) error {
 					if filepath.Base(f.Name()) == s.installation.temporary() {
-						return errors.New("flush failure")
+						instTmpFlushes++
+						if instTmpFlushes == 2 {
+							return errors.New("flush failure")
+						}
 					}
 					return f.Sync()
 				}
 			}
 			err := s.Revoke(ctx, Digest{2})
-			must(t, os.Chmod(c.StateDir, 0700))
-			must(t, os.Chmod(c.InstallationDir, 0700))
-			if err == nil || s.ctx.Err() == nil || s.Revoke(t.Context(), Digest{2}) == nil {
+			must(t, os.Chmod(c.StateDir, 0o700))
+			must(t, os.Chmod(c.InstallationDir, 0o700))
+			if err == nil || s.Revoke(t.Context(), Digest{2}) == nil {
 				t.Fatal("unsafe run continued")
 			}
 			select {
@@ -256,16 +261,35 @@ func TestUnsafeRevocation(t *testing.T) {
 			default:
 				t.Fatal("no failure signal")
 			}
+			select {
+			case <-s.closed:
+			default:
+				t.Fatal("work channel not closed on failure")
+			}
 			if s.Shutdown(t.Context()) == nil {
 				t.Fatal("clean shutdown after failed revoke")
 			}
 			after := pair(t, c)
-			if after[1] != before[1] || (after[0] != before[0]) != (stage == "between commits") {
-				t.Fatal("unexpected failed commit boundary")
-			}
-			for range 2 {
-				if _, err := Open(c); err != ErrInvalid || pair(t, c) != after {
-					t.Fatal("restarted after failed revoke")
+			switch stage {
+			case "cancelled", "between commits":
+				if (after[0] != before[0]) != (stage == "between commits") {
+					t.Fatal("unexpected state boundary")
+				}
+				var r record
+				must(t, strictUnmarshal([]byte(after[1]), &r))
+				if r.Marker != markerRevoking {
+					t.Fatalf("expected revoking marker on disk, got %q", r.Marker)
+				}
+				for range 2 {
+					if _, err := Open(c); !errors.Is(err, ErrInvalid) || pair(t, c) != after {
+						t.Fatalf("restarted after failed revoke (%s): %v", stage, err)
+					}
+				}
+			case "permissions":
+				// Read-only directories prevented any write; the live store
+				// latched terminal failure and refused further operations.
+				if after != before {
+					t.Fatal("modified read-only storage")
 				}
 			}
 		})
@@ -273,21 +297,22 @@ func TestUnsafeRevocation(t *testing.T) {
 }
 
 func TestLifecycleFlushFailure(t *testing.T) {
-	for _, phase := range []string{"startup", "shutdown", "recovery"} {
+	for _, phase := range []string{"revoke", "recovery"} {
 		t.Run(phase, func(t *testing.T) {
-			flushes := 2
-			if phase == "shutdown" {
-				flushes = 3
-			} else if phase == "recovery" {
-				flushes = 8
+			flushes := 5 // recovery: discard dir sync + 4 commit flushes
+			if phase == "revoke" {
+				flushes = 6 // phase 1 (2 flushes) + phase 2 commit (4 flushes)
 			}
 			for at := 1; at <= flushes; at++ {
 				c := dirs(t)
 				must(t, Init(c))
-				s, err := acquire(c)
-				must(t, err)
-				if phase == "shutdown" {
-					must(t, s.start())
+				s := openStore(t, c)
+				must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
+				if phase == "recovery" {
+					must(t, s.Shutdown(t.Context()))
+					var err error
+					s, err = acquire(c)
+					must(t, err)
 				}
 				n := 0
 				s.syncFile = func(f *os.File) error {
@@ -297,137 +322,29 @@ func TestLifecycleFlushFailure(t *testing.T) {
 					}
 					return f.Sync()
 				}
-				switch phase {
-				case "startup":
-					err = s.start()
-				case "shutdown":
-					err = s.Shutdown(t.Context())
-				case "recovery":
+				var err error
+				if phase == "revoke" {
+					err = s.Revoke(t.Context(), Digest{2})
+				} else {
 					err = s.reset()
 				}
 				s.Close()
 				if err == nil {
-					t.Fatal("accepted failed flush", at)
+					t.Fatalf("%s accepted failed flush %d", phase, at)
 				}
-				// Failure before the first startup rename never began a run.
-				if phase != "startup" || at != 1 {
+				// Every intermediate flush after phase 1 rename (revoke 2..5) and
+				// after discarding installation.json (recovery 1..4) must block startup.
+				mustBlock := (phase == "revoke" && at >= 2 && at <= 5) || (phase == "recovery" && at <= 4)
+				if mustBlock {
 					for range 2 {
-						if _, err := Open(c); err != ErrInvalid {
-							t.Fatal("reopened unconfirmed pair", at, err)
+						if _, err := Open(c); !errors.Is(err, ErrInvalid) {
+							t.Fatalf("%s reopened unconfirmed pair at flush %d: %v", phase, at, err)
 						}
 					}
 				}
 				must(t, Recover(c))
 				must(t, openStore(t, c).Shutdown(t.Context()))
 			}
-		})
-	}
-}
-
-func TestLostDirectoryAccessAtFinalFlush(t *testing.T) {
-	c := dirs(t)
-	must(t, Init(c))
-	s := openStore(t, c)
-	n := 0
-	s.syncFile = func(f *os.File) error {
-		n++
-		if n == 3 {
-			must(t, os.Chmod(c.InstallationDir, 0500))
-			return errors.New("lost access")
-		}
-		return f.Sync()
-	}
-	err := s.Shutdown(t.Context())
-	must(t, os.Chmod(c.InstallationDir, 0700))
-	if err == nil {
-		t.Fatal("acknowledged failed final flush")
-	}
-	for range 2 {
-		if _, err := Open(c); err != ErrInvalid {
-			t.Fatal("accepted unconfirmed clean marker", err)
-		}
-	}
-	must(t, Recover(c))
-}
-
-func TestVisibleFinalWriteFailure(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		wantStateSync bool
-		wantErr       error
-	}{
-		{"rename", false, errCommit},
-		{"chmod", false, errCommit},
-		{"rename sync fails", true, errCommit},
-		{"chmod sync fails", true, errCommit},
-		{"installation unavailable", true, errCommit},
-		{"state sync fails", true, errQuarantine},
-		{"both unavailable", false, errQuarantine},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := dirs(t)
-			must(t, Init(c))
-			s := openStore(t, c)
-			must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
-			old := read(t, s)
-			var visible, stateSync bool
-			s.writeFinal = func(f *os.File, data []byte) (int, error) {
-				_, err := f.Write(data)
-				must(t, err)
-				visible = true
-				// Closing individual handles denies the corresponding operations
-				// without changing on-disk permissions or releasing either lock.
-				switch tc.name {
-				case "rename", "rename sync fails":
-				case "chmod", "chmod sync fails":
-					must(t, s.installation.root.Close())
-				default:
-					must(t, s.installation.root.Close())
-					must(t, f.Close())
-					if tc.name == "both unavailable" {
-						must(t, s.state.root.Close())
-					}
-				}
-				return 0, syscall.EIO
-			}
-			s.syncFile = func(f *os.File) error {
-				if visible {
-					if f == s.state.lock {
-						stateSync = true
-						if tc.name == "state sync fails" {
-							return syscall.EIO
-						}
-					} else if tc.name == "rename sync fails" || tc.name == "chmod sync fails" {
-						return syscall.EIO
-					}
-				}
-				return f.Sync()
-			}
-			err := s.Shutdown(t.Context())
-			if !visible || err != tc.wantErr || stateSync != tc.wantStateSync {
-				t.Fatalf("visible=%t, error=%v, state directory sync=%t", visible, err, stateSync)
-			}
-			select {
-			case <-s.Failed():
-			default:
-				t.Fatal("final write failure was not latched")
-			}
-			if tc.name == "both unavailable" {
-				// There was nowhere to persist the failure. Do not start it.
-				r := s.current
-				r.Marker = "clean"
-				if pair(t, c) != [2]string{encode(t, old), encode(t, r)} {
-					t.Fatal("expected an indistinguishable clean pair")
-				}
-			} else {
-				for range 2 {
-					if _, err := Open(c); err != ErrInvalid {
-						t.Fatalf("reopened linked pair after failed write: %v", err)
-					}
-				}
-			}
-			must(t, Recover(c))
-			checkReset(t, c, old.InstallationID)
 		})
 	}
 }

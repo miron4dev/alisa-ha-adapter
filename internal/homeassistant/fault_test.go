@@ -3,6 +3,7 @@ package homeassistant
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,11 +20,11 @@ import (
 
 func checkBoth(t *testing.T, c *Client, read, write error) {
 	t.Helper()
-	if _, err := c.Read(t.Context(), heater); err != read {
+	if _, err := c.Read(t.Context(), heater); !errors.Is(err, read) {
 		t.Errorf("read: %v, want %v", err, read)
 	}
 	p, basis := planned(t, c)
-	if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); err != write {
+	if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); !errors.Is(err, write) {
 		t.Errorf("write: %v, want %v", err, write)
 	}
 }
@@ -37,7 +38,7 @@ func checkUpgradeFailure(t *testing.T, c *Client, want error) {
 		conn.CloseNow()
 		t.Fatal("unexpected upgrade")
 	}
-	if err != want {
+	if !errors.Is(err, want) {
 		t.Fatalf("upgrade: %v, want %v", err, want)
 	}
 }
@@ -126,11 +127,11 @@ func TestCanceledBeforeDispatch(t *testing.T) {
 	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("canceled call reached HA") })
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.Read(ctx, sensor); err != context.Canceled {
+	if _, err := c.Read(ctx, sensor); !errors.Is(err, context.Canceled) {
 		t.Errorf("read: %v", err)
 	}
 	p, basis := planned(t, c)
-	if _, err := c.setTemperature(ctx, "heater", p, basis, nil); err != context.Canceled {
+	if _, err := c.setTemperature(ctx, "heater", p, basis, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("write: %v", err)
 	}
 }
@@ -228,10 +229,10 @@ func TestInFlightCancellation(t *testing.T) {
 			}
 			start := time.Now()
 			_, err := c.setTemperature(ctx, "heater", plan, basis, nil)
-			if err != want || time.Since(start) > time.Second {
+			if !errors.Is(err, want) || time.Since(start) > time.Second {
 				t.Fatalf("write: %v after %v", err, time.Since(start))
 			}
-			if _, err := c.Read(ctx, heater); err != want || calls.Load() != 1 {
+			if _, err := c.Read(ctx, heater); !errors.Is(err, want) || calls.Load() != 1 {
 				t.Fatalf("readback: %v, %d calls", err, calls.Load())
 			}
 		})
@@ -255,7 +256,7 @@ func TestTruncatedServiceResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, basis := planned(t, c)
-	if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); err != ErrTransport || calls.Load() != 1 {
+	if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); !errors.Is(err, ErrTransport) || calls.Load() != 1 {
 		t.Fatalf("write: %v, %d calls", err, calls.Load())
 	}
 }
@@ -294,7 +295,7 @@ func TestUnsolicitedResponseBytesStayOutOfLogs(t *testing.T) {
 		}
 		// Wait for the transport to finish processing the extra bytes.
 		// The response body can reach the caller before the read loop exits.
-		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Errorf("expected client to close the connection, got %v", err)
 		}
 	})

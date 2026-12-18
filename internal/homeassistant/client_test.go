@@ -2,6 +2,7 @@ package homeassistant
 
 import (
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -79,7 +80,7 @@ func TestTemperatureUnit(t *testing.T) {
 			w.WriteHeader(tc.status)
 			io.WriteString(w, tc.body)
 		})
-		if got, err := c.TemperatureUnit(t.Context()); got != tc.want || err != tc.err {
+		if got, err := c.TemperatureUnit(t.Context()); got != tc.want || !errors.Is(err, tc.err) {
 			t.Errorf("unit = %q, %v, want %q, %v", got, err, tc.want, tc.err)
 		}
 	}
@@ -111,7 +112,7 @@ func TestReadBindings(t *testing.T) {
 		io.WriteString(w, `{"entity_id":"climate.backup","state":"off","attributes":{}}`)
 	})
 	for _, id := range []string{"", "sensor.other", "../states", sensor + "/..", heater + "?all"} {
-		if _, err := c.Read(t.Context(), id); err != ErrDenied {
+		if _, err := c.Read(t.Context(), id); !errors.Is(err, ErrDenied) {
 			t.Errorf("%q: %v", id, err)
 		}
 	}
@@ -133,16 +134,15 @@ func TestInvalidConfig(t *testing.T) {
 		{URL: "https://ha.test/path", Token: token},
 		{URL: "https://ha.test", Token: token, CAFile: "missing"},
 	} {
-		if _, err := New(ha, r); err != ErrConfig {
+		if _, err := New(ha, r); !errors.Is(err, ErrConfig) {
 			t.Errorf("bad configuration: %v", err)
 		}
 	}
-	bad, err := device.Compile([]config.Device{{ID: "heater", Name: "Heater", Room: "Studio", Type: config.Thermostat, Entity: heater + "/../", Min: "16", Max: "24"}})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := device.Compile([]config.Device{{ID: "heater", Name: "Heater", Room: "Studio", Type: config.Thermostat, Entity: heater + "/../", Min: "16", Max: "24"}}); err == nil {
+		t.Fatal("device.Compile accepted invalid entity id")
 	}
-	for _, registry := range []*device.Registry{nil, {}, bad} {
-		if _, err := New(config.HomeAssistant{URL: "https://ha.test", Token: token}, registry); err != ErrConfig {
+	for _, registry := range []*device.Registry{nil, {}} {
+		if _, err := New(config.HomeAssistant{URL: "https://ha.test", Token: token}, registry); !errors.Is(err, ErrConfig) {
 			t.Errorf("bad registry: %v", err)
 		}
 	}
@@ -165,7 +165,7 @@ func TestReadResponse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testClient(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, tc.body) })
-			if _, err := c.Read(t.Context(), sensor); err != tc.want {
+			if _, err := c.Read(t.Context(), sensor); !errors.Is(err, tc.want) {
 				t.Errorf("read: %v, want %v", err, tc.want)
 			}
 		})

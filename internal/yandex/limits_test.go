@@ -59,7 +59,7 @@ func TestLinkRateLimits(t *testing.T) {
 	start := time.Now()
 	for _, path := range []string{"/oauth/authorize", "/oauth/token"} {
 		for i := range 3 {
-			peer := netip.AddrFrom4([4]byte{192, 0, 2, byte(i)})
+			peer := peerBucket(netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}))
 			for range 20 {
 				if !l.allow(peer, path, start) {
 					t.Fatal("rejected within budget")
@@ -69,10 +69,39 @@ func TestLinkRateLimits(t *testing.T) {
 				t.Fatal("peer exceeded budget")
 			}
 		}
-		other := netip.MustParseAddr("192.0.2.66")
+		other := peerBucket(netip.MustParseAddr("192.0.2.66"))
 		if l.allow(other, path, start.Add(59*time.Second)) || !l.allow(other, path, start.Add(time.Minute)) {
 			t.Fatal("global minute limit")
 		}
+	}
+}
+
+func TestIPv6SubnetBucketing(t *testing.T) {
+	var l linkLimits
+	start := time.Now()
+	for i := range 20 {
+		addr := fmt.Sprintf("[2001:db8:abcd:0001::%x]:443", i+1)
+		peer, err := peerKey(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !l.allow(peer, "/oauth/token", start) {
+			t.Fatalf("attempt %d inside /64 rejected", i)
+		}
+	}
+	sameSubnet, err := peerKey("[2001:db8:abcd:0001:ffff:ffff:ffff:ffff]:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.allow(sameSubnet, "/oauth/token", start.Add(time.Second)) {
+		t.Fatal("21st request from same IPv6 /64 bypassed per-peer limit")
+	}
+	otherSubnet, err := peerKey("[2001:db8:abcd:0002::1]:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !l.allow(otherSubnet, "/oauth/token", start.Add(time.Second)) {
+		t.Fatal("distinct IPv6 /64 unexpectedly blocked")
 	}
 }
 

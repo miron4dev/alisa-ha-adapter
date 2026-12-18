@@ -526,7 +526,7 @@ func TestPreview(t *testing.T) {
 			}
 		})
 	}
-	if a, err := Evaluate(limits, Approval{}, offline); err != ErrUnavailable || a != (Approval{}) {
+	if a, err := Evaluate(limits, Approval{}, offline); !errors.Is(err, ErrUnavailable) || a != (Approval{}) {
 		t.Fatalf("offline runtime approval = %v, %v", a, err)
 	}
 }
