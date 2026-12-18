@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"errors"
+	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -18,13 +20,22 @@ func pairing(ctx context.Context, p *project) error {
 		if err := p.startReady(ctx); err != nil {
 			return err
 		}
+		// An ordinary pipe must fail before opening a window. Verify closure
+		// through the public endpoint independently of the CLI exit status.
+		p.stage = "redirected-link"
+		out, err := docker(ctx, 5*time.Second, nil, nil, "exec", p.id, binaryPath, "link")
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 || out != "" {
+			return errMismatch
+		}
 		if err := p.runner(ctx, "pairing-closed"); err != nil {
 			return err
 		}
 		var pins []string
 		for _, step := range steps {
 			p.stage = "link"
-			pin, err := docker(ctx, 5*time.Second, nil, nil, "exec", p.id, binaryPath, "link")
+			pin, err := docker(ctx, 5*time.Second, nil, nil, "exec", "-t", p.id, binaryPath, "link")
+			pin = strings.ReplaceAll(pin, "\r\n", "\n")
 			if err != nil || !challenge.MatchString(pin) {
 				return errMismatch
 			}

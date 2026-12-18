@@ -241,14 +241,14 @@ func TestOfflineCommands(t *testing.T) {
 	}
 }
 
-func TestLinkNoSocket(t *testing.T) {
+func TestLinkRequiresTerminalBeforeDial(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ALISA_HA_RUNTIME_DIR", dir)
 	var out, diag bytes.Buffer
-	if run([]string{"link"}, &out, &diag) != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "private control socket unavailable") {
-		t.Fatal("expected sanitized link error")
+	if run([]string{"link"}, &out, &diag) != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "terminal") {
+		t.Fatal("link must refuse redirected output before contacting the socket")
 	}
 }

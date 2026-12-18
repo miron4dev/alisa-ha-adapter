@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const controlSocketName = "control.sock"
@@ -248,17 +249,49 @@ func Health(out io.Writer) (bool, error) {
 
 var challengePattern = regexp.MustCompile(`^[0-9]{8}$`)
 
-// Link sends a private request and writes only the validated challenge.
+// A character device check alone accepts /dev/null. Query the terminal
+// driver without changing its state. Keep the descriptor open during ioctl.
+func isTerminal(out io.Writer) bool {
+	f, ok := out.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var terminal bool
+	err = conn.Control(func(fd uintptr) {
+		// struct winsize has four unsigned short fields on Linux and BSD.
+		var size [4]uint16
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&size))) // #nosec G103 -- ioctl writes one winsize synchronously into this fixed-size buffer.
+		terminal = errno == 0
+	})
+	return err == nil && terminal
+}
+
+// Link checks the destination before it can replace an existing window.
 func Link(out io.Writer) error {
-	body, status, err := controlRequest(http.MethodPost, "/link", 8)
+	if !isTerminal(out) {
+		return errors.New("link requires a terminal on stdout")
+	}
+	pin, err := requestChallenge()
 	if err != nil {
 		return err
 	}
-	if status != http.StatusOK || !challengePattern.Match(body) {
-		return errSocket
-	}
-	if _, err := out.Write(append(body, '\n')); err != nil {
+	if _, err := out.Write(append(pin, '\n')); err != nil {
 		return errors.New("could not print pairing code")
 	}
 	return nil
+}
+
+func requestChallenge() ([]byte, error) {
+	body, status, err := controlRequest(http.MethodPost, "/link", 8)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK || !challengePattern.Match(body) {
+		return nil, errSocket
+	}
+	return body, nil
 }

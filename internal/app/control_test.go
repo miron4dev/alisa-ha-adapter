@@ -81,13 +81,16 @@ func TestControl(t *testing.T) {
 			t.Fatal("link accepted query parameters")
 		}
 		buf.Reset()
-		if err := Link(&buf); err != nil || buf.String() != "00123456\n" {
+		// A rejected invocation must leave the first challenge untouched.
+		if err := Link(&buf); err == nil || buf.Len() != 0 {
+			t.Fatal("redirected link opened a window")
+		}
+		if pin, err := requestChallenge(); err != nil || string(pin) != "00123456" {
 			t.Fatal("link did not preserve leading zeroes")
 		}
-		buf.Reset()
 		for range 3 {
-			if err := Link(&buf); !errors.Is(err, errSocket) || buf.Len() != 0 {
-				t.Fatal("printed an invalid or unavailable challenge")
+			if pin, err := requestChallenge(); !errors.Is(err, errSocket) || len(pin) != 0 {
+				t.Fatal("accepted an invalid or unavailable challenge")
 			}
 		}
 		if err := s.Shutdown(t.Context()); err != nil {
@@ -156,5 +159,30 @@ func TestControlDirectoryReplacement(t *testing.T) {
 				t.Fatal("replacement received socket")
 			}
 		})
+	}
+}
+
+func TestLinkRefusesNonTerminals(t *testing.T) {
+	t.Setenv("ALISA_HA_RUNTIME_DIR", "invalid")
+	file, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	for _, out := range []*os.File{file, null, w} {
+		if err := Link(out); err == nil || errors.Is(err, errRuntime) || errors.Is(err, errSocket) {
+			t.Fatal("link reached private control with redirected stdout")
+		}
 	}
 }
