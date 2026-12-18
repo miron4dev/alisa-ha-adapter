@@ -51,7 +51,13 @@ func TestRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer public.Close()
-			private, err := listenControl(filepath.Join(runtimeDir(t), "control.sock"))
+			runtimeDir(t)
+			lock, err := lockControl()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			private, err := lock.listen()
 			if err != nil {
 				t.Fatal(err)
 			}

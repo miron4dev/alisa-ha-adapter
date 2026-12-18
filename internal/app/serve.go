@@ -35,11 +35,7 @@ func Serve(ctx context.Context, path string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	socket, err := controlPath()
-	if err != nil {
-		return err
-	}
-	lock, err := lockControl(socket)
+	lock, err := lockControl()
 	if err != nil {
 		return err
 	}
@@ -56,10 +52,11 @@ func Serve(ctx context.Context, path string, logger *slog.Logger) error {
 
 	// No worker has been admitted yet. A bind error can finish an empty
 	// drain without forcing destructive recovery for a port conflict.
-	private, err := listenControl(socket)
+	private, err := lock.listen()
 	if err != nil {
 		return a.abandonStartup(err)
 	}
+	defer private.Close()
 	public, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.Listen)
 	if err != nil {
 		private.Close()
