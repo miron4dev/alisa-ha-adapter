@@ -27,15 +27,15 @@ type StreamUpdate struct {
 }
 
 type stream struct {
-	running atomic.Bool
-	// The single RunStream loop owns rejection and generation.
-	rejected    bool
-	generation  int64
-	dispatch    sync.RWMutex
-	latest      atomic.Pointer[liveSnapshot]
-	thermostats map[string]*thermostatState
-	unitCheck   atomic.Uint64 // issue order of concurrent /api/config requests
-	unitApplied uint64        // newest successful check, protected by dispatch
+	running       atomic.Bool
+	connected     atomic.Bool
+	authenticated atomic.Bool
+	generation    int64
+	dispatch      sync.RWMutex
+	latest        atomic.Pointer[liveSnapshot]
+	thermostats   map[string]*thermostatState
+	unitCheck     atomic.Uint64 // issue order of concurrent /api/config requests
+	unitApplied   uint64        // newest successful check, protected by dispatch
 }
 
 // Order every publication and invalidation against the first HTTP write.
@@ -54,6 +54,20 @@ type liveSnapshot struct {
 	done <-chan struct{}
 }
 
+// StreamStatus distinguishes a connected WebSocket from a current snapshot.
+// Authentication evidence survives a transient disconnect.
+func (c *Client) StreamStatus() (connected bool, credential string) {
+	connected = c.stream.connected.Load()
+	switch {
+	case c.credential.Err() != nil:
+		return connected, "rejected"
+	case c.stream.authenticated.Load():
+		return connected, "accepted"
+	default:
+		return connected, "unknown"
+	}
+}
+
 // Snapshot returns the latest complete event, or the zero value until
 // subscribed and whenever the stream loses synchronization.
 func (c *Client) Snapshot() Snapshot {
@@ -65,7 +79,7 @@ func (c *Client) Snapshot() Snapshot {
 
 func (c *Client) live() *liveSnapshot {
 	latest := c.stream.latest.Load()
-	if latest == nil {
+	if latest == nil || c.credential.Err() != nil {
 		return nil
 	}
 	// Cancellation and heartbeat expiry invalidate the observation even
@@ -121,17 +135,22 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 		return ErrStreamRunning
 	}
 	defer s.running.Store(false)
-	if s.rejected {
-		return ErrUnauthorized
-	}
+	sessionCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	unregister := context.AfterFunc(c.credential, stop)
+	defer unregister()
 	base := time.Second
 	for ctx.Err() == nil {
+		if c.credential.Err() != nil {
+			return ErrUnauthorized
+		}
 		s.generation++
-		live, err := c.session(ctx, s.generation, observe, timing)
-		// A rejected credential cannot change on this immutable client.
-		// Retrying it can count toward HA's IP ban threshold.
+		live, err := c.session(sessionCtx, s.generation, observe, timing)
 		if err == ErrUnauthorized {
-			s.rejected = true
+			c.reject()
+		}
+		if c.credential.Err() != nil {
+			err = ErrUnauthorized
 		}
 		if ctx.Err() != nil {
 			break
@@ -146,12 +165,14 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 		if observe != nil {
 			observe(update)
 		}
-		if s.rejected {
+		if c.credential.Err() != nil {
 			return ErrUnauthorized
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-c.credential.Done():
+			return ErrUnauthorized
 		case <-time.After(timing.retry(base)):
 		}
 		base = min(2*base, 8*time.Second)
@@ -169,6 +190,8 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 		return false, err
 	}
 	defer conn.CloseNow()
+	c.stream.connected.Store(true)
+	defer c.stream.connected.Store(false)
 	event, err := c.subscribe(setup, conn, id)
 	if err != nil {
 		return false, err

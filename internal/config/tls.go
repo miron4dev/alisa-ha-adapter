@@ -91,6 +91,7 @@ func (t TLS) LoadCertificate() (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, errors.New("tls.cert_file and tls.key_file must form a matching PEM pair")
 	}
+	pair.Leaf = chain[0]
 	return pair, nil
 }
 

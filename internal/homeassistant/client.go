@@ -50,6 +50,11 @@ type Client struct {
 	http     *http.Client
 	registry *device.Registry
 	stream   *stream
+
+	// Both transports share one immutable credential. Cancellation is a
+	// permanent rejection and interrupts an active subscription or retry.
+	credential context.Context
+	reject     context.CancelFunc
 }
 
 func (Client) String() string   { return "[redacted]" }
@@ -95,7 +100,11 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 			thermostats[entity] = newThermostatState(limits)
 		}
 	}
-	return &Client{origin, ha.Token, client, registry, &stream{thermostats: thermostats}}, nil
+	credential, reject := context.WithCancel(context.Background())
+	return &Client{
+		origin: origin, token: ha.Token, http: client, registry: registry,
+		stream: &stream{thermostats: thermostats}, credential: credential, reject: reject,
+	}, nil
 }
 
 func statusError(method string, code int) error {
@@ -120,6 +129,9 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if c.credential.Err() != nil {
+		return ErrUnauthorized
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.origin+path, body)
 	if err != nil {
@@ -163,6 +175,9 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		return ErrTransport
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.reject()
+	}
 	if guard != nil {
 		// Only explicit auth, permission or endpoint refusals prove HA
 		// rejected the call before applying it. Redirects and 5xx are uncertain.

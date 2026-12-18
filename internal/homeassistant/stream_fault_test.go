@@ -228,6 +228,9 @@ func TestStreamSuspendsRejectedCredential(t *testing.T) {
 			if err := c.RunStream(ctx, nil); err != ErrUnauthorized || len(s.Journal()) != 1 {
 				t.Fatal("restarting the same client retried rejected authentication")
 			}
+			if _, err := c.TemperatureUnit(ctx); err != ErrUnauthorized {
+				t.Fatal("REST retried after WebSocket credential rejection")
+			}
 			// A new client created by an explicit operator restart may reconnect.
 			fresh, err := New(config.HomeAssistant{
 				URL: c.origin, Token: token, Roots: c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs,

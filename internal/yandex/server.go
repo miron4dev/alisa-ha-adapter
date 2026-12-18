@@ -18,12 +18,13 @@ import (
 // Server owns the public listener. Construct it from validated configuration
 // and an OAuth-protected application. Only Serve opens admission.
 type Server struct {
-	http        *http.Server
-	connections *budget
-	files       config.TLS
-	current     atomic.Pointer[tls.Certificate]
-	reload      sync.Mutex
-	log         *slog.Logger
+	http         *http.Server
+	connections  *budget
+	files        config.TLS
+	current      atomic.Pointer[tls.Certificate]
+	reloadFailed atomic.Bool
+	reload       sync.Mutex
+	log          *slog.Logger
 }
 
 func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Server {
@@ -66,11 +67,19 @@ func (s *Server) ReloadCertificate() error {
 	defer s.reload.Unlock()
 	pair, err := s.files.LoadCertificate()
 	if err != nil {
+		s.reloadFailed.Store(true)
 		s.log.Error("tls_reload_failed", "reason", err.Error())
 		return err
 	}
 	s.current.Store(&pair)
+	s.reloadFailed.Store(false)
 	return nil
+}
+
+// CertificateStatus reports the serving leaf's expiry and whether the
+// last replacement failed. Never expose the pair or block on file reads.
+func (s *Server) CertificateStatus() (expiry time.Time, reloadFailed bool) {
+	return s.current.Load().Leaf.NotAfter, s.reloadFailed.Load()
 }
 
 // ListenAndServe must only be called after the startup storage checks.
