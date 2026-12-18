@@ -162,6 +162,23 @@ type Registry struct {
 	entities   []string
 }
 
+// NeedsTemperatureUnit reports whether any selector or target uses HA climate temperatures.
+func (reg *Registry) NeedsTemperatureUnit() bool {
+	for _, d := range reg.devices {
+		if d.Type() == Thermostat {
+			return true
+		}
+		for _, reading := range d.readings {
+			for _, src := range reading.Sources {
+				if reading.Property == Temperature && src.Attribute != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Compile builds the registry and rejects anything that cannot be exposed,
 // including a discovery response that could exceed the size limit.
 func Compile(devices []config.Device) (*Registry, error) {

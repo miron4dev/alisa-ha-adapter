@@ -96,6 +96,9 @@ func TestStreamRecovery(t *testing.T) {
 	defer cancel()
 	var updates []StreamUpdate
 	err := c.RunStream(ctx, func(u StreamUpdate) {
+		if connected, accepted := c.StreamStatus(); connected != (u.Fault == nil) || !accepted {
+			t.Fatal("wrong connection or credential status")
+		}
 		updates = append(updates, u)
 		if len(updates) > 1 && c.Current(updates[0].Snapshot, heater) {
 			t.Fatal("disconnected observation still current")

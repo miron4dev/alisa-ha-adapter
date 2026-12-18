@@ -135,6 +135,7 @@ func (c *Client) subscribe(ctx context.Context, conn *websocket.Conn, id int64) 
 			}
 		}
 	}
+	c.stream.authenticated.Store(true)
 	sub := map[string]any{"id": id, "type": "subscribe_entities", "entity_ids": ids}
 	if wsjson.Write(ctx, conn, sub) != nil {
 		return nil, ErrTransport

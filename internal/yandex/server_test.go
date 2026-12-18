@@ -148,6 +148,16 @@ func TestTLSRotation(t *testing.T) {
 		t.Error("accepted expired leaf")
 	}
 	check(2)
+	if expiry, failed := f.server.CertificateStatus(); !failed || !expiry.Equal(second.NotAfter) {
+		t.Error("failed reload lost active certificate status")
+	}
+	next := install(t, f.files, 5, time.Now().Add(3*time.Hour))
+	if err := f.server.ReloadCertificate(); err != nil {
+		t.Fatal(err)
+	}
+	if expiry, failed := f.server.CertificateStatus(); failed || !expiry.Equal(next.NotAfter) {
+		t.Error("replacement did not clear reload fault")
+	}
 	if strings.Count(logs.String(), "tls_reload_failed") != 2 || strings.Contains(logs.String(), "private-marker") {
 		t.Error("missing or unsafe reload fault")
 	}

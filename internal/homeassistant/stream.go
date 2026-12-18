@@ -27,7 +27,9 @@ type StreamUpdate struct {
 }
 
 type stream struct {
-	running atomic.Bool
+	running       atomic.Bool
+	connected     atomic.Bool
+	authenticated atomic.Bool
 	// The single RunStream loop owns rejection and generation.
 	rejected    bool
 	generation  int64
@@ -52,6 +54,12 @@ func (s *stream) publish(next *liveSnapshot) {
 type liveSnapshot struct {
 	Snapshot
 	done <-chan struct{}
+}
+
+// StreamStatus distinguishes a connected WebSocket from a current snapshot.
+// Authentication evidence survives a transient disconnect.
+func (c *Client) StreamStatus() (connected, authenticated bool) {
+	return c.stream.connected.Load(), c.stream.authenticated.Load()
 }
 
 // Snapshot returns the latest complete event, or the zero value until
@@ -131,6 +139,7 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 		// A rejected credential cannot change on this immutable client.
 		// Retrying it can count toward HA's IP ban threshold.
 		if err == ErrUnauthorized {
+			s.authenticated.Store(false)
 			s.rejected = true
 		}
 		if ctx.Err() != nil {
@@ -169,6 +178,8 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 		return false, err
 	}
 	defer conn.CloseNow()
+	c.stream.connected.Store(true)
+	defer c.stream.connected.Store(false)
 	event, err := c.subscribe(setup, conn, id)
 	if err != nil {
 		return false, err

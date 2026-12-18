@@ -12,23 +12,6 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 )
 
-// Only climate temperatures depend on the installation's temperature unit.
-func needsUnit(reg *device.Registry) bool {
-	for _, d := range reg.Devices() {
-		if d.Type() == device.Thermostat {
-			return true
-		}
-		for _, reading := range d.Readings() {
-			for _, src := range reading.Sources {
-				if reading.Property == device.Temperature && src.Attribute != "" {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 // Keep the read errors alongside the observations so that every dependent
 // gets a diagnostic and independent selectors can still be evaluated.
 type observations struct {
@@ -43,7 +26,7 @@ func readSources(client *homeassistant.Client, reg *device.Registry) observation
 	var s observations
 	s.Entities = make(map[string]climate.Entity)
 	s.failures = make(map[string]error)
-	if needsUnit(reg) {
+	if reg.NeedsTemperatureUnit() {
 		s.TemperatureUnit, s.unitErr = client.TemperatureUnit(ctx)
 	}
 	// A rejected credential applies to the whole installation. Avoid
