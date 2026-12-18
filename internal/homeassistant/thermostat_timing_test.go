@@ -333,6 +333,7 @@ func TestThermostatRoomOnlyAndUnrelatedUpdatesAllowPlan(t *testing.T) {
 	}{
 		{"other_entity", simulator.CompactChangeFrame(secondEntity, map[string]any{"a": map[string]any{"temperature": 22}})},
 		{"room_current_temperature", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.9}})},
+		{"room_update_removing_absent_limit", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.9}}, "target_temp_low")},
 		{"room_current_humidity", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_humidity": 48}})},
 		{"hvac_action", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"hvac_action": "heating"}})},
 		{"friendly_name", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"friendly_name": "Heater"}})},

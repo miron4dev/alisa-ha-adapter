@@ -119,6 +119,10 @@ func (g *writeGuard) beginWrite(ctxErr func() error) error {
 			return err
 		}
 	}
+	// Cancellation can arrive while preWire waits for the thermostat lock.
+	if err := ctxErr(); err != nil {
+		return err
+	}
 	// Mark handoff immediately before releasing dispatch.RLock and writing
 	// request bytes to the TLS socket. Any failure before this line proves
 	// zero bytes reached HA (OutcomeNotSent), while releasing the lock keeps

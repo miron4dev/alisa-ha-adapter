@@ -1,7 +1,9 @@
 package homeassistant
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -92,6 +94,28 @@ func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
 			t.Fatalf("error=%v posts=%d", err, posts.Load())
 		}
 	})
+}
+
+func TestServiceCanceledDuringFinalCheck(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("canceled POST reached HA")
+	})
+	plan, basis := planned(t, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		connected.Store(true)
+	}}
+	result, err := c.setTemperature(httptrace.WithClientTrace(ctx, trace), "heater", plan, basis, func() error {
+		if connected.Load() {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || result.handedOff {
+		t.Fatalf("error=%v handedOff=%v", err, result.handedOff)
+	}
 }
 
 func TestService(t *testing.T) {

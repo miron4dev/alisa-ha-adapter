@@ -72,6 +72,19 @@ func TestSnapshot(t *testing.T) {
 	}
 }
 
+func TestRepeatedTargetRemoval(t *testing.T) {
+	entity := &climate.Entity{Attributes: fields{"temperature": json.RawMessage("19")}}
+	patch := json.RawMessage(`{"-":{"a":["temperature"]}}`)
+	next, first, err := compact(patch, entity)
+	if err != nil || !first.controlChanged || !first.targetReported {
+		t.Fatalf("first removal: event=%+v error=%v", first, err)
+	}
+	_, repeated, err := compact(patch, next)
+	if err != nil || repeated.controlChanged || repeated.targetReported {
+		t.Fatalf("repeated removal: event=%+v error=%v", repeated, err)
+	}
+}
+
 func TestSnapshotFailsAtomically(t *testing.T) {
 	reg := bindings(t)
 	first, _, err := apply(reg, nil, 1, []byte(initial))
