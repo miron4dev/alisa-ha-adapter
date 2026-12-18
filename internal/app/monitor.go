@@ -79,7 +79,11 @@ func (a *adapter) monitor(parent context.Context) error {
 			if parent.Err() == nil {
 				return errStopped
 			}
-			return a.persistLimits()
+			// Persist final narrowed approvals under a bounded non-canceled context.
+			finalCtx, finalCancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+			err := a.persistLimits(finalCtx)
+			finalCancel()
+			return err
 		case update := <-updates:
 			snap = update.Snapshot
 			gen := snap.Generation()
@@ -102,7 +106,7 @@ func (a *adapter) monitor(parent context.Context) error {
 			}
 			unit = verified
 		}
-		if err := a.persistLimits(); err != nil {
+		if err := a.persistLimits(ctx); err != nil {
 			return err
 		}
 		a.publish(snap, unit)

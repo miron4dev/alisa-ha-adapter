@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,7 +39,7 @@ func TestIsolationProbeCredentials(t *testing.T) {
 	if err := client.probeAdmin(); err != nil {
 		t.Fatal("isolation probe failed")
 	}
-	if err := client.admin("GET", "requests", "", nil); err != errAssertion {
+	if err := client.admin("GET", "requests", "", nil); !errors.Is(err, errAssertion) {
 		t.Fatal("admin client must reject non-backend destinations")
 	}
 }

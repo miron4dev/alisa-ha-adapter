@@ -44,8 +44,8 @@ func (r Range) valid() bool {
 		}
 		v[i], _ = new(big.Rat).SetString(s)
 	}
-	min, max, step := v[0], v[1], v[2]
-	return max.Cmp(min) > 0 && step.Sign() > 0 && step.Cmp(new(big.Rat).Sub(max, min)) <= 0
+	minVal, maxVal, step := v[0], v[1], v[2]
+	return maxVal.Cmp(minVal) > 0 && step.Sign() > 0 && step.Cmp(new(big.Rat).Sub(maxVal, minVal)) <= 0
 }
 
 // Ranges supplies the current effective range of each thermostat by device ID.
@@ -63,10 +63,12 @@ type Descriptor struct {
 	StatusInfo   StatusInfo   `json:"status_info"`
 }
 
+// StatusInfo advertises Yandex Smart Home status reporting capability.
 type StatusInfo struct {
 	Reportable bool `json:"reportable"`
 }
 
+// Capability is a Yandex Smart Home range capability descriptor.
 type Capability struct {
 	Type        string          `json:"type"`
 	Retrievable bool            `json:"retrievable"`
@@ -74,6 +76,7 @@ type Capability struct {
 	Parameters  RangeParameters `json:"parameters"`
 }
 
+// RangeParameters describes the unit, random-access mode, and bounds of a range capability.
 type RangeParameters struct {
 	Instance     Property    `json:"instance"`
 	Unit         string      `json:"unit"`
@@ -88,6 +91,7 @@ type RangeValues struct {
 	Precision json.Number `json:"precision"`
 }
 
+// FloatProp is a Yandex Smart Home float property descriptor.
 type FloatProp struct {
 	Type        string          `json:"type"`
 	Retrievable bool            `json:"retrievable"`
@@ -95,6 +99,7 @@ type FloatProp struct {
 	Parameters  FloatParameters `json:"parameters"`
 }
 
+// FloatParameters identifies the instance and unit of a float property.
 type FloatParameters struct {
 	Instance Property `json:"instance"`
 	Unit     string   `json:"unit"`

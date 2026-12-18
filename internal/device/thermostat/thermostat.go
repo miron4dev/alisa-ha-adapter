@@ -157,19 +157,6 @@ func (s Snapshot) ReportsTarget(target json.Number) bool {
 	return ok && valid && got.Cmp(want) == 0
 }
 
-// TargetAllowed reports whether p.Target lies on the approved grid of a.
-func (p Plan) TargetAllowed(a Approval) bool {
-	if p.Target == "" || a == (Approval{}) {
-		return false
-	}
-	g, ok := parseRange(a.Range)
-	if !ok {
-		return false
-	}
-	target, valid := parsePlain(string(p.Target))
-	return valid && g.setpoint(target).Cmp(target) == 0
-}
-
 // Request is one range capability from a Yandex action. Value and Relative
 // keep their raw JSON so that wrong types map to INVALID_VALUE.
 type Request struct {
@@ -204,6 +191,19 @@ type Plan struct {
 	Target json.Number
 	// Write is nil on errors and successful no-ops.
 	Write *Write
+}
+
+// TargetAllowed reports whether p.Target lies on the approved grid of a.
+func (p Plan) TargetAllowed(a Approval) bool {
+	if p.Target == "" || a == (Approval{}) {
+		return false
+	}
+	g, ok := parseRange(a.Range)
+	if !ok {
+		return false
+	}
+	target, valid := parsePlain(string(p.Target))
+	return valid && g.setpoint(target).Cmp(target) == 0
 }
 
 // NoOp reports a successful request that needs no HA call.

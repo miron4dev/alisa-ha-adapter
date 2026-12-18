@@ -67,7 +67,7 @@ func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
 			}}
 			ctx := httptrace.WithClientTrace(t.Context(), trace)
 			_, err := c.setTemperature(ctx, "heater", plan, basis, nil)
-			if c.Current(basis, heater) || err != thermostat.ErrUnavailable || posts.Load() != 0 {
+			if c.Current(basis, heater) || !errors.Is(err, thermostat.ErrUnavailable) || posts.Load() != 0 {
 				t.Fatalf("current=%v error=%v posts=%d", c.Current(basis, heater), err, posts.Load())
 			}
 		})
@@ -90,7 +90,7 @@ func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
 			}
 			return nil
 		})
-		if err != thermostat.ErrMetadata || posts.Load() != 0 {
+		if !errors.Is(err, thermostat.ErrMetadata) || posts.Load() != 0 {
 			t.Fatalf("error=%v posts=%d", err, posts.Load())
 		}
 	})
@@ -147,7 +147,7 @@ func TestService(t *testing.T) {
 			})
 			p, basis := planned(t, c)
 			got, err := c.setTemperature(t.Context(), "heater", p, basis, nil)
-			if calls.Load() != 1 || err != tc.want || (got.Changed != nil) != tc.matched {
+			if calls.Load() != 1 || !errors.Is(err, tc.want) || (got.Changed != nil) != tc.matched {
 				t.Fatalf("%d requests, result %+v, error %v", calls.Load(), got, err)
 			}
 			if tc.matched && string(got.Changed.Attributes["temperature"]) != "20.50" {
@@ -161,7 +161,7 @@ func TestServiceBindings(t *testing.T) {
 	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected network call") })
 	for _, id := range []string{"room", "unknown"} {
 		p, basis := planned(t, c)
-		if _, err := c.setTemperature(t.Context(), id, p, basis, nil); err != ErrDenied {
+		if _, err := c.setTemperature(t.Context(), id, p, basis, nil); !errors.Is(err, ErrDenied) {
 			t.Errorf("%s: %v", id, err)
 		}
 	}
@@ -177,14 +177,14 @@ func TestServiceBindings(t *testing.T) {
 	} {
 		p, basis := planned(t, c)
 		edit(&p)
-		if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); err != ErrDenied {
+		if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); !errors.Is(err, ErrDenied) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	for _, n := range []json.Number{"", "NaN", "1e999", "20.25", "16", "24", "10000000000000000"} {
 		p, basis := planned(t, c)
 		p.Target, p.Write.Temperature = n, n
-		if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); err != ErrDenied {
+		if _, err := c.setTemperature(t.Context(), "heater", p, basis, nil); !errors.Is(err, ErrDenied) {
 			t.Errorf("%s: %v", n, err)
 		}
 	}

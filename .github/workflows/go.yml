@@ -23,10 +23,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Check and build the adapter
+      - name: Check, lint, test, and build the adapter
         run: make check
-      - name: Run golangci-lint (baseline report)
-        continue-on-error: true
-        run: make lint
       - name: Run bounded parser and property fuzzing
         run: make fuzz FUZZTIME=5s

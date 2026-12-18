@@ -47,7 +47,7 @@ func certificates(field string, data []byte) ([]*x509.Certificate, error) {
 
 func readRoots(path string) (*x509.CertPool, error) {
 	const field = "home_assistant.ca_file"
-	data, err := readFile(field, path)
+	data, err := readFile(field, path, false)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +68,7 @@ func readRoots(path string) (*x509.CertPool, error) {
 
 // LoadCertificate validates both the initial files and proposed replacements.
 func (t TLS) LoadCertificate() (tls.Certificate, error) {
-	cert, err := readFile("tls.cert_file", t.CertFile)
+	cert, err := readFile("tls.cert_file", t.CertFile, false)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
@@ -79,10 +79,11 @@ func (t TLS) LoadCertificate() (tls.Certificate, error) {
 	if !validServerChain(chain) {
 		return tls.Certificate{}, errors.New("tls.cert_file: expected a currently valid server certificate followed by its issuers in order")
 	}
-	key, err := readFile("tls.key_file", t.KeyFile)
+	key, err := readFile("tls.key_file", t.KeyFile, true)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	defer clear(key)
 	block, rest := nextPEM(bytes.TrimSpace(key))
 	if block == nil || len(rest) != 0 || (block.Type != "PRIVATE KEY" && block.Type != "RSA PRIVATE KEY" && block.Type != "EC PRIVATE KEY") {
 		return tls.Certificate{}, errors.New("tls.key_file: expected one unencrypted PEM private key")
@@ -99,6 +100,14 @@ func validServerChain(chain []*x509.Certificate) bool {
 	leaf := chain[0]
 	if leaf.IsCA || leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
 		return false
+	}
+	if len(chain) == 1 {
+		// Reject a CA-issued leaf mounted without its intermediate chain.
+		// Self-signed server certificates remain allowed for local tests.
+		if !bytes.Equal(leaf.RawIssuer, leaf.RawSubject) ||
+			leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) != nil {
+			return false
+		}
 	}
 
 	// Check the supplied path up to its last certificate. A fullchain may

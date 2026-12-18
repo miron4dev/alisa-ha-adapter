@@ -17,8 +17,7 @@ build: toolchain
 	@mkdir -p bin
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/alisa-ha-adapter ./cmd/alisa-ha-adapter
 
-# Add lint to check once baseline golangci-lint findings are cleared in follow-up PRs.
-check: toolchain modules fmt-check vet staticcheck govulncheck test build
+check: toolchain modules fmt-check vet lint staticcheck govulncheck test build
 
 clean:
 	rm -rf bin coverage.out alisa-ha-adapter

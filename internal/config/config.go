@@ -18,6 +18,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// Config holds the validated local adapter configuration and loaded credentials.
 type Config struct {
 	Listen          string
 	TLS             TLS
@@ -28,20 +29,23 @@ type Config struct {
 	Devices         []Device
 }
 
+// TLS holds the public HTTPS server certificate paths and loaded key pair.
 type TLS struct {
 	CertFile    string          `yaml:"cert_file"`
 	KeyFile     string          `yaml:"key_file"`
 	Certificate tls.Certificate `yaml:"-" json:"-"`
 }
 
+// HomeAssistant holds the scoped Home Assistant origin, trust roots, and bearer token.
 type HomeAssistant struct {
 	URL       string         // Normalized origin including the effective port.
 	TokenFile string         `yaml:"token_file"`
 	CAFile    string         `yaml:"ca_file"`
 	Token     Secret         `yaml:"-" json:"-"`
-	Roots     *x509.CertPool `yaml:"-"` // nil uses system trust.
+	Roots     *x509.CertPool `yaml:"-" json:"-"` // nil uses system trust.
 }
 
+// Yandex holds Yandex Smart Home skill identifiers and loaded OAuth/callback secrets.
 type Yandex struct {
 	SkillID               string `yaml:"skill_id"`
 	NotifyTokenFile       string `yaml:"notify_token_file"`
@@ -51,21 +55,63 @@ type Yandex struct {
 	OAuthClientSecret     Secret `yaml:"-" json:"-"`
 }
 
+// Secret is a loaded credential string that redacts itself in fmt, slog, text, and JSON output.
 type Secret string
 
 // Redact the enclosing structs too. Recursive formatting of tls.Certificate
 // can otherwise print the private key even when serialization tags omit it.
 const redacted = "[redacted]"
 
-func (Config) String() string       { return redacted }
-func (Config) GoString() string     { return redacted }
+// String redacts Config values.
+func (Config) String() string { return redacted }
+
+// GoString redacts Config values.
+func (Config) GoString() string { return redacted }
+
+// LogValue redacts Config values in structured logs.
 func (Config) LogValue() slog.Value { return slog.StringValue(redacted) }
-func (TLS) String() string          { return redacted }
-func (TLS) GoString() string        { return redacted }
-func (TLS) LogValue() slog.Value    { return slog.StringValue(redacted) }
-func (Secret) String() string       { return redacted }
-func (Secret) GoString() string     { return redacted }
+
+// String redacts TLS values.
+func (TLS) String() string { return redacted }
+
+// GoString redacts TLS values.
+func (TLS) GoString() string { return redacted }
+
+// LogValue redacts TLS values in structured logs.
+func (TLS) LogValue() slog.Value { return slog.StringValue(redacted) }
+
+// String redacts HomeAssistant values.
+func (HomeAssistant) String() string { return redacted }
+
+// GoString redacts HomeAssistant values.
+func (HomeAssistant) GoString() string { return redacted }
+
+// LogValue redacts HomeAssistant values in structured logs.
+func (HomeAssistant) LogValue() slog.Value { return slog.StringValue(redacted) }
+
+// String redacts Yandex values.
+func (Yandex) String() string { return redacted }
+
+// GoString redacts Yandex values.
+func (Yandex) GoString() string { return redacted }
+
+// LogValue redacts Yandex values in structured logs.
+func (Yandex) LogValue() slog.Value { return slog.StringValue(redacted) }
+
+// String redacts Secret values.
+func (Secret) String() string { return redacted }
+
+// GoString redacts Secret values.
+func (Secret) GoString() string { return redacted }
+
+// LogValue redacts Secret values in structured logs.
 func (Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
+
+// MarshalText redacts Secret values during text encoding.
+func (Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
+
+// MarshalJSON redacts Secret values during JSON encoding.
+func (Secret) MarshalJSON() ([]byte, error) { return []byte(`"` + redacted + `"`), nil }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
@@ -78,7 +124,7 @@ func parse(data []byte) (*Config, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return nil, errors.New("empty or malformed YAML configuration")
 	}
-	if err := dec.Decode(&yaml.Node{}); err != io.EOF {
+	if err := dec.Decode(&yaml.Node{}); !errors.Is(err, io.EOF) {
 		return nil, errors.New("expected exactly one YAML document")
 	}
 	if err := checkNode(doc.Content[0], "config"); err != nil {
@@ -134,9 +180,16 @@ func within(parent, child string) bool {
 
 var lineNumber = regexp.MustCompile(`^line [0-9]+$`)
 
+func childPath(parent, key string) string {
+	if parent == "config.devices[].properties" {
+		return parent + ".*"
+	}
+	return parent + "." + key
+}
+
 // checkNode rejects implicit conversions (including YAML 1.1 octal numbers),
 // nulls that silently zero optional fields, and merges before struct decoding.
-func checkNode(n *yaml.Node, field string) error {
+func checkNode(n *yaml.Node, path string) error {
 	if n.Anchor != "" || n.Kind == yaml.AliasNode || n.Style&yaml.TaggedStyle != 0 {
 		return fmt.Errorf("YAML line %d: anchors, aliases and explicit tags are unsupported", n.Line)
 	}
@@ -152,31 +205,41 @@ func checkNode(n *yaml.Node, field string) error {
 				return fmt.Errorf("YAML line %d: duplicate key", k.Line)
 			}
 			seen[k.Value] = true
-			if err := checkNode(v, k.Value); err != nil {
+			if err := checkNode(v, childPath(path, k.Value)); err != nil {
 				return err
 			}
 		}
 	case yaml.SequenceNode:
 		for _, item := range n.Content {
-			if err := checkNode(item, field); err != nil {
+			if err := checkNode(item, path+"[]"); err != nil {
 				return err
 			}
 		}
 	case yaml.ScalarNode:
-		switch field {
-		case "min", "max", "step":
+		switch path {
+		case "config.devices[].min", "config.devices[].max", "config.devices[].step":
 			if (n.Tag != "!!int" && n.Tag != "!!float") || !decimal.MatchString(n.Value) {
-				return fmt.Errorf("YAML line %d: %s requires a finite decimal", n.Line, field)
+				return fmt.Errorf("YAML line %d: %s requires a finite decimal", n.Line, path)
 			}
-		case "listen", "cert_file", "key_file", "state_dir", "installation_dir", "url", "token_file", "ca_file",
-			"skill_id", "notify_token_file", "oauth_client_id", "oauth_client_secret_file",
-			"id", "type", "name", "room", "entity", "attribute":
+		case "config.listen", "config.state_dir", "config.installation_dir",
+			"config.tls.cert_file", "config.tls.key_file",
+			"config.home_assistant.url", "config.home_assistant.token_file", "config.home_assistant.ca_file",
+			"config.yandex.skill_id", "config.yandex.notify_token_file",
+			"config.yandex.oauth_client_id", "config.yandex.oauth_client_secret_file",
+			"config.devices[].id", "config.devices[].type", "config.devices[].name",
+			"config.devices[].room", "config.devices[].entity",
+			"config.devices[].properties.*.primary.entity",
+			"config.devices[].properties.*.primary.attribute",
+			"config.devices[].properties.*.fallback.entity",
+			"config.devices[].properties.*.fallback.attribute":
 			if n.Tag != "!!str" || strings.TrimSpace(n.Value) == "" || strings.IndexFunc(n.Value, unicode.IsControl) >= 0 {
-				return fmt.Errorf("YAML line %d: %s requires a nonempty single-line string", n.Line, field)
+				return fmt.Errorf("YAML line %d: %s requires a nonempty single-line string", n.Line, path)
 			}
 		default:
 			return fmt.Errorf("YAML line %d: unknown field or unexpected scalar", n.Line)
 		}
+	default:
+		return fmt.Errorf("YAML line %d: unexpected YAML node", n.Line)
 	}
 	return nil
 }

@@ -18,14 +18,19 @@ import (
 // a timing race or a production failpoint. No deferred cleanup can run.
 func crashAt(t *testing.T, phase string, at int, c *config.Config) {
 	t.Helper()
-	s, err := acquire(c)
+	var (
+		s   *Store
+		err error
+	)
+	if phase == "recovery" {
+		s, err = acquire(c)
+	} else {
+		s, err = Open(c)
+	}
 	must(t, err)
 	kill := func() {
 		must(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
 		select {}
-	}
-	if phase != "startup" && phase != "recovery" {
-		must(t, s.start())
 	}
 	flush := 0
 	s.syncFile = func(f *os.File) error {
@@ -40,14 +45,15 @@ func crashAt(t *testing.T, phase string, at int, c *config.Config) {
 		return nil
 	}
 	switch phase {
-	case "startup":
-		must(t, s.start())
 	case "service":
-		must(t, s.Do(func(context.Context) error { kill(); return nil }))
+		must(t, s.Do(t.Context(), func(context.Context) error { kill(); return nil }))
+	case "update":
+		must(t, s.Update(t.Context(), func(d *Data) error {
+			d.Notifications.Lost++
+			return nil
+		}))
 	case "revoke":
 		must(t, s.Revoke(t.Context(), Digest{2}))
-	case "shutdown":
-		must(t, s.Shutdown(t.Context()))
 	case "recovery":
 		must(t, s.reset())
 	}
@@ -67,23 +73,22 @@ func TestForcedTermination(t *testing.T) {
 		return
 	}
 	// Negative indices kill before the specified sync, positive ones
-	// immediately after it returns. Zero kills after the clean commit.
+	// immediately after it returns. Zero kills after the commit completes.
 	for _, tc := range []struct {
 		phase   string
 		flushes []int
 	}{
-		{"startup", []int{1, 2}},
 		{"service", []int{1}},
-		{"revoke", []int{1, 2, 3, 4}},
-		{"shutdown", []int{1, 2, -3, 3, 0}},
-		{"recovery", []int{1, 2, 3, 4, 5, 6, 7, -8, 8, 0}},
+		{"update", []int{1, 2, 3, 0}},
+		{"revoke", []int{1, 2, 3, 4, 5, 0}},
+		{"recovery", []int{1, 2, 3, 4, 0}},
 	} {
 		for _, at := range tc.flushes {
 			t.Run(tc.phase+"/"+strconv.Itoa(at), func(t *testing.T) {
 				c := dirs(t)
 				must(t, Init(c))
 				s := openStore(t, c)
-				must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+				must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
 				old := read(t, s)
 				must(t, s.Shutdown(t.Context()))
 				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestForcedTermination$")
@@ -94,17 +99,32 @@ func TestForcedTermination(t *testing.T) {
 				if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 					t.Fatalf("expected forced termination, got %v %s", err, output)
 				}
+				if tc.phase == "service" {
+					// Ordinary idle crash restarts cleanly from the last atomic commit.
+					if !reflect.DeepEqual(read(t, openStore(t, c)), old) {
+						t.Fatal("idle crash lost committed work")
+					}
+					return
+				}
 				if at == 0 {
-					if tc.phase == "recovery" {
+					switch tc.phase {
+					case "recovery":
 						checkReset(t, c, old.InstallationID)
-					} else if !reflect.DeepEqual(read(t, openStore(t, c)), old) {
-						t.Fatal("post-commit termination lost eligible work")
+					case "revoke":
+						if !reflect.DeepEqual(read(t, openStore(t, c)).Data, Data{}) {
+							t.Fatal("completed revocation retained grant")
+						}
+					case "update":
+						got := read(t, openStore(t, c))
+						if got.Revision != old.Revision+1 || got.Data.Notifications.Lost != old.Data.Notifications.Lost+1 {
+							t.Fatal("completed update lost committed revision")
+						}
 					}
 					return
 				}
 				for range 2 {
-					if _, err := Open(c); err != ErrInvalid {
-						t.Fatalf("admitted interrupted run: %v", err)
+					if _, err := Open(c); !errors.Is(err, ErrInvalid) {
+						t.Fatalf("admitted interrupted %s at flush %d: %v", tc.phase, at, err)
 					}
 				}
 				must(t, Recover(c))
@@ -135,7 +155,7 @@ func TestRestoredCopies(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
 			s := openStore(t, c)
-			must(t, s.Update(func(d *Data) error {
+			must(t, s.Update(t.Context(), func(d *Data) error {
 				*d = linked()
 				d.Grant.Spent = []Digest{{11}}
 				d.Requests[0].Pending = true
@@ -149,7 +169,7 @@ func TestRestoredCopies(t *testing.T) {
 			if change == "unlink" {
 				must(t, s.Revoke(t.Context(), old.Data.Grant.Generation))
 			} else {
-				must(t, s.Update(func(d *Data) error {
+				must(t, s.Update(t.Context(), func(d *Data) error {
 					d.Grant.Spent = append(d.Grant.Spent, d.Grant.Refresh)
 					d.Grant.Access, d.Grant.Refresh = Digest{12}, Digest{13}
 					return nil
@@ -158,26 +178,26 @@ func TestRestoredCopies(t *testing.T) {
 			must(t, s.Shutdown(t.Context()))
 			isolated := dirs(t)
 			state := filepath.Join(isolated.StateDir, "state.json")
-			record := filepath.Join(isolated.InstallationDir, "installation.json")
-			must(t, os.WriteFile(state, []byte(backup[0]), 0600))
-			must(t, os.WriteFile(record, []byte(pair(t, c)[1]), 0600))
+			rec := filepath.Join(isolated.InstallationDir, "installation.json")
+			must(t, os.WriteFile(state, []byte(backup[0]), 0o600))
+			must(t, os.WriteFile(rec, []byte(pair(t, c)[1]), 0o600))
 			for range 2 {
-				if _, err := Open(isolated); err != ErrInvalid {
+				if _, err := Open(isolated); !errors.Is(err, ErrInvalid) {
 					t.Fatal("accepted state-only restore", err)
 				}
 			}
 			// A matching full restore cannot be distinguished from a clean stop.
 			// Recover offline without ever opening the restored pair for service.
-			must(t, os.WriteFile(record, []byte(backup[1]), 0600))
+			must(t, os.WriteFile(rec, []byte(backup[1]), 0o600))
 			must(t, Recover(isolated))
 			checkReset(t, isolated, old.InstallationID)
-			fresh := openStore(t, isolated)
-			must(t, fresh.Update(func(d *Data) error {
+			freshStore := openStore(t, isolated)
+			must(t, freshStore.Update(t.Context(), func(d *Data) error {
 				d.Grant = &Grant{Binding: Digest{20}, Generation: Digest{21}, Access: Digest{22},
 					Refresh: Digest{23}, ConsumedCode: Digest{24}, AccessExpires: 100, RefreshExpires: 200}
 				return nil
 			}))
-			must(t, fresh.Shutdown(t.Context()))
+			must(t, freshStore.Shutdown(t.Context()))
 			if g := read(t, openStore(t, isolated)).Data.Grant; g == nil || g.reusesCredential(old.Data.Grant) {
 				t.Fatal("fresh link missing or reused former credentials")
 			}
@@ -189,7 +209,7 @@ func TestRecoveryReversedDirectories(t *testing.T) {
 	c := dirs(t)
 	must(t, Init(c))
 	s := openStore(t, c)
-	must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
 	old := read(t, s)
 	must(t, s.Shutdown(t.Context()))
 	before := pair(t, c)
@@ -213,7 +233,7 @@ func TestRecoveryReversedDirectories(t *testing.T) {
 }
 
 func TestConflictingStorageRoles(t *testing.T) {
-	for _, name := range []string{"state.json", ".state.json.tmp", "installation.json", ".installation.json.tmp", cleanStage} {
+	for _, name := range []string{"state.json", ".state.json.tmp", "installation.json", ".installation.json.tmp"} {
 		t.Run(name, func(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))

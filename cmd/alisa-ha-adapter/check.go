@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -31,19 +32,20 @@ func readSources(client *homeassistant.Client, reg *device.Registry) observation
 	}
 	// A rejected credential applies to the whole installation. Avoid
 	// repeated authentication failures, even with many configured sources.
-	rejected := s.unitErr == homeassistant.ErrUnauthorized
+	rejected := errors.Is(s.unitErr, homeassistant.ErrUnauthorized)
 	for _, id := range reg.Subscription() {
 		if rejected {
 			s.failures[id] = homeassistant.ErrUnauthorized
 			continue
 		}
 		e, err := client.Read(ctx, id)
-		if err != nil {
+		switch {
+		case err != nil:
 			s.failures[id] = err
-			rejected = err == homeassistant.ErrUnauthorized
-		} else if e.State == "" {
+			rejected = errors.Is(err, homeassistant.ErrUnauthorized)
+		case e.State == "":
 			s.failures[id] = homeassistant.ErrResponse
-		} else {
+		default:
 			s.Entities[id] = e
 		}
 	}
@@ -63,19 +65,19 @@ func (s observations) failure(id string, usesUnit bool) error {
 func check(ha config.HomeAssistant, reg *device.Registry, stdout, stderr io.Writer) int {
 	client, err := homeassistant.New(ha, reg)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	s := readSources(client, reg)
 	code := 0
 	report := func(label string, err error) {
-		switch err {
-		case nil:
-			fmt.Fprintln(stdout, "OK", label)
-		case climate.ErrUnavailable, thermostat.ErrUnavailable:
-			fmt.Fprintln(stderr, "warning:", label, "temporarily unavailable")
+		switch {
+		case err == nil:
+			_, _ = fmt.Fprintln(stdout, "OK", label)
+		case errors.Is(err, climate.ErrUnavailable), errors.Is(err, thermostat.ErrUnavailable):
+			_, _ = fmt.Fprintln(stderr, "warning:", label, "temporarily unavailable")
 		default:
-			fmt.Fprintln(stderr, "error:", label, err)
+			_, _ = fmt.Fprintln(stderr, "error:", label, err)
 			code = 1
 		}
 	}

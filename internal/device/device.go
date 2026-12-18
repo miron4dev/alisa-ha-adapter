@@ -23,7 +23,9 @@ const MaxDevices = 301
 type Type string
 
 const (
-	Thermostat    Type = "devices.types.thermostat"
+	// Thermostat is the Yandex device type for a writable thermostat.
+	Thermostat Type = "devices.types.thermostat"
+	// ClimateSensor is the Yandex device type for a read-only room sensor.
 	ClimateSensor Type = "devices.types.sensor.climate"
 )
 
@@ -31,9 +33,12 @@ const (
 type Property string
 
 const (
+	// Temperature is the Yandex room temperature float property.
 	Temperature Property = "temperature"
-	Humidity    Property = "humidity"
-	CO2         Property = "co2_level"
+	// Humidity is the Yandex room humidity float property.
+	Humidity Property = "humidity"
+	// CO2 is the Yandex room CO2 float property.
+	CO2 Property = "co2_level"
 )
 
 // Unit pairs the advertised Yandex unit with the only HA unit accepted
@@ -106,10 +111,17 @@ type Device struct {
 	fingerprint    string
 }
 
-func (d *Device) ID() string   { return d.id }
+// ID returns the configured logical Yandex device identifier.
+func (d *Device) ID() string { return d.id }
+
+// Name returns the configured Yandex display name.
 func (d *Device) Name() string { return d.name }
+
+// Room returns the configured Yandex room name.
 func (d *Device) Room() string { return d.room }
-func (d *Device) Type() Type   { return d.typ }
+
+// Type returns the compiled Yandex device type.
+func (d *Device) Type() Type { return d.typ }
 
 // Fingerprint identifies the device's binding: type, selectors, units,
 // operations and approved limits. Name and room are excluded because they
@@ -163,8 +175,8 @@ type Registry struct {
 }
 
 // NeedsTemperatureUnit reports whether any selector or target uses HA climate temperatures.
-func (reg *Registry) NeedsTemperatureUnit() bool {
-	for _, d := range reg.devices {
+func (r *Registry) NeedsTemperatureUnit() bool {
+	for _, d := range r.devices {
 		if d.Type() == Thermostat {
 			return true
 		}
@@ -228,7 +240,7 @@ func compile(c config.Device) (*Device, error) {
 	d := &Device{id: c.ID, name: c.Name, room: c.Room}
 	switch c.Type {
 	case config.Thermostat:
-		if !strings.HasPrefix(c.Entity, "climate.") || c.Properties != nil {
+		if !config.ValidEntityID(c.Entity) || !strings.HasPrefix(c.Entity, "climate.") || c.Properties != nil {
 			return nil, errors.New("thermostat requires one climate entity and no properties")
 		}
 		if c.Min == "" || c.Max == "" {
@@ -278,10 +290,13 @@ func reading(p Property, c config.Reading) (Reading, error) {
 // permitted closes the selector space: sensor states, or the matching
 // measured attribute of a climate entity. Never a target attribute.
 func permitted(p Property, s Selector) bool {
+	if !config.ValidEntityID(s.Entity) {
+		return false
+	}
 	switch {
-	case strings.HasPrefix(s.Entity, "sensor.") && len(s.Entity) > len("sensor."):
+	case strings.HasPrefix(s.Entity, "sensor."):
 		return s.Attribute == ""
-	case strings.HasPrefix(s.Entity, "climate.") && len(s.Entity) > len("climate."):
+	case strings.HasPrefix(s.Entity, "climate."):
 		return p != CO2 && s.Attribute == "current_"+string(p)
 	}
 	return false

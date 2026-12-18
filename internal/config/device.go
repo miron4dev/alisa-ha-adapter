@@ -10,10 +10,13 @@ import (
 )
 
 const (
-	Thermostat    = "thermostat"
+	// Thermostat is the configuration device type for a writable climate entity.
+	Thermostat = "thermostat"
+	// ClimateSensor is the configuration device type for a read-only room climate sensor.
 	ClimateSensor = "sensor.climate"
 )
 
+// Device is one configured logical device exported to Yandex Smart Home.
 type Device struct {
 	ID, Type, Name, Room string
 	Entity               string
@@ -22,11 +25,13 @@ type Device struct {
 	Properties     map[string]Reading
 }
 
+// Reading pairs a primary Home Assistant source with an optional fallback source.
 type Reading struct {
 	Primary  Selector
 	Fallback *Selector
 }
 
+// Selector names a Home Assistant entity and optional attribute.
 type Selector struct {
 	Entity, Attribute string
 }
@@ -80,17 +85,17 @@ func (d Device) validateThermostat() error {
 	if !ValidEntityID(d.Entity) || !strings.HasPrefix(d.Entity, "climate.") {
 		return errors.New("expected one climate entity")
 	}
-	min, ok := new(big.Rat).SetString(string(d.Min))
+	minVal, ok := new(big.Rat).SetString(string(d.Min))
 	if !ok {
 		return errors.New("min is required")
 	}
-	max, ok := new(big.Rat).SetString(string(d.Max))
-	if !ok || max.Cmp(min) <= 0 {
+	maxVal, ok := new(big.Rat).SetString(string(d.Max))
+	if !ok || maxVal.Cmp(minVal) <= 0 {
 		return errors.New("max is required and must exceed min")
 	}
 	if d.Step != "" {
 		step, ok := new(big.Rat).SetString(string(d.Step))
-		if !ok || step.Sign() <= 0 || step.Cmp(new(big.Rat).Sub(max, min)) > 0 {
+		if !ok || step.Sign() <= 0 || step.Cmp(new(big.Rat).Sub(maxVal, minVal)) > 0 {
 			return errors.New("step must be positive and allow at least two setpoints")
 		}
 	}

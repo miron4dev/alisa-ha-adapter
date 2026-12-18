@@ -2,7 +2,6 @@ package storage
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,19 +11,19 @@ import (
 
 func encode(t *testing.T, value any) string {
 	t.Helper()
-	data, err := json.Marshal(value)
+	data, err := marshalJSON(value)
 	must(t, err)
 	return string(data)
 }
 
 func TestRejectedPairUntouched(t *testing.T) {
-	for _, tc := range []string{"state version", "record version", "id", "revision", "digest", "running", "unknown marker", "malformed", "unknown key", "duplicate", "trailing", "short digest", "invalid data", "oversized record", "old state", "legacy notification", "legacy accepted reading"} {
+	for _, tc := range []string{"state version", "record version", "id", "revision", "digest", "revoking", "running", "unknown marker", "malformed", "unknown key", "duplicate", "trailing", "short digest", "uppercase digest", "invalid data", "oversized record", "old state", "legacy notification", "legacy accepted reading"} {
 		t.Run(tc, func(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
 			first := pair(t, c)
 			s := openStore(t, c)
-			must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
 			snapshot := read(t, s)
 			must(t, s.Shutdown(t.Context()))
 			r := s.current
@@ -37,6 +36,8 @@ func TestRejectedPairUntouched(t *testing.T) {
 				snapshot.InstallationID[0] ^= 1
 			case "revision":
 				r.Revision--
+			case "revoking":
+				r.Marker = markerRevoking
 			case "running":
 				r.Marker = "running"
 			case "unknown marker":
@@ -73,11 +74,23 @@ func TestRejectedPairUntouched(t *testing.T) {
 			if tc == "short digest" {
 				rec = strings.Replace(rec, `"sha256":"`, `"sha256":"a`, 1)
 			}
+			if tc == "uppercase digest" {
+				// Replace one lowercase hex char in sha256 with uppercase.
+				prefix := `"sha256":"`
+				idx := strings.Index(rec, prefix)
+				if idx < 0 {
+					t.Fatal("missing sha256 field")
+				}
+				rec = rec[:idx+len(prefix)] + strings.ToUpper(rec[idx+len(prefix):idx+len(prefix)+64]) + rec[idx+len(prefix)+64:]
+				if !strings.ContainsAny(rec[idx+len(prefix):idx+len(prefix)+64], "ABCDEF") {
+					rec = rec[:idx+len(prefix)] + "A" + rec[idx+len(prefix)+1:]
+				}
+			}
 			if tc == "oversized record" {
 				rec += strings.Repeat(" ", 1024)
 			}
-			must(t, os.WriteFile(filepath.Join(c.StateDir, "state.json"), []byte(state), 0600))
-			must(t, os.WriteFile(filepath.Join(c.InstallationDir, "installation.json"), []byte(rec), 0600))
+			must(t, os.WriteFile(filepath.Join(c.StateDir, "state.json"), []byte(state), 0o600))
+			must(t, os.WriteFile(filepath.Join(c.InstallationDir, "installation.json"), []byte(rec), 0o600))
 			for range 2 {
 				if _, err := Open(c); !errors.Is(err, ErrInvalid) {
 					t.Fatal("expected recovery diagnostic", err)
@@ -91,7 +104,7 @@ func TestRejectedPairUntouched(t *testing.T) {
 }
 
 func TestFileProtection(t *testing.T) {
-	for _, tc := range []string{"missing", "symlink", "hard link", "public", "read only", "unwritable directory", "oversized", "stale temporary", "stale clean stage"} {
+	for _, tc := range []string{"missing", "symlink", "hard link", "public", "read only", "unwritable directory", "oversized", "stale temporary"} {
 		t.Run(tc, func(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
@@ -106,18 +119,16 @@ func TestFileProtection(t *testing.T) {
 			case "hard link":
 				must(t, os.Link(path, backup))
 			case "public":
-				must(t, os.Chmod(path, 0644))
+				must(t, os.Chmod(path, 0o644))
 			case "read only":
-				must(t, os.Chmod(path, 0400))
+				must(t, os.Chmod(path, 0o400))
 			case "unwritable directory":
-				must(t, os.Chmod(c.InstallationDir, 0500))
-				defer os.Chmod(c.InstallationDir, 0700)
+				must(t, os.Chmod(c.InstallationDir, 0o500))
+				defer func() { _ = os.Chmod(c.InstallationDir, 0o700) }()
 			case "oversized":
 				must(t, os.Truncate(path, maxStateBytes+1))
-			case "stale clean stage":
-				must(t, os.WriteFile(filepath.Join(c.InstallationDir, cleanStage), []byte("existing"), 0600))
 			case "stale temporary":
-				must(t, os.WriteFile(filepath.Join(c.InstallationDir, ".installation.json.tmp"), []byte("existing"), 0600))
+				must(t, os.WriteFile(filepath.Join(c.InstallationDir, ".installation.json.tmp"), []byte("existing"), 0o600))
 			}
 			before, statErr := os.Lstat(path)
 			if _, err := Open(c); err == nil {
@@ -142,19 +153,19 @@ func TestVerifiedAccess(t *testing.T) {
 			must(t, Init(c))
 			first := pair(t, c)
 			s := openStore(t, c)
-			must(t, s.Update(func(*Data) error { return nil }))
+			must(t, s.Update(t.Context(), func(*Data) error { return nil }))
 			before := pair(t, c)
 			switch tc {
 			case "matched rollback":
-				must(t, os.WriteFile(filepath.Join(c.StateDir, "state.json"), []byte(first[0]), 0600))
-				must(t, os.WriteFile(filepath.Join(c.InstallationDir, "installation.json"), []byte(first[1]), 0600))
-				if _, err := s.Read(); err == nil {
+				must(t, os.WriteFile(filepath.Join(c.StateDir, "state.json"), []byte(first[0]), 0o600))
+				must(t, os.WriteFile(filepath.Join(c.InstallationDir, "installation.json"), []byte(first[1]), 0o600))
+				if _, err := s.Read(t.Context()); err == nil {
 					t.Fatal("missed live rollback")
 				}
 			case "permission loss":
-				must(t, os.Chmod(c.InstallationDir, 0500))
-				err := s.Update(func(*Data) error { t.Fatal("called on unusable store"); return nil })
-				must(t, os.Chmod(c.InstallationDir, 0700))
+				must(t, os.Chmod(c.InstallationDir, 0o500))
+				err := s.Update(t.Context(), func(*Data) error { t.Fatal("called on unusable store"); return nil })
+				must(t, os.Chmod(c.InstallationDir, 0o700))
 				if err == nil || pair(t, c) != before {
 					t.Fatal("changed pair despite permission loss")
 				}
@@ -163,16 +174,16 @@ func TestVerifiedAccess(t *testing.T) {
 					must(t, f.Sync())
 					return os.Remove(filepath.Join(c.StateDir, ".state.json.tmp"))
 				}
-				if s.Update(func(*Data) error { return nil }) == nil || pair(t, c) != before {
+				if s.Update(t.Context(), func(*Data) error { return nil }) == nil || pair(t, c) != before {
 					t.Fatal("ignored rename failure")
 				}
 			case "path replaced":
 				backup := c.StateDir + ".old"
 				must(t, os.Rename(c.StateDir, backup))
-				defer os.Rename(backup, c.StateDir)
+				defer func() { _ = os.Rename(backup, c.StateDir) }()
 				must(t, os.Symlink(backup, c.StateDir))
-				defer os.Remove(c.StateDir)
-				if _, err := s.Read(); err == nil {
+				defer func() { _ = os.Remove(c.StateDir) }()
+				if _, err := s.Read(t.Context()); err == nil {
 					t.Fatal("missed directory swap")
 				}
 			}
@@ -196,7 +207,7 @@ func TestReplacementRaces(t *testing.T) {
 				defer s.Close()
 				s.syncFile = func(f *os.File) error {
 					must(t, f.Sync())
-					return os.WriteFile(path, []byte("existing"), 0600)
+					return os.WriteFile(path, []byte("existing"), 0o600)
 				}
 				if s.replace(s.state, []byte("new"), true) == nil {
 					t.Fatal("overwrote racing creator")
@@ -215,12 +226,12 @@ func TestReplacementRaces(t *testing.T) {
 			s.syncFile = func(f *os.File) error {
 				must(t, f.Sync())
 				if tc == "directory permissions" {
-					return os.Chmod(c.StateDir, 0755)
+					return os.Chmod(c.StateDir, 0o755)
 				}
 				must(t, os.Remove(tmp))
-				return os.WriteFile(tmp, []byte("other"), 0600)
+				return os.WriteFile(tmp, []byte("other"), 0o600)
 			}
-			if s.Update(func(*Data) error { return nil }) == nil || pair(t, c) != before {
+			if s.Update(t.Context(), func(*Data) error { return nil }) == nil || pair(t, c) != before {
 				t.Fatal("published unprotected or substituted file")
 			}
 			if tc == "temp replaced" {

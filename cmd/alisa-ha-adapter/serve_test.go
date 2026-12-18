@@ -119,8 +119,8 @@ func TestServeLifecycle(t *testing.T) {
 	sim.Reset([]simulator.Session{{Status: 503}, {Frames: []simulator.Frame{frame}, Live: live}, {RejectAuth: true}, {Status: 503}})
 	ha := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		if serving.Load() && !marker("running") {
-			t.Error("HA before running marker")
+		if serving.Load() && !marker("clean") {
+			t.Error("HA reached without verified clean storage")
 		}
 		sim.ServeHTTP(w, r)
 	}))
@@ -166,8 +166,8 @@ func TestServeLifecycle(t *testing.T) {
 	serving.Store(true)
 	cmd := startAdapter(t, path)
 	waitHealth(t, 1, `"live":true`, `"ready":false`, `"fault":"ha_unavailable"`, `"snapshot_ready":false`)
-	if !marker("running") {
-		t.Fatal("missing startup marker")
+	if !marker("clean") {
+		t.Fatal("expected clean marker on verified startup")
 	}
 	testPublic(t, dir, addr)
 	waitHealth(t, 0, `"linked":false`, `"ha_credential":"accepted"`, `"snapshot_ready":true`, `"selected":true`, `"callback_backlog":0`)
@@ -188,24 +188,34 @@ func TestServeLifecycle(t *testing.T) {
 	if err != nil || !bytes.Contains(raw, []byte("studio-control")) {
 		t.Fatal("approval missing")
 	}
+	// An ordinary SIGKILL during idle service preserves clean storage and restarts cleanly.
 	cmd = startAdapter(t, path)
 	waitHealth(t, 1, `"ha_credential":"rejected"`)
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err == nil || !marker("running") {
-		t.Fatal("kill marked clean")
+	if err := cmd.Wait(); err == nil || !marker("clean") {
+		t.Fatal("unexpected marker after idle SIGKILL")
+	}
+	// An interrupted revocation ("marker":"revoking") blocks startup without contacting HA.
+	recData, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoking := bytes.Replace(recData, []byte(`"marker":"clean"`), []byte(`"marker":"revoking"`), 1)
+	if err := os.WriteFile(record, revoking, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	before := calls.Load()
 	command("serve", 1)
 	command("serve", 1)
 	if calls.Load() != before {
-		t.Fatal("unclean restart contacted HA")
+		t.Fatal("interrupted revocation contacted HA")
 	}
 	command("recover", 0)
 	cmd = startAdapter(t, path)
 	waitHealth(t, 1, `"linked":false`, `"fault":"ha_unavailable"`)
-	// A failed storage verification is terminal even if the state returns.
+	// A failed live storage verification is terminal even if the state file returns.
 	state := filepath.Join(dir, "state", "state.json")
 	if err := os.Rename(state, state+".held"); err != nil {
 		t.Fatal(err)
@@ -214,10 +224,9 @@ func TestServeLifecycle(t *testing.T) {
 	if err := os.Rename(state+".held", state); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 1 || !marker("running") {
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 1 {
 		t.Fatal("persistence fault did not terminate safely")
 	}
-	command("serve", 1)
 }
 
 func testPublic(t *testing.T, dir, addr string) {

@@ -4,21 +4,30 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"maps"
 	"regexp"
+	"slices"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
-// Digest holds exactly 256 bits. JSON uses fixed-width hexadecimal strings.
+// Digest holds exactly 256 bits. JSON uses fixed-width lowercase hexadecimal strings.
 type Digest [sha256.Size]byte
 
+// MarshalText encodes the digest as 64 lowercase hexadecimal characters.
 func (d Digest) MarshalText() ([]byte, error) { return hex.AppendEncode(nil, d[:]), nil }
 
+// UnmarshalText decodes a fixed-width lowercase hexadecimal digest.
 func (d *Digest) UnmarshalText(text []byte) error {
 	if len(text) != hex.EncodedLen(len(d)) {
 		return ErrInvalid
+	}
+	for _, b := range text {
+		if (b < '0' || b > '9') && (b < 'a' || b > 'f') {
+			return ErrInvalid
+		}
 	}
 	_, err := hex.Decode(d[:], text)
 	return err
@@ -34,7 +43,7 @@ type Data struct {
 	Notifications Notifications                  `json:"notifications"`
 }
 
-// Binding fingerprints the installation, HA origin, skill and OAuth client.
+// Grant stores the active link's binding and credential digests.
 // Only credential digests survive a restart.
 type Grant struct {
 	Binding        Digest   `json:"binding"`
@@ -62,6 +71,7 @@ func (g *Grant) reusesCredential(old *Grant) bool {
 	return reused != 0
 }
 
+// Request records idempotent public action state for one Yandex request ID.
 type Request struct {
 	ID      Digest             `json:"id"`
 	Payload Digest             `json:"payload"`
@@ -71,8 +81,10 @@ type Request struct {
 	Results map[string]Outcome `json:"results,omitempty"`
 }
 
+// Outcome is a persisted Yandex per-device result code.
 type Outcome string
 
+// Notifications stores the callback queue and accepted device projections.
 type Notifications struct {
 	Descriptor Digest                      `json:"descriptor"`
 	Accepted   map[string]MappedProjection `json:"accepted,omitempty"`
@@ -83,10 +95,11 @@ type Notifications struct {
 // MappedProjection keeps the original device fingerprint with a reading
 // when it moves from the delivery queue to the last accepted state.
 type MappedProjection struct {
-	Mapping    string `json:"mapping"`
-	Projection `json:"projection"`
+	Mapping    string     `json:"mapping"`
+	Projection Projection `json:"projection"`
 }
 
+// Notification is one queued Yandex state callback delivery.
 type Notification struct {
 	Time   float64 `json:"time"`
 	Device string  `json:"device"`
@@ -125,25 +138,27 @@ func validFingerprint(value string) bool {
 		hex.EncodeToString(digest[:]) == value
 }
 
-// Charge each entry separately so rejecting a batch never requires
-// constructing an arbitrarily large combined JSON array.
-func fitsArray[T any](items []T, limit int) bool {
-	remaining := limit - 1 // opening bracket, then one comma or closing bracket per item
-	for _, item := range items {
-		encoded, err := json.Marshal(item)
-		remaining -= len(encoded) + 1
-		if err != nil || remaining < 0 {
-			return false
-		}
+type limitedCounter struct {
+	remaining int
+}
+
+func (w *limitedCounter) Write(p []byte) (int, error) {
+	if len(p) > w.remaining {
+		return 0, ErrData
 	}
-	return true
+	w.remaining -= len(p)
+	return len(p), nil
+}
+
+// Stream JSON sizing into a bounded counter so rejecting an oversized section
+// never allocates a combined JSON buffer.
+func fitsJSON(value any, limit int) bool {
+	w := limitedCounter{remaining: limit}
+	return jsonv2.MarshalWrite(&w, value) == nil
 }
 
 func (d Data) valid() bool {
-	if len(d.Approvals) > device.MaxDevices {
-		return false
-	}
-	if data, err := json.Marshal(d.Approvals); err != nil || len(data) > 1<<20 {
+	if len(d.Approvals) > device.MaxDevices || !fitsJSON(d.Approvals, 1<<20) {
 		return false
 	}
 	for id, a := range d.Approvals {
@@ -167,9 +182,13 @@ func (g *Grant) valid() bool {
 		g.ConsumedCode == zero || g.AccessExpires <= 0 || g.RefreshExpires <= 0 || len(g.Spent) > 4096 {
 		return false
 	}
+	// Credentials within the same grant generation must occupy distinct roles.
+	if g.Access == g.Refresh || g.Access == g.ConsumedCode || g.Refresh == g.ConsumedCode {
+		return false
+	}
 	seen := make(map[Digest]bool, len(g.Spent))
 	for _, digest := range g.Spent {
-		if digest == zero || digest == g.Refresh || seen[digest] {
+		if digest == zero || digest == g.Refresh || digest == g.Access || digest == g.ConsumedCode || seen[digest] {
 			return false
 		}
 		seen[digest] = true
@@ -199,7 +218,7 @@ func validRequests(requests []Request) bool {
 			}
 		}
 	}
-	return fitsArray(requests, 8<<20)
+	return fitsJSON(requests, 8<<20)
 }
 
 func (n Notifications) valid() bool {
@@ -216,5 +235,70 @@ func (n Notifications) valid() bool {
 			return false
 		}
 	}
-	return fitsArray(n.Queue, 4<<20)
+	return fitsJSON(n.Queue, 4<<20)
+}
+
+func cloneFloat(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneProjection(p Projection) Projection {
+	return Projection{
+		Online:      p.Online,
+		Target:      cloneFloat(p.Target),
+		Temperature: cloneFloat(p.Temperature),
+		Humidity:    cloneFloat(p.Humidity),
+		CO2:         cloneFloat(p.CO2),
+	}
+}
+
+func cloneGrant(g *Grant) *Grant {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	cp.Spent = slices.Clone(g.Spent)
+	return &cp
+}
+
+func cloneSnapshot(v Snapshot) Snapshot {
+	out := Snapshot{
+		Version:        v.Version,
+		InstallationID: v.InstallationID,
+		Revision:       v.Revision,
+		Data: Data{
+			Grant:     cloneGrant(v.Data.Grant),
+			Approvals: maps.Clone(v.Data.Approvals),
+			Notifications: Notifications{
+				Descriptor: v.Data.Notifications.Descriptor,
+				Lost:       v.Data.Notifications.Lost,
+			},
+		},
+	}
+	if v.Data.Requests != nil {
+		out.Data.Requests = make([]Request, len(v.Data.Requests))
+		for i, req := range v.Data.Requests {
+			req.Results = maps.Clone(req.Results)
+			out.Data.Requests[i] = req
+		}
+	}
+	if v.Data.Notifications.Accepted != nil {
+		out.Data.Notifications.Accepted = make(map[string]MappedProjection, len(v.Data.Notifications.Accepted))
+		for k, mp := range v.Data.Notifications.Accepted {
+			mp.Projection = cloneProjection(mp.Projection)
+			out.Data.Notifications.Accepted[k] = mp
+		}
+	}
+	if v.Data.Notifications.Queue != nil {
+		out.Data.Notifications.Queue = make([]Notification, len(v.Data.Notifications.Queue))
+		for i, n := range v.Data.Notifications.Queue {
+			n.Projection = cloneProjection(n.Projection)
+			out.Data.Notifications.Queue[i] = n
+		}
+	}
+	return out
 }

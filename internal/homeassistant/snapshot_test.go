@@ -2,6 +2,7 @@ package homeassistant
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -93,7 +94,7 @@ func TestSnapshotFailsAtomically(t *testing.T) {
 	}
 	invalid := func(base *Snapshot, generation int64, data string) {
 		t.Helper()
-		if got, devices, err := apply(reg, base, generation, []byte(data)); err != ErrResponse || got != nil || devices != nil {
+		if got, devices, err := apply(reg, base, generation, []byte(data)); !errors.Is(err, ErrResponse) || got != nil || devices != nil {
 			t.Errorf("accepted %q: %v", data, err)
 		}
 	}
@@ -120,7 +121,7 @@ func TestSnapshotFailsAtomically(t *testing.T) {
 		t.Fatal("invalid delta leaked a partial removal")
 	}
 	raw, _ := json.Marshal(strings.Repeat("x", maxResponse-first.size()))
-	if _, _, err := apply(reg, first, 1, []byte(`{"c":{"climate.heater":{"+":{"a":{"data":`+string(raw)+`}}}}}`)); err != ErrTooLarge {
+	if _, _, err := apply(reg, first, 1, []byte(`{"c":{"climate.heater":{"+":{"a":{"data":`+string(raw)+`}}}}}`)); !errors.Is(err, ErrTooLarge) {
 		t.Fatal(err)
 	}
 }

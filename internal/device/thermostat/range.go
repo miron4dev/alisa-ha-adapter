@@ -93,6 +93,10 @@ func EvaluateLimits(limits device.Limits, last Approval, s Snapshot) (next Appro
 	}
 	last = canonical(limits, prev)
 
+	// Stale snapshots never narrow or establish effective limits.
+	if !s.Current {
+		return last, true, ErrUnavailable
+	}
 	supportErr = s.checkSupport(runtimeRange)
 
 	// Unit check applies before any bound narrowing.
@@ -106,21 +110,14 @@ func EvaluateLimits(limits device.Limits, last Approval, s Snapshot) (next Appro
 			return Approval{}, true, supportErr
 		}
 		hlo, hhi, step, err := s.hardware(override)
-		if err != nil || hlo.Cmp(hhi) > 0 {
-			if err == nil {
-				err = fmt.Errorf("%w: min_temp exceeds max_temp", ErrMetadata)
-			}
+		if err != nil {
 			return Approval{}, true, err
 		}
-		g, ok := align(maxRat(lo, hlo), minRat(hi, hhi), step)
-		if !ok {
-			return Approval{}, true, fmt.Errorf("%w: fewer than two setpoints on the effective grid", ErrMetadata)
+		_, appr, err := buildApproval(limits, maxRat(lo, hlo), minRat(hi, hhi), step)
+		if err != nil {
+			return Approval{}, true, err
 		}
-		r, ok := g.describe()
-		if !ok {
-			return Approval{}, true, fmt.Errorf("%w: range numbers exceed %d characters", ErrMetadata, maxDecimal)
-		}
-		return Approval{limits, r}, false, nil
+		return appr, false, nil
 	}
 
 	// Existing approval: valid Celsius bounds narrow even when off, unsupported,
@@ -136,36 +133,45 @@ func EvaluateLimits(limits device.Limits, last Approval, s Snapshot) (next Appro
 	step, stepErr := s.hardwareStep(override)
 	if stepErr == nil {
 		var effStep *big.Rat
-		switch {
-		case multiple(prev.step, step):
-			effStep = prev.step
-		case multiple(step, prev.step):
-			effStep = step
-		default:
-			stepErr = fmt.Errorf("%w: HA step is incompatible with the approved step", ErrMetadata)
-		}
+		effStep, stepErr = intersectStep(prev.step, step)
 		if stepErr == nil {
-			g, ok := align(narrowLo, narrowHi, effStep)
-			if !ok {
-				// Preserve last valid descriptor, block writes until >=2 points return.
-				return last, true, supportErr
+			if _, appr, err := buildApproval(limits, narrowLo, narrowHi, effStep); err == nil {
+				return appr, false, supportErr
 			}
-			r, ok := g.describe()
-			if !ok {
-				return last, true, supportErr
-			}
-			return Approval{limits, r}, false, supportErr
+			// Preserve last valid descriptor, block writes until >=2 points return.
+			return last, true, supportErr
 		}
 	}
 
 	// Incompatible or missing step blocks writes, while valid Celsius
 	// bounds still narrow onto the last allowed grid if >=2 points remain.
-	if g, ok := align(narrowLo, narrowHi, prev.step); ok {
-		if r, ok := g.describe(); ok {
-			return Approval{limits, r}, true, supportErr
-		}
+	if _, appr, err := buildApproval(limits, narrowLo, narrowHi, prev.step); err == nil {
+		return appr, true, supportErr
 	}
 	return last, true, supportErr
+}
+
+func intersectStep(prevStep, haStep *big.Rat) (*big.Rat, error) {
+	switch {
+	case multiple(prevStep, haStep):
+		return prevStep, nil
+	case multiple(haStep, prevStep):
+		return haStep, nil
+	default:
+		return nil, fmt.Errorf("%w: HA step is incompatible with the approved step", ErrMetadata)
+	}
+}
+
+func buildApproval(limits device.Limits, lo, hi, step *big.Rat) (grid, Approval, error) {
+	g, ok := align(lo, hi, step)
+	if !ok {
+		return grid{}, Approval{}, fmt.Errorf("%w: fewer than two setpoints on the effective grid", ErrMetadata)
+	}
+	r, ok := g.describe()
+	if !ok {
+		return grid{}, Approval{}, fmt.Errorf("%w: range numbers exceed %d characters", ErrMetadata, maxDecimal)
+	}
+	return g, Approval{limits, r}, nil
 }
 
 func canonical(limits device.Limits, g grid) Approval {
@@ -295,23 +301,17 @@ func evaluate(limits device.Limits, last Approval, s Snapshot, purpose rangePurp
 	}
 	lo, hi = maxRat(lo, hlo), minRat(hi, hhi)
 	if prev.step != nil {
-		switch {
-		case multiple(prev.step, step):
-			step = prev.step
-		case !multiple(step, prev.step):
-			return grid{}, last, fmt.Errorf("%w: HA step is incompatible with the approved step", ErrMetadata)
+		step, err = intersectStep(prev.step, step)
+		if err != nil {
+			return grid{}, last, err
 		}
 		lo, hi = maxRat(lo, prev.min), minRat(hi, prev.max)
 	}
-	g, ok := align(lo, hi, step)
-	if !ok {
-		return grid{}, last, fmt.Errorf("%w: fewer than two setpoints on the effective grid", ErrMetadata)
+	g, appr, err := buildApproval(limits, lo, hi, step)
+	if err != nil {
+		return grid{}, last, err
 	}
-	r, ok := g.describe()
-	if !ok {
-		return grid{}, last, fmt.Errorf("%w: range numbers exceed %d characters", ErrMetadata, maxDecimal)
-	}
-	return g, Approval{limits, r}, nil
+	return g, appr, nil
 }
 
 // restore returns an empty grid for a first deployment or a change to the

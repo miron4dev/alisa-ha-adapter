@@ -6,7 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"maps"
 	"math"
@@ -19,21 +19,28 @@ import (
 )
 
 var (
-	ErrBusy       = errors.New("storage is locked by another writer")
-	ErrInvalid    = errors.New("storage missing, invalid, unclean or unwritable; check permissions and offline recovery procedure")
-	ErrData       = errors.New("invalid or oversized storage update")
-	errDirectory  = errors.New("storage requires separate, writable, owner-only directories (0700); check permissions and offline recovery procedure")
-	errCommit     = errors.New("storage commit failed; keep offline and follow offline recovery procedure")
-	errQuarantine = errors.New("storage commit failed and quarantine is unconfirmed; do not restart even if storage looks clean; perform offline recovery")
-	errClosed     = errors.New("storage closed")
+	// ErrBusy reports that another process already holds a storage directory lock.
+	ErrBusy = errors.New("storage is locked by another writer")
+	// ErrInvalid reports missing, tampered, rolled-back, unwritable, or revoking storage.
+	ErrInvalid = errors.New("storage missing, invalid, unclean or unwritable; check permissions and offline recovery procedure")
+	// ErrData reports a schema or quota violation in an attempted update.
+	ErrData = errors.New("invalid or oversized storage update")
+
+	errDirectory = errors.New("storage requires separate, writable, owner-only directories (0700); check permissions and offline recovery procedure")
+	errCommit    = errors.New("storage commit failed; keep offline and follow offline recovery procedure")
+	errClosed    = errors.New("storage closed")
 )
 
 const (
 	version        = 1
 	maxStateBytes  = 16 << 20
 	maxRecordBytes = 1024
+
+	markerClean    = "clean"
+	markerRevoking = "revoking"
 )
 
+// Snapshot is the verified durable state at one monotonically increasing revision.
 type Snapshot struct {
 	Version        int    `json:"version"`
 	InstallationID Digest `json:"installation_id"`
@@ -49,23 +56,27 @@ type record struct {
 	Marker         string `json:"marker"`
 }
 
-// Store serializes access to a running installation. Shutdown is the only
-// way to finish a run cleanly. Close alone leaves the running marker intact.
+// Store serializes access to an open installation and caches the verified
+// snapshot in memory. Ordinary crashes between atomic commits leave a clean
+// pair on disk and restart cleanly; interrupted revocations leave a "revoking"
+// marker and require offline recovery.
 type Store struct {
 	mu                  sync.Mutex
 	state, installation directory
 	current             record
+	currentRaw          []byte
+	stateInfo           os.FileInfo
+	cached              Snapshot
 	syncFile            func(*os.File) error
-	writeFinal          func(*os.File, []byte) (int, error)
 
 	// Admission must stay responsive even while a writer holds mu for I/O.
-	gate     sync.Mutex
-	stopping bool
-	work     sync.WaitGroup
-	ctx      context.Context
-	cancel   context.CancelFunc
-	failed   chan struct{}
-	err      error
+	gate      sync.Mutex
+	stopping  bool
+	work      sync.WaitGroup
+	closed    chan struct{}
+	closeOnce sync.Once
+	failed    chan struct{}
+	err       error
 }
 
 // Init provisions a new, unlinked installation. It never repairs or resets one.
@@ -78,40 +89,46 @@ func Init(c *config.Config) error {
 	if !s.state.empty() || !s.installation.empty() {
 		return errors.New("init requires two empty storage directories")
 	}
-	s.current.Marker = "clean"
-	return s.commit(fresh(), true)
+	if err := s.commit(fresh(), true); err != nil {
+		return err
+	}
+	return s.verifyDisk()
 }
 
 func fresh() Snapshot {
 	v := Snapshot{Version: version, Revision: 1}
-	rand.Read(v.InstallationID[:])
+	_, _ = rand.Read(v.InstallationID[:])
 	return v
 }
 
-// Open returns only after verifying a clean pair and durably marking it
-// running. No listener, HA connection or delivery may start before this.
+// Open verifies a clean, matching pair of storage files and caches the verified
+// snapshot in memory. No listener, HA connection or delivery may start before this.
 func Open(c *config.Config) (*Store, error) {
 	s, err := acquire(c)
 	if err != nil {
 		return nil, err
 	}
-	if err = s.start(); err != nil {
+	if err = s.verifyDisk(); err != nil {
 		s.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-// Read returns an independent snapshot after verifying both files anew.
+// Read returns an independent copy of the verified snapshot after checking
+// live directory protection and record integrity.
 // Use PendingNotifications for delivery, including retries.
-func (s *Store) Read() (Snapshot, error) {
+func (s *Store) Read(ctx context.Context) (Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
 	if err := s.admit(); err != nil {
 		return Snapshot{}, err
 	}
 	defer s.work.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.verify()
+	return s.checkLive()
 }
 
 // Update runs change under the writer lock on a private copy. The callback
@@ -119,30 +136,27 @@ func (s *Store) Read() (Snapshot, error) {
 // Replacing or unlinking a grant discards all link-scoped work in this
 // commit. A replacement needs a new generation and fresh credentials.
 // Enqueue work for a replacement link in a subsequent transaction.
-func (s *Store) Update(change func(*Data) error) error {
+func (s *Store) Update(ctx context.Context, change func(*Data) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.admit(); err != nil {
 		return err
 	}
 	defer s.work.Done()
-	return s.update(change)
-}
-
-func (s *Store) update(change func(*Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, err := s.verify()
+	v, err := s.checkLive()
 	if err != nil {
 		return err
 	}
 	// Isolate the original credentials even if change edits the grant or
 	// overwrites its spent-token slice in place.
-	old := v.Data.Grant
-	if old != nil {
-		draft := *old
-		draft.Spent = slices.Clone(old.Spent)
-		v.Data.Grant = &draft
+	old := cloneGrant(v.Data.Grant)
+	if err := change(&v.Data); err != nil {
+		return err
 	}
-	if err = change(&v.Data); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	next := v.Data.Grant
@@ -153,9 +167,9 @@ func (s *Store) update(change func(*Data) error) error {
 		v.Data.Requests = nil
 		v.Data.Notifications = Notifications{}
 		if next != nil {
-			fresh := *next
-			fresh.Spent = nil
-			v.Data.Grant = &fresh
+			replacement := *next
+			replacement.Spent = nil
+			v.Data.Grant = &replacement
 		}
 	}
 	v.Revision++
@@ -168,14 +182,17 @@ func (s *Store) update(change func(*Data) error) error {
 // so reverting a configuration cannot resurrect a discarded projection.
 // The caller must serialize this check and transport handoff with revocation.
 // Never reuse a previous result after waiting or scheduling a retry.
-func (s *Store) PendingNotifications(binding, generation Digest, registry *device.Registry) ([]Notification, error) {
+func (s *Store) PendingNotifications(ctx context.Context, binding, generation Digest, registry *device.Registry) ([]Notification, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := s.admit(); err != nil {
 		return nil, err
 	}
 	defer s.work.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, err := s.verify()
+	v, err := s.checkLive()
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +214,9 @@ func (s *Store) PendingNotifications(binding, generation Digest, registry *devic
 		return obsolete(event.Device, event.MappedProjection)
 	})
 	if len(n.Queue) != queued || len(n.Accepted) != accepted {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		v.Revision++
 		if err := s.commit(v, false); err != nil {
 			return nil, err
@@ -205,45 +225,78 @@ func (s *Store) PendingNotifications(binding, generation Digest, registry *devic
 	return n.Queue, nil
 }
 
-// The exact representation is part of the schema. Round-tripping rejects
-// duplicate, unknown, mis-cased or missing fields and trailing data.
-func canonical(data []byte, dst any) bool {
-	if json.Unmarshal(data, dst) != nil {
-		return false
-	}
-	enc, err := json.Marshal(dst)
-	return err == nil && bytes.Equal(enc, data)
+func marshalJSON(value any) ([]byte, error) {
+	return jsonv2.Marshal(value, jsonv2.Deterministic(true))
 }
 
-func (s *Store) verify() (Snapshot, error) {
+// strictUnmarshal uses encoding/json/v2 with RejectUnknownMembers so duplicate
+// names, unknown or mis-cased fields, invalid UTF-8 and trailing data are rejected
+// without pinning storage format to byte-for-byte Go encoder stability.
+func strictUnmarshal(data []byte, dst any) error {
+	return jsonv2.Unmarshal(data, dst, jsonv2.RejectUnknownMembers(true))
+}
+
+func (s *Store) verifyDisk() error {
+	if err := s.failure(); err != nil {
+		return err
+	}
+	raw, _, err := s.installation.read(maxRecordBytes)
+	if err != nil {
+		return s.fail(err)
+	}
+	var r record
+	if strictUnmarshal(raw, &r) != nil || r.Version != version || r.InstallationID == (Digest{}) ||
+		r.Revision == 0 || r.Revision == math.MaxUint64 {
+		return s.fail(ErrInvalid)
+	}
+	// Startup and steady-state verification both require a clean marker.
+	// Once open, pin the complete last committed record.
+	if s.current.Revision == 0 && r.Marker != markerClean || s.current.Revision != 0 && r != s.current {
+		return s.fail(ErrInvalid)
+	}
+	data, stateInfo, err := s.state.read(maxStateBytes)
+	if err != nil {
+		return s.fail(err)
+	}
+	var v Snapshot
+	if sha256.Sum256(data) != r.Digest || strictUnmarshal(data, &v) != nil || v.Version != version ||
+		v.InstallationID != r.InstallationID || v.Revision != r.Revision || !v.Data.valid() {
+		return s.fail(ErrInvalid)
+	}
+	s.current = r
+	s.currentRaw = raw
+	s.stateInfo = stateInfo
+	s.cached = cloneSnapshot(v)
+	return nil
+}
+
+// checkLive verifies directory permissions, record bytes (<=1 KiB), and state
+// file metadata against the pinned commit, then returns an independent copy of
+// the cached snapshot without re-reading or re-parsing state.json.
+func (s *Store) checkLive() (Snapshot, error) {
 	if err := s.failure(); err != nil {
 		return Snapshot{}, err
 	}
-	raw, err := s.installation.read(maxRecordBytes)
+	if !s.state.protected() || !s.installation.protected() {
+		return Snapshot{}, s.fail(errDirectory)
+	}
+	raw, _, err := s.installation.read(maxRecordBytes)
 	if err != nil {
 		return Snapshot{}, s.fail(err)
 	}
-	var r record
-	if !canonical(raw, &r) || r.Version != version || r.InstallationID == (Digest{}) ||
-		r.Revision == 0 || r.Revision == math.MaxUint64 {
+	if !bytes.Equal(raw, s.currentRaw) {
 		return Snapshot{}, s.fail(ErrInvalid)
 	}
-	// Startup requires clean. Once open, pin the complete last commit,
-	// including the marker owned by the lifecycle protocol.
-	if s.current.Revision == 0 && r.Marker != "clean" || s.current.Revision != 0 && r != s.current {
+	if !s.state.absent(s.state.temporary()) {
 		return Snapshot{}, s.fail(ErrInvalid)
 	}
-	data, err := s.state.read(maxStateBytes)
-	if err != nil {
-		return Snapshot{}, s.fail(err)
-	}
-	var v Snapshot
-	if sha256.Sum256(data) != r.Digest || !canonical(data, &v) || v.Version != version ||
-		v.InstallationID != r.InstallationID || v.Revision != r.Revision || !v.Data.valid() {
+	info, err := s.state.root.Lstat(s.state.name)
+	if err != nil || info.Mode() != 0o600 || !owned(info) ||
+		!os.SameFile(info, s.stateInfo) || info.Size() != s.stateInfo.Size() ||
+		!info.ModTime().Equal(s.stateInfo.ModTime()) {
 		return Snapshot{}, s.fail(ErrInvalid)
 	}
-	s.current = r
-	return v, nil
+	return cloneSnapshot(s.cached), nil
 }
 
 func (s *Store) commit(v Snapshot, initial bool) error {
@@ -256,16 +309,16 @@ func (s *Store) commit(v Snapshot, initial bool) error {
 	if !v.Data.valid() {
 		return ErrData
 	}
-	data, err := json.Marshal(v)
+	data, err := marshalJSON(v)
 	if err != nil || len(data) > maxStateBytes {
 		return ErrData
 	}
 	next := record{
 		Version: version, InstallationID: v.InstallationID, Revision: v.Revision,
-		Digest: sha256.Sum256(data), Marker: s.current.Marker,
+		Digest: sha256.Sum256(data), Marker: markerClean,
 	}
-	raw, err := json.Marshal(next)
-	if err != nil {
+	raw, err := marshalJSON(next)
+	if err != nil || len(raw) > maxRecordBytes {
 		return s.fail(errCommit)
 	}
 	if err = s.replace(s.state, data, initial); err != nil {
@@ -274,7 +327,13 @@ func (s *Store) commit(v Snapshot, initial bool) error {
 	if err = s.replace(s.installation, raw, initial); err != nil {
 		return s.fail(err)
 	}
+	info, err := s.state.root.Lstat(s.state.name)
+	if err != nil || info.Mode() != 0o600 || !owned(info) || info.Size() != int64(len(data)) {
+		return s.fail(ErrInvalid)
+	}
 	s.current = next
-	_, err = s.verify()
-	return err
+	s.currentRaw = raw
+	s.stateInfo = info
+	s.cached = cloneSnapshot(v)
+	return nil
 }

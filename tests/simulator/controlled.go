@@ -2,7 +2,6 @@ package simulator
 
 import (
 	"bytes"
-	"context"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -68,7 +67,6 @@ func RedirectResponse(status int, location string) RESTResponse {
 // state changes, and then release a response or observe client cancellation.
 type HeldRequest struct {
 	Req      RESTRequest
-	ctx      context.Context
 	reply    chan RESTResponse
 	canceled chan struct{}
 	once     sync.Once
@@ -346,7 +344,6 @@ func (c *Controlled) handleREST(w http.ResponseWriter, r *http.Request) {
 	if gate != nil {
 		held := &HeldRequest{
 			Req:      *rec,
-			ctx:      r.Context(),
 			reply:    make(chan RESTResponse, 1),
 			canceled: make(chan struct{}),
 		}
@@ -391,7 +388,7 @@ func (c *Controlled) handleREST(w http.ResponseWriter, r *http.Request) {
 	if resp.ResetConn {
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, err := hj.Hijack(); err == nil {
-				conn.Close()
+				_ = conn.Close()
 				return
 			}
 		}
@@ -415,7 +412,7 @@ func (c *Controlled) handleREST(w http.ResponseWriter, r *http.Request) {
 		}
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, err := hj.Hijack(); err == nil {
-				conn.Close()
+				_ = conn.Close()
 				return
 			}
 		}

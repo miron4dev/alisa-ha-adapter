@@ -23,11 +23,14 @@ func start(t *testing.T, sessions ...Session) (*Server, func() *websocket.Conn) 
 	return s, func() *websocket.Conn {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
-		c, _, err := websocket.Dial(ctx, ts.URL+"/api/websocket", &websocket.DialOptions{HTTPClient: ts.Client()})
+		c, resp, err := websocket.Dial(ctx, ts.URL+"/api/websocket", &websocket.DialOptions{HTTPClient: ts.Client()})
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { c.CloseNow() })
+		t.Cleanup(func() { _ = c.CloseNow() })
 		receive(t, c, "auth_required")
 		return c
 	}
@@ -202,11 +205,14 @@ func TestUpgradeCredentials(t *testing.T) {
 			if tc.header != "" {
 				headers.Set(tc.header, tc.value)
 			}
-			c, _, err := websocket.Dial(ctx, server.URL+"/api/websocket"+tc.query, &websocket.DialOptions{HTTPClient: server.Client(), HTTPHeader: headers})
+			c, resp, err := websocket.Dial(ctx, server.URL+"/api/websocket"+tc.query, &websocket.DialOptions{HTTPClient: server.Client(), HTTPHeader: headers})
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			if err != nil {
 				t.Fatal("upgrade failed")
 			}
-			defer c.CloseNow()
+			defer func() { _ = c.CloseNow() }()
 			receive(t, c, "auth_required")
 			send(t, c, `{"type":"auth","access_token":"`+marker+`"}`)
 			receive(t, c, "auth_ok")

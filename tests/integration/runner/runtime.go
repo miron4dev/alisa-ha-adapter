@@ -160,7 +160,7 @@ func publicProbe(name string) error {
 			if err != nil {
 				return err
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if resp.StatusCode != 404 || resp.Header.Get("Location") != "" {
 				return errAssertion
 			}
@@ -172,7 +172,7 @@ func publicProbe(name string) error {
 		if err != nil {
 			return err
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != 200 || resp.Header.Get("Location") != "" {
 			return errAssertion
 		}

@@ -73,7 +73,7 @@ func (m mock) admin(method, path, body string, out any) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 && resp.StatusCode != 201 && resp.StatusCode != 204 {
 		return errAssertion
 	}
@@ -142,7 +142,7 @@ func (m mock) prepare(other string, deadline time.Time) error {
 	}
 	resp, err := wrong.request("GET", "/__admin/mappings", "", false)
 	if resp != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	var unknown x509.UnknownAuthorityError
 	if !errors.As(err, &unknown) {
@@ -152,7 +152,7 @@ func (m mock) prepare(other string, deadline time.Time) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		return errAssertion
 	}
@@ -168,7 +168,7 @@ func (m mock) probe(public mock) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != redirect {
 		return errAssertion
 	}
@@ -189,7 +189,7 @@ func run(action string) error {
 		// UDP connect checks routing without sending packets.
 		conn, err := net.Dial("udp4", "192.0.2.1:443")
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 		}
 		if !errors.Is(err, syscall.ENETUNREACH) {
 			return errAssertion
@@ -239,7 +239,7 @@ func run(action string) error {
 					if e != nil {
 						return e
 					}
-					resp.Body.Close()
+					_ = resp.Body.Close()
 					if resp.StatusCode != http.StatusNoContent {
 						return errAssertion
 					}
@@ -258,7 +258,7 @@ func run(action string) error {
 			if err != nil {
 				return err
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusNotFound {
 				return errAssertion
 			}

@@ -211,6 +211,10 @@ func TestServerChainThreeCertsAndKeyTypes(t *testing.T) {
 	if _, err := pair.LoadCertificate(); err == nil {
 		t.Fatal("broken chain missing intermediate accepted")
 	}
+	writeFile(t, pair.CertFile, leafPEM)
+	if _, err := pair.LoadCertificate(); err == nil {
+		t.Fatal("CA-signed single leaf missing intermediate accepted")
+	}
 
 	// RSA PRIVATE KEY (PKCS#1) and EC PRIVATE KEY (SEC1) blocks must be accepted;
 	// encrypted/headered PEM key blocks must be rejected.

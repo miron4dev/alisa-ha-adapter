@@ -58,11 +58,14 @@ func simulate(public, backend mock) error {
 func (m mock) stream(token string, id int, frames []simulator.Frame) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	c, _, err := websocket.Dial(ctx, "wss://"+m.host+"/api/websocket", &websocket.DialOptions{HTTPClient: m.client})
+	c, resp, err := websocket.Dial(ctx, "wss://"+m.host+"/api/websocket", &websocket.DialOptions{HTTPClient: m.client})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		return err
 	}
-	defer c.CloseNow()
+	defer func() { _ = c.CloseNow() }()
 	receive := func(kind string) bool {
 		var msg struct{ Type string }
 		return wsjson.Read(ctx, c, &msg) == nil && msg.Type == kind
@@ -133,7 +136,7 @@ func (m mock) delayedWrite(backend mock, token string) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable || time.Since(start) < 100*time.Millisecond {
 		return errWrite
 	}

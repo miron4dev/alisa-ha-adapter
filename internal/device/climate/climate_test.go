@@ -411,7 +411,7 @@ func TestNoSnapshot(t *testing.T) {
 	}
 	for _, sel := range selection {
 		for _, src := range sel.Sources {
-			if src.Err != ErrNoSnapshot || sel.Winner != -1 {
+			if !errors.Is(src.Err, ErrNoSnapshot) || sel.Winner != -1 {
 				t.Errorf("%s %v: %v", sel.Property, src.Selector, src.Err)
 			}
 		}
@@ -445,7 +445,7 @@ func TestSelectorGuard(t *testing.T) {
 		{"pressure", device.Selector{Entity: tempFallback}},
 	} {
 		for _, s := range []*Snapshot{base, nil} {
-			if v, err := read(tc.p, tc.src, s); err != ErrSelector || v != "" {
+			if v, err := read(tc.p, tc.src, s); !errors.Is(err, ErrSelector) || v != "" {
 				t.Errorf("%s %v = %q, %v", tc.p, tc.src, v, err)
 			}
 		}

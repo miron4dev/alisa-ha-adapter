@@ -26,10 +26,10 @@ func TestGrantTransition(t *testing.T) {
 				Limits: device.Limits{Min: "12", Max: "25"},
 				Range:  device.Range{Min: "16", Max: "22", Precision: "0.5"},
 			}}
-			must(t, s.Update(func(d *Data) error { *d = previous; return nil }))
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = previous; return nil }))
 			before := read(t, s)
 			abort := errors.New("cancel replacement")
-			err := s.Update(func(d *Data) error {
+			err := s.Update(t.Context(), func(d *Data) error {
 				switch tc {
 				case "new generation":
 					d.Grant = &Grant{
@@ -54,7 +54,7 @@ func TestGrantTransition(t *testing.T) {
 			must(t, s.Shutdown(t.Context()))
 			after := read(t, openStore(t, c))
 			if tc == "abort" {
-				if err != abort || !reflect.DeepEqual(before, after) {
+				if !errors.Is(err, abort) || !reflect.DeepEqual(before, after) {
 					t.Fatal("aborted replacement changed state")
 				}
 				return
@@ -91,7 +91,7 @@ func TestQueueRequiresFingerprint(t *testing.T) {
 	must(t, Init(c))
 	s := openStore(t, c)
 	before := pair(t, c)
-	err := s.Update(func(d *Data) error {
+	err := s.Update(t.Context(), func(d *Data) error {
 		*d = linked()
 		d.Notifications.Queue[0].Mapping = ""
 		return nil
@@ -130,11 +130,11 @@ func TestPendingNotifications(t *testing.T) {
 			keep := NewNotification(hall, 11, Projection{Online: true})
 			data.Notifications.Queue = []Notification{retry, keep, NewNotification(heater, 12, Projection{})}
 			data.Notifications.Accepted = map[string]MappedProjection{"heater": retry.MappedProjection, "hall": keep.MappedProjection}
-			must(t, s.Update(func(d *Data) error { *d = data; return nil }))
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
 			must(t, s.Shutdown(t.Context()))
 			s = openStore(t, c)
 			pending := func(r *device.Registry) ([]Notification, error) {
-				return s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, r)
+				return s.PendingNotifications(t.Context(), data.Grant.Binding, data.Grant.Generation, r)
 			}
 			before := pair(t, c)
 			got, err := pending(current)
@@ -143,7 +143,7 @@ func TestPendingNotifications(t *testing.T) {
 				t.Fatal("lost original mapping or retry state")
 			}
 			for _, wrong := range [][2]Digest{{{21}, data.Grant.Generation}, {data.Grant.Binding, {22}}} {
-				if q, err := s.PendingNotifications(wrong[0], wrong[1], current); err != nil || len(q) != 0 {
+				if q, err := s.PendingNotifications(t.Context(), wrong[0], wrong[1], current); err != nil || len(q) != 0 {
 					t.Fatal("delivered work for an obsolete link")
 				}
 			}
@@ -171,7 +171,7 @@ func TestPendingNotifications(t *testing.T) {
 			got, err = pending(current)
 			must(t, err)
 			n := read(t, s).Data.Notifications
-			if !reflect.DeepEqual(got, []Notification{keep}) || len(n.Accepted) != 1 || !n.Accepted["hall"].Online {
+			if !reflect.DeepEqual(got, []Notification{keep}) || len(n.Accepted) != 1 || !n.Accepted["hall"].Projection.Online {
 				t.Fatal("configuration rollback revived old work or removed valid history")
 			}
 		})
@@ -201,9 +201,9 @@ func TestRejectGrantReuse(t *testing.T) {
 			s := openStore(t, c)
 			previous := linked()
 			previous.Grant.Spent = []Digest{{20}}
-			must(t, s.Update(func(d *Data) error { *d = previous; return nil }))
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = previous; return nil }))
 			before := pair(t, c)
-			err := s.Update(func(d *Data) error {
+			err := s.Update(t.Context(), func(d *Data) error {
 				g := d.Grant
 				g.Generation = Digest{11}
 				g.Access, g.Refresh, g.ConsumedCode = Digest{12}, Digest{13}, Digest{14}
@@ -255,7 +255,7 @@ func TestAcceptedWithoutQueuedEvents(t *testing.T) {
 				"heater": NewNotification(heater, 10, Projection{Online: true, Target: new(21.5)}).MappedProjection,
 				"hall":   NewNotification(hall, 11, Projection{Online: true}).MappedProjection,
 			}
-			must(t, s.Update(func(d *Data) error { *d = data; return nil }))
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
 			before := read(t, s)
 			must(t, s.Shutdown(t.Context()))
 			s = openStore(t, c)
@@ -266,7 +266,7 @@ func TestAcceptedWithoutQueuedEvents(t *testing.T) {
 			if tc == "flush failure" {
 				s.syncFile = func(*os.File) error { return errors.New("flush failure") }
 			}
-			q, err := s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, next)
+			q, err := s.PendingNotifications(t.Context(), data.Grant.Binding, data.Grant.Generation, next)
 			if len(q) != 0 {
 				t.Fatal("unexpected pending work")
 			}
@@ -284,7 +284,7 @@ func TestAcceptedWithoutQueuedEvents(t *testing.T) {
 			if got.Revision != before.Revision+1 || len(accepted) != 1 || accepted["hall"] != data.Notifications.Accepted["hall"] {
 				t.Fatal("stale reading retained or unaffected history lost after restart")
 			}
-			_, err = s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, next)
+			_, err = s.PendingNotifications(t.Context(), data.Grant.Binding, data.Grant.Generation, next)
 			must(t, err)
 			if read(t, s).Revision != got.Revision {
 				t.Fatal("rewrote unchanged projections")
@@ -311,9 +311,9 @@ func TestQueuedAndAcceptedMappingsAreIndependent(t *testing.T) {
 		"heater": current.MappedProjection,
 		"hall":   stale.MappedProjection,
 	}
-	must(t, s.Update(func(d *Data) error { *d = data; return nil }))
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
 	before := read(t, s).Revision
-	q, err := s.PendingNotifications(data.Grant.Binding, data.Grant.Generation, registry)
+	q, err := s.PendingNotifications(t.Context(), data.Grant.Binding, data.Grant.Generation, registry)
 	must(t, err)
 	must(t, s.Shutdown(t.Context()))
 	got := read(t, openStore(t, c))

@@ -1,6 +1,7 @@
 package yandex
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 )
+
+const reloadRetryDelay = 100 * time.Millisecond
 
 // Server owns the public listener. Construct it from validated configuration
 // and an OAuth-protected application. Only Serve opens admission.
@@ -66,18 +69,27 @@ func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Serv
 }
 
 // ReloadCertificate publishes only a complete, validated replacement.
+// A brief retry absorbs non-atomic cert/key replacement by external ACME hooks.
 // The config loader returns field-level diagnostics without paths or PEM.
 func (s *Server) ReloadCertificate() error {
 	s.reload.Lock()
 	defer s.reload.Unlock()
 	pair, err := s.files.LoadCertificate()
 	if err != nil {
+		time.Sleep(reloadRetryDelay)
+		pair, err = s.files.LoadCertificate()
+	}
+	if err != nil {
 		s.reloadFailed.Store(true)
 		s.log.Error("tls_reload_failed", "reason", err.Error())
 		return err
 	}
-	s.current.Store(&pair)
-	s.reloadFailed.Store(false)
+	prev := s.current.Swap(&pair)
+	wasFailed := s.reloadFailed.Swap(false)
+	changed := prev == nil || prev.Leaf == nil || pair.Leaf == nil || !bytes.Equal(prev.Leaf.Raw, pair.Leaf.Raw)
+	if changed || wasFailed {
+		s.log.Info("tls_reloaded", "not_after", pair.Leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
 	return nil
 }
 
@@ -90,37 +102,30 @@ func (s *Server) CertificateStatus() (expiry time.Time, reloadFailed bool) {
 	return expiry, s.reloadFailed.Load()
 }
 
-// ListenAndServe must only be called after the startup storage checks.
-func (s *Server) ListenAndServe() error {
-	listener, err := net.Listen("tcp", s.http.Addr)
-	if err != nil {
-		return err
-	}
-	return s.Serve(listener)
-}
-
 // Serve takes ownership of a TCP listener and polls for certificate changes
 // off the handshake path. Like http.Server.Serve it returns ErrServerClosed
 // on shutdown.
 func (s *Server) Serve(listener net.Listener) error {
-	ctx, cancel := context.WithCancel(context.Background())
+	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-stop:
 				return
 			case <-ticker.C:
 				_ = s.ReloadCertificate()
 			}
 		}
 	})
-	defer func() { cancel(); wg.Wait() }()
+	defer func() { close(stop); wg.Wait() }()
 	return s.http.ServeTLS(&limitedListener{listener, s.connections}, "", "")
 }
 
+// Shutdown gracefully stops accepting new connections and waits for active
+// requests within ctx.
 func (s *Server) Shutdown(ctx context.Context) error { return s.http.Shutdown(ctx) }
 
 type limitedListener struct {
@@ -134,9 +139,9 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := peerIP(c.RemoteAddr().String())
+		peer, err := peerKey(c.RemoteAddr().String())
 		if err != nil || l.connections.acquire(peer) != 0 {
-			c.Close()
+			_ = c.Close()
 			continue
 		}
 		return &limitedConn{c, sync.OnceFunc(func() { l.connections.release(peer) })}, nil
@@ -159,7 +164,7 @@ func (c *limitedConn) Close() error {
 func (c *limitedConn) Write(data []byte) (int, error) {
 	n, err := c.Conn.Write(data)
 	if err != nil {
-		c.Close()
+		_ = c.Close()
 	}
 	return n, err
 }
