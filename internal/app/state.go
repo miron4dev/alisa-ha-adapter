@@ -82,3 +82,9 @@ func (a *adapter) persistLimits(ctx context.Context) error {
 	a.saved = next
 	return nil
 }
+
+func (a *adapter) savedApproval(id string) thermostat.Approval {
+	a.savedMu.Lock()
+	defer a.savedMu.Unlock()
+	return a.saved[id]
+}

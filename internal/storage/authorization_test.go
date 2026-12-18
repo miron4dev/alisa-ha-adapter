@@ -194,7 +194,7 @@ func TestInvalidMapping(t *testing.T) {
 }
 
 func TestRejectGrantReuse(t *testing.T) {
-	for _, tc := range []string{"binding without generation", "access", "refresh", "consumed code", "swapped credentials", "spent refresh"} {
+	for _, tc := range []string{"binding without generation", "access", "refresh", "consumed code", "swapped credentials", "spent refresh", "invalid replacement data"} {
 		t.Run(tc, func(t *testing.T) {
 			c := dirs(t)
 			must(t, Init(c))
@@ -221,6 +221,8 @@ func TestRejectGrantReuse(t *testing.T) {
 				case "spent refresh":
 					g.Refresh = g.Spent[0]
 					clear(g.Spent)
+				case "invalid replacement data":
+					g.Access = Digest{}
 				}
 				return nil
 			})

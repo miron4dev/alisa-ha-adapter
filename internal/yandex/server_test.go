@@ -158,8 +158,16 @@ func TestTLSRotation(t *testing.T) {
 	if expiry, failed := f.server.CertificateStatus(); failed || !expiry.Equal(next.NotAfter) {
 		t.Error("replacement did not clear reload fault")
 	}
-	if !strings.Contains(logs.String(), `"msg":"tls_reloaded"`) {
-		t.Errorf("expected tls_reloaded log entry, got %s", logs.String())
+	reloadedCount := strings.Count(logs.String(), `"msg":"tls_reloaded"`)
+	if reloadedCount != 2 {
+		t.Errorf("expected 2 tls_reloaded entries, got %d: %s", reloadedCount, logs.String())
+	}
+	// Reloading the identical certificate without a prior fault must not spam logs.
+	if err := f.server.ReloadCertificate(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(logs.String(), `"msg":"tls_reloaded"`) != reloadedCount {
+		t.Errorf("unchanged reload logged duplicate tls_reloaded: %s", logs.String())
 	}
 	if strings.Count(logs.String(), "tls_reload_failed") != 2 || strings.Contains(logs.String(), "private-marker") {
 		t.Error("missing or unsafe reload fault")

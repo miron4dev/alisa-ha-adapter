@@ -34,6 +34,8 @@ go.work.sum
 !.env.example
 config.yaml
 config.yml
+/adapter.yaml
+/adapter.yml
 *.local.yaml
 *.local.yml
 /local/
@@ -56,6 +58,7 @@ oauth_client_secret
 /installation/
 /data/
 /var/lib/alisa-ha-adapter/
+/var/lib/alisa-ha-installation/
 backups/
 *.bak
 *.backup

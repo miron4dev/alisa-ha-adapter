@@ -57,8 +57,10 @@ docker compose -f compose.yaml run --rm adapter check --config /etc/alisa-ha-ada
 
 ### Step 4: Start the Adapter
 
+`compose.yaml` defaults to `serve --config /etc/alisa-ha-adapter/adapter.yaml` and deliberately omits `ports:` so host port binding matches your VM firewall/NAT setup. Publish container port `8443` via a local `compose.override.yaml` outside Git (for example `ports: ["443:8443"]` or `ports: ["8443:8443"]`), then start the container:
+
 ```sh
-docker compose -f compose.yaml up -d
+docker compose -f compose.yaml -f /path/to/compose.override.yaml up -d
 ```
 
 For local runs outside Compose, set `ALISA_HA_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user in both the `serve` and `health` terminals.
@@ -83,16 +85,21 @@ Keep the JSON output private—it lists configured device IDs and HA selectors.
 
 ### Fault Reference
 
+Corrupt persisted thermostat approvals fail startup (`serve` exits nonzero before opening listeners or `/healthz`); inspect configured `min`/`max`/`step` or run [Offline Recovery](#6-offline-recovery). Live `/healthz` reports the normalized fault codes below (in `fault`, `last_fault`, and per-entry `sources[].fault`):
+
 | `fault` value | Cause | Operator action |
 | --- | --- | --- |
+| `snapshot_pending` | Adapter is live, waiting for the first complete HA WebSocket snapshot. | Transient on startup/reconnect; inspect HA reachability if persistent. |
 | `ha_unauthorized` | HA returned HTTP `401` or WS `auth_invalid`. Client permanently suspended retries to avoid HA IP bans. | Check HA token and [HA IP ban settings](https://www.home-assistant.io/integrations/http/#ip-filtering-and-banning), replace token file, restart container cleanly. |
 | `ha_forbidden` | HA returned HTTP `403`. | Verify HA account permissions on configured entities. |
-| `ha_unavailable` / `ha_timeout` / `ha_transport` | HA unreachable or slow; automatic exponential backoff (`1s`–`10s` with jitter) is active. | Check HA availability and network connectivity; no restart needed once HA returns. |
+| `ha_unavailable` / `ha_timeout` | HA unreachable, timed out, or transport error; automatic exponential backoff (`1s`–`10s` with jitter) is active. | Check HA availability and network connectivity; no restart needed once HA returns. |
 | `ha_tls` | HA TLS certificate verification failed. | Check `home_assistant.ca_file` expiry, issuer chain, and hostname in `home_assistant.url`. |
+| `ha_subscription` / `ha_heartbeat` / `ha_redirect` / `ha_invalid_response` | HA refused `subscribe_entities`, stalled WebSocket pings, returned a disallowed `3xx` redirect, or sent an invalid/oversized payload. | Inspect HA URL/reverse proxy (no redirects permitted) and HA WebSocket logs. |
 | `unit_pending` | Fresh WS subscription waiting for `GET /api/config` `°C` verification. | Transient during connect; if persistent, inspect HA `/api/config` reachability. |
-| `incompatible_unit` | HA installation or entity unit is not `°C`/`%`/`ppm`. | Fix HA unit system or entity configuration. |
-| `incompatible_metadata` / `unsupported_mode` | Thermostat missing `TARGET_TEMPERATURE`, `min_temp`/`max_temp`, compatible step, or in dual-target mode. | Run `check` and verify entity attributes in HA. |
-| `corrupt_approval` | Persisted thermostat approval failed validation against configured limits. | Review configured `min`/`max`/`step` or run offline `recover`. |
+| `incompatible_unit` / `incompatible_class` | HA installation or entity unit is not `°C`/`%`/`ppm`, or sensor `device_class` conflicts with the configured property. | Fix HA unit system or entity configuration. |
+| `incompatible_metadata` / `unsupported_mode` | Thermostat missing `TARGET_TEMPERATURE`, `min_temp`/`max_temp`, compatible step, valid approval bounds, or in an unsupported/dual-target HVAC mode. | Run `check` and verify entity attributes in HA. |
+| `missing_entity` / `missing_value` / `unavailable` | Configured HA entity or attribute is absent or currently `unavailable`/`unknown`. | Check device/integration health in HA; healthy fallbacks continue serving unaffected properties. |
+| `out_of_range` / `invalid_value` | Sensor reading is non-numeric/outside Yandex bounds (`0..100`% humidity, `> 0` ppm CO₂), or active thermostat target is missing/non-numeric. | Inspect raw HA entity state/attributes for malformed readings. |
 | `tls_reload_failed` | Periodic 1-minute TLS reload rejected replacement files; previous valid pair remains active. | Check `fullchain.pem` ordering (leaf followed by intermediates) and matching `privkey.pem` (`0600`/`0640`). |
 | `tls_expired` | Currently serving public leaf certificate has expired. | Renew and replace `fullchain.pem` + `privkey.pem`; server reloads within 1 minute. |
 | `storage_failure` | Live storage verification failed (external tamper, permission loss, disk error). Process exits nonzero. | Keep offline, diagnose storage, and run [Offline Recovery](#6-offline-recovery) if corrupted or revoking. |

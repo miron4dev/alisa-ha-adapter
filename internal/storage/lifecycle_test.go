@@ -297,11 +297,11 @@ func TestUnsafeRevocation(t *testing.T) {
 }
 
 func TestLifecycleFlushFailure(t *testing.T) {
-	for _, phase := range []string{"revoke", "recovery"} {
+	for _, phase := range []string{"revoke", "replace", "unlink", "recovery"} {
 		t.Run(phase, func(t *testing.T) {
-			flushes := 5 // recovery: discard dir sync + 4 commit flushes
-			if phase == "revoke" {
-				flushes = 6 // phase 1 (2 flushes) + phase 2 commit (4 flushes)
+			flushes := 6 // phase 1 (2 flushes) + phase 2 commit (4 flushes)
+			if phase == "recovery" {
+				flushes = 5 // recovery: discard dir sync + 4 commit flushes
 			}
 			for at := 1; at <= flushes; at++ {
 				c := dirs(t)
@@ -323,18 +323,33 @@ func TestLifecycleFlushFailure(t *testing.T) {
 					return f.Sync()
 				}
 				var err error
-				if phase == "revoke" {
+				switch phase {
+				case "revoke":
 					err = s.Revoke(t.Context(), Digest{2})
-				} else {
+				case "replace":
+					err = s.Update(t.Context(), func(d *Data) error {
+						d.Grant = &Grant{
+							Binding: d.Grant.Binding, Generation: Digest{11},
+							Access: Digest{12}, Refresh: Digest{13}, ConsumedCode: Digest{14},
+							AccessExpires: 300, RefreshExpires: 500,
+						}
+						return nil
+					})
+				case "unlink":
+					err = s.Update(t.Context(), func(d *Data) error {
+						d.Grant = nil
+						return nil
+					})
+				case "recovery":
 					err = s.reset()
 				}
 				s.Close()
 				if err == nil {
 					t.Fatalf("%s accepted failed flush %d", phase, at)
 				}
-				// Every intermediate flush after phase 1 rename (revoke 2..5) and
-				// after discarding installation.json (recovery 1..4) must block startup.
-				mustBlock := (phase == "revoke" && at >= 2 && at <= 5) || (phase == "recovery" && at <= 4)
+				// Every intermediate flush after phase 1 rename (revoke/replace/unlink 2..5)
+				// and after discarding installation.json (recovery 1..4) must block startup.
+				mustBlock := (phase != "recovery" && at >= 2 && at <= 5) || (phase == "recovery" && at <= 4)
 				if mustBlock {
 					for range 2 {
 						if _, err := Open(c); !errors.Is(err, ErrInvalid) {

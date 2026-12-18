@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
@@ -12,6 +13,11 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 )
+
+// checkBudget bounds the whole operator `check` CLI run across all configured
+// entities, while each individual HA request remains capped at 1.5s inside
+// homeassistant.Client.
+var checkBudget = 15 * time.Second
 
 // Keep the read errors alongside the observations so that every dependent
 // gets a diagnostic and independent selectors can still be evaluated.
@@ -22,7 +28,7 @@ type observations struct {
 }
 
 func readSources(client *homeassistant.Client, reg *device.Registry) observations {
-	ctx, cancel := homeassistant.WithBudget(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), checkBudget)
 	defer cancel()
 	var s observations
 	s.Entities = make(map[string]climate.Entity)

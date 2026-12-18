@@ -31,7 +31,7 @@ Start from [examples/household.yaml](examples/household.yaml) or [examples/studi
 
 ## Verification & CI
 
-All checks run on pull requests and pushes to `main` ([Go](.github/workflows/go.yml), [Container](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml), [CodeQL](.github/workflows/codeql.yml), and [Mutation](.github/workflows/mutation.yml)):
+All required checks run on pull requests and pushes to `main` ([CI](.github/workflows/ci.yml): `Go checks`, `Container checks`, plus experimental PR/scheduled `Mutation check`; [Gitleaks](.github/workflows/secret-scan.yml); and [CodeQL](.github/workflows/codeql.yml)):
 
 | Target | What it runs |
 | --- | --- |

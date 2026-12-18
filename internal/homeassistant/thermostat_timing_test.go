@@ -188,14 +188,19 @@ func TestThermostatWaitAfterReadbackMismatch(t *testing.T) {
 		h := startHarness(t, harnessOpts{})
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
 		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
-			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19}),
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19, "max_temp": 22.5}),
 		))
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
-		}()
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.act(heaterID, absReq("20.5")) }()
+		// Wait until G's mismatched response has been processed and narrowed the
+		// approval, proving the action entered the post-G WebSocket wait loop.
+		h.waitFor(time.Second, "confirming GET processed", func() bool {
+			approval, ok := h.client.ThermostatApproval(heaterID)
+			return ok && approval.Range.Max == "22.5"
+		})
 		start := time.Now()
-		res := h.act(heaterID, absReq("20.5"))
+		h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+		res := <-done
 		expectOutcome(t, res, homeassistant.OutcomeDone, "")
 		if time.Since(start) > 600*time.Millisecond {
 			t.Fatalf("did not return immediately on S: %v", time.Since(start))
@@ -224,15 +229,19 @@ func TestThermostatWaitAfterReadbackMismatch(t *testing.T) {
 		h := startHarness(t, harnessOpts{})
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
 		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
-			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19}),
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19, "max_temp": 22.5}),
 		))
 		ctx, cancel := context.WithCancel(t.Context())
-		go func() {
-			time.Sleep(80 * time.Millisecond)
-			cancel()
-		}()
+		defer cancel()
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.actCtx(ctx, heaterID, absReq("20.5")) }()
+		h.waitFor(time.Second, "confirming GET processed", func() bool {
+			approval, ok := h.client.ThermostatApproval(heaterID)
+			return ok && approval.Range.Max == "22.5"
+		})
 		start := time.Now()
-		res := h.actCtx(ctx, heaterID, absReq("20.5"))
+		cancel()
+		res := <-done
 		expectOutcome(t, res, homeassistant.OutcomeUncertain, "DEVICE_UNREACHABLE")
 		if time.Since(start) > 500*time.Millisecond {
 			t.Fatalf("cancel did not stop wait promptly: %v", time.Since(start))

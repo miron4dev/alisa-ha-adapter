@@ -105,17 +105,11 @@ func (s *Store) Revoke(ctx context.Context, generation Digest) error {
 	if v.Data.Grant == nil || v.Data.Grant.Generation != generation {
 		return nil
 	}
-	if err := s.mark(markerRevoking); err != nil {
-		return err
-	}
-	if ctx.Err() != nil {
-		return s.fail(errCommit)
-	}
 	v.Data.Grant = nil
 	v.Data.Requests = nil
 	v.Data.Notifications = Notifications{}
 	v.Revision++
-	return s.commit(v, false)
+	return s.commit(ctx, v, false, true)
 }
 
 func (s *Store) stop() bool {
@@ -144,8 +138,8 @@ func (s *Store) Close() {
 }
 
 // Abort stops admission, cancels tracked work, latches terminal failure, and
-// waits for active operations only up to ctx. Unlike Shutdown, it never marks
-// the run clean; unlike Close, it never blocks past the drain deadline.
+// waits for active operations only up to ctx. Unlike Shutdown, it skips final
+// on-disk verification; unlike Close, it never blocks past the drain deadline.
 func (s *Store) Abort(ctx context.Context) error {
 	if !s.stop() {
 		return errClosed

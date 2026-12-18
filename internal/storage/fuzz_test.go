@@ -4,7 +4,7 @@ import (
 	"testing"
 )
 
-func FuzzCanonicalSnapshot(f *testing.F) {
+func FuzzSnapshot(f *testing.F) {
 	if raw, err := marshalJSON(fresh()); err == nil {
 		f.Add(raw)
 	}

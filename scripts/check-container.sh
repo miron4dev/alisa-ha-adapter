@@ -30,26 +30,46 @@ EOF
 (cd "$work/filtered" && find . -type f | sort) > "$work/files"
 printf '%s\n' ./cmd/alisa-ha-adapter/main.go ./go.mod | diff -u - "$work/files"
 
-docker build --platform linux/amd64 --load --iidfile "$work/id" .
+version="${VERSION:-dev}"
+commit="${COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo none)}"
+docker build --platform linux/amd64 \
+    --build-arg "VERSION=$version" \
+    --build-arg "COMMIT=$commit" \
+    --load --iidfile "$work/id" .
 image=$(cat "$work/id")
 echo "Testing $image"
 docker image inspect "$image" | jq -e '.[0] |
     .Os == "linux" and .Architecture == "amd64" and
     .Config.User == "10001:10001" and
     .Config.Entrypoint == ["/usr/local/bin/alisa-ha-adapter"]'
+version_out=$(docker run --rm --platform linux/amd64 "$image" version)
+echo "Image version: $version_out"
+if [ "$commit" != "none" ]; then
+    printf '%s\n' "$version_out" | grep -qF "($commit)"
+fi
 
 if ADAPTER_IMAGE_ID='' compose config --quiet 2>/dev/null; then
     echo "Compose accepted an empty image ID" >&2
     exit 1
 fi
 export ADAPTER_IMAGE_ID=${image#sha256:}
-compose config --quiet
+compose config --format json | jq -e '.services.adapter.command == ["serve", "--config", "/etc/alisa-ha-adapter/adapter.yaml"]' >/dev/null
+
+# Override only command to --help for the mount/hardening smoke loop.
+cat > "$work/help.yaml" <<'EOF'
+services:
+  adapter:
+    command: ["--help"]
+EOF
+smoke_compose() {
+    docker compose --env-file /dev/null -p "$project" -f compose.yaml -f "$work/help.yaml" "$@"
+}
 
 for dir in config secrets tls state; do
     mkdir -p "$ADAPTER_HOME/$dir"
 done
 touch "$work/started"
-if compose create --no-build adapter 2>"$work/error"; then
+if smoke_compose create --no-build adapter 2>"$work/error"; then
     echo "Compose accepted a missing installation directory" >&2
     exit 1
 fi
@@ -58,8 +78,8 @@ mkdir "$ADAPTER_HOME/installation"
 
 previous=''
 for run in 1 2; do
-    compose up --force-recreate --no-build --exit-code-from adapter
-    cid=$(compose ps -aq adapter)
+    smoke_compose up --force-recreate --no-build --exit-code-from adapter
+    cid=$(smoke_compose ps -aq adapter)
     test "$cid" != "$previous"
     previous=$cid
     docker logs "$cid" | grep -F 'Usage: alisa-ha-adapter'
