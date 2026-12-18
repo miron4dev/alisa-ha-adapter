@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/peeraddr"
 )
 
 const reloadRetryDelay = 100 * time.Millisecond
@@ -139,7 +140,7 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		peer, err := peerKey(c.RemoteAddr().String())
+		peer, err := peeraddr.Key(c.RemoteAddr().String())
 		if err != nil || l.connections.acquire(peer) != 0 {
 			_ = c.Close()
 			continue

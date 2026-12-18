@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/peeraddr"
 )
 
 const cookieName = "__Host-alisa-pairing"
@@ -76,7 +78,7 @@ func (p *Pairing) Authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		p.show(w, r.Form)
+		p.show(w, r)
 	case http.MethodPost:
 		p.submit(w, r)
 	default:
@@ -88,16 +90,24 @@ func pairingCookie(value string, age int) *http.Cookie {
 	return &http.Cookie{Name: cookieName, Value: value, Path: "/", MaxAge: age, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode}
 }
 
-func (p *Pairing) show(w http.ResponseWriter, v url.Values) {
-	if !validAuthorization(v, p.clientID) {
+func (p *Pairing) show(w http.ResponseWriter, r *http.Request) {
+	v := r.Form
+	peer, err := peeraddr.Key(r.RemoteAddr)
+	cookies := r.CookiesNamed(cookieName)
+	if err != nil || len(cookies) > 1 || !validAuthorization(v, p.clientID) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	var previous [32]byte
+	if len(cookies) == 1 {
+		previous = sha256.Sum256([]byte(cookies[0].Value))
+	}
 	cookie, csrf := opaque(), opaque()
 	remaining, full := p.begin(transaction{
+		peer:   peer,
 		cookie: sha256.Sum256([]byte(cookie)), csrf: sha256.Sum256([]byte(csrf)),
 		state: v.Get("state"), hasState: v.Has("state"), challenge: v.Get("code_challenge"),
-	})
+	}, previous)
 	if full {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return

@@ -44,27 +44,6 @@ func (b *budget) release(peer netip.Prefix) {
 	}
 }
 
-// peerKey normalizes a remote address into a rate-limit bucket: /32 for IPv4
-// and /64 for IPv6 so one IPv6 host cannot evade per-peer caps by rotating
-// interface identifiers.
-func peerKey(remote string) (netip.Prefix, error) {
-	ap, err := netip.ParseAddrPort(remote)
-	if err != nil {
-		return netip.Prefix{}, err
-	}
-	return peerBucket(ap.Addr()), nil
-}
-
-func peerBucket(addr netip.Addr) netip.Prefix {
-	addr = addr.Unmap()
-	bits := 32
-	if addr.Is6() {
-		bits = 64
-	}
-	p, _ := addr.Prefix(bits)
-	return p.Masked()
-}
-
 type visit struct {
 	peer netip.Prefix
 	at   time.Time

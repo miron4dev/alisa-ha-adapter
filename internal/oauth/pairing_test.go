@@ -39,8 +39,19 @@ func fixture(t *testing.T) (*Pairing, *time.Time) {
 
 func getForm(t *testing.T, p *Pairing, params string, want int) (*http.Cookie, string) {
 	t.Helper()
+	return formFrom(t, p, params, "192.0.2.1:1234", nil, want)
+}
+
+func formFrom(t *testing.T, p *Pairing, params, remote string, previous *http.Cookie, want int) (*http.Cookie, string) {
+	t.Helper()
+	r := httptest.NewRequest("GET", endpoint+params, nil)
+	r.RemoteAddr = remote
+	r.Header.Set("X-Forwarded-For", "192.0.2.222")
+	if previous != nil {
+		r.AddCookie(previous)
+	}
 	w := httptest.NewRecorder()
-	p.Authorize(w, httptest.NewRequest("GET", endpoint+params, nil))
+	p.Authorize(w, r)
 	res := w.Result()
 	defer res.Body.Close()
 	if w.Code != want || w.Header().Get("Location") != "" {
@@ -169,10 +180,10 @@ func TestWindow(t *testing.T) {
 	getForm(t, p, query, 403)
 	pin := p.Open()
 	c, csrf := getForm(t, p, query, 200)
-	for range 7 {
-		getForm(t, p, query, 200)
+	for i := range 7 {
+		formFrom(t, p, query, fmt.Sprintf("192.0.2.%d:443", i+2), nil, 200)
 	}
-	getForm(t, p, query, 429)
+	formFrom(t, p, query, "192.0.2.9:443", nil, 429)
 	*now = now.Add(10 * time.Minute)
 	denied(t, post(p, c, "csrf="+csrf+"&code="+pin))
 	getForm(t, p, query, 403)
@@ -186,9 +197,9 @@ func TestWindow(t *testing.T) {
 		if wrong == pin {
 			wrong = "1" + pin[1:]
 		}
-		for range failures {
+		for i := range failures {
 			// Each browser shares the same failure counter.
-			attempt, token := getForm(t, p, query, 200)
+			attempt, token := formFrom(t, p, query, fmt.Sprintf("192.0.2.%d:443", i+2), nil, 200)
 			denied(t, post(p, attempt, "csrf="+token+"&code="+wrong))
 		}
 		w := post(p, c, "csrf="+csrf+"&code="+pin)
@@ -241,8 +252,8 @@ func TestConcurrentApproval(t *testing.T) {
 	pin := p.Open()
 	responses := make(chan *httptest.ResponseRecorder, 8)
 	start := make(chan struct{})
-	for range 8 {
-		c, csrf := getForm(t, p, query, 200)
+	for i := range 8 {
+		c, csrf := formFrom(t, p, query, fmt.Sprintf("192.0.2.%d:443", i+1), nil, 200)
 		go func() { <-start; responses <- post(p, c, "csrf="+csrf+"&code="+pin) }()
 	}
 	close(start)
@@ -365,4 +376,99 @@ func TestIdleExpiry(t *testing.T) {
 		<-time.After(time.Minute + time.Nanosecond)
 		checkState(false, false)
 	})
+}
+
+func TestPeerCapacity(t *testing.T) {
+	for _, peers := range [][4]string{
+		{"192.0.2.1:80", "[::ffff:192.0.2.1]:443", "192.0.2.1:81", "192.0.2.2:80"},
+		{"[2001:db8::1]:80", "[2001:db8::2]:443", "[2001:db8::3]:81", "[2001:db8:0:1::1]:80"},
+	} {
+		p, _ := fixture(t)
+		pin := p.Open()
+		formFrom(t, p, query, peers[0], nil, 200)
+		formFrom(t, p, query, peers[1], nil, 200)
+		formFrom(t, p, query, peers[2], nil, 429)
+		c, csrf := formFrom(t, p, query, peers[3], nil, 200)
+		if post(p, c, "csrf="+csrf+"&code="+pin).Code != 303 {
+			t.Fatal("second peer could not complete consent")
+		}
+	}
+}
+
+func TestBrowserReplacementAtCapacity(t *testing.T) {
+	p, _ := fixture(t)
+	pin := p.Open()
+	c, csrf := getForm(t, p, query+"&state=old", 200)
+	getForm(t, p, query, 200)
+	for i := range 6 {
+		formFrom(t, p, query, fmt.Sprintf("192.0.2.%d:443", i+2), nil, 200)
+	}
+	forged := *c
+	forged.Value = "unknown"
+	formFrom(t, p, query, "192.0.2.1:42", &forged, 429)
+	fresh, token := formFrom(t, p, query+pkce+"&state=new", "192.0.2.1:42", c, 200)
+	if c.Value == fresh.Value || csrf == token {
+		t.Fatal("browser credentials were reused")
+	}
+	denied(t, post(p, c, "csrf="+csrf+"&code="+pin))
+	denied(t, post(p, fresh, "csrf="+csrf+"&code="+pin))
+	w := post(p, fresh, "csrf="+token+"&code="+pin)
+	loc, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || w.Code != 303 || loc.Query().Get("state") != "new" {
+		t.Fatal("replacement transaction failed")
+	}
+	digest := sha256.Sum256([]byte(loc.Query().Get("code")))
+	if _, ok := p.Consume(digest, "test", callback, nil); ok {
+		t.Fatal("replacement lost PKCE")
+	}
+}
+
+func TestConcurrentPeerAdmission(t *testing.T) {
+	p, _ := fixture(t)
+	p.Open()
+	start := make(chan struct{})
+	results := make(chan int, 8)
+	for i := range cap(results) {
+		go func() {
+			r := httptest.NewRequest("GET", endpoint+query, nil)
+			r.RemoteAddr = fmt.Sprintf("[2001:db8::%x]:443", i+1)
+			r.Header.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d", i+1))
+			w := httptest.NewRecorder()
+			<-start
+			p.Authorize(w, r)
+			results <- w.Code
+		}()
+	}
+	close(start)
+	var admitted int
+	for range cap(results) {
+		switch status := <-results; status {
+		case 200:
+			admitted++
+		case 429:
+		default:
+			t.Fatalf("unexpected admission status %d", status)
+		}
+	}
+	if admitted != 2 {
+		t.Fatalf("admitted %d transactions from one peer", admitted)
+	}
+	formFrom(t, p, query, "[2001:db8:0:1::1]:443", nil, 200)
+}
+
+func TestBrowserMovePreservesOtherTransactions(t *testing.T) {
+	p, _ := fixture(t)
+	pin := p.Open()
+	a, b := "192.0.2.1:42", "192.0.2.2:42"
+	c, token := formFrom(t, p, query, a, nil, 200)
+	formFrom(t, p, query, a, nil, 200)
+	formFrom(t, p, query, b, nil, 200)
+	moved, fresh := formFrom(t, p, query, b, c, 200)
+	denied(t, post(p, c, "csrf="+token+"&code="+pin))
+	// The old peer has a free slot, the new peer is full.
+	other, _ := formFrom(t, p, query, a, nil, 200)
+	formFrom(t, p, query, b, other, 429)
+	if post(p, moved, "csrf="+fresh+"&code="+pin).Code != 303 {
+		t.Fatal("failed move evicted an existing form")
+	}
 }

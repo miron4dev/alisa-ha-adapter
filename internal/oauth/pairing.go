@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net/netip"
 	"regexp"
 	"sync"
 	"time"
@@ -19,10 +20,12 @@ const (
 	windowLifetime  = 10 * time.Minute
 	codeLifetime    = time.Minute
 	maxTransactions = 8
+	maxPerPeer      = 2
 	maxFailures     = 5
 )
 
 type transaction struct {
+	peer         netip.Prefix
 	cookie, csrf [32]byte
 	state        string
 	hasState     bool
@@ -133,17 +136,32 @@ func (p *Pairing) Stop() {
 	p.clearLocked()
 }
 
-func (p *Pairing) begin(tx transaction) (remaining time.Duration, full bool) {
+func (p *Pairing) begin(tx transaction, previous [32]byte) (remaining time.Duration, full bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.expireLocked()
 	if p.window == nil {
 		return 0, false
 	}
-	if len(p.window.transactions) >= maxTransactions {
+	// A browser may rotate its own credentials even at capacity. Charge
+	// the replacement to its current peer and never evict a different form.
+	slots := p.window.transactions
+	replace, count := -1, 0
+	for i, current := range slots {
+		if subtle.ConstantTimeCompare(current.cookie[:], previous[:]) == 1 {
+			replace = i
+		} else if current.peer == tx.peer {
+			count++
+		}
+	}
+	if count >= maxPerPeer || (replace < 0 && len(slots) >= maxTransactions) {
 		return 0, true
 	}
-	p.window.transactions = append(p.window.transactions, tx)
+	if replace >= 0 {
+		slots[replace] = tx
+	} else {
+		p.window.transactions = append(p.window.transactions, tx)
+	}
 	return p.expires.Sub(p.now()), false
 }
 

@@ -110,12 +110,20 @@ func pairing(step string) error {
 	body := "csrf=" + csrf + "&code=" + pin
 	switch step {
 	case "fill":
-		// Fill all eight slots. A fresh link must immediately admit a new browser.
-		for range 7 {
-			if status, _ := browserRequest(client, validQuery, ""); status != 200 {
+		// One browser can refresh its slot. A second jar uses the last
+		// slot for this peer, and a third must be refused.
+		for range 2 {
+			status, fresh := browserRequest(client, validQuery, "")
+			if status != 200 || fresh == csrf {
 				return errAssertion
 			}
+			csrf = fresh
 		}
+		client.Jar, _ = cookiejar.New(nil)
+		if status, _ := browserRequest(client, validQuery, ""); status != 200 {
+			return errAssertion
+		}
+		client.Jar, _ = cookiejar.New(nil)
 		if status, _ := browserRequest(client, validQuery, ""); status != 429 {
 			return errAssertion
 		}
