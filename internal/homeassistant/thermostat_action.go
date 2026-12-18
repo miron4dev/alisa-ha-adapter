@@ -548,6 +548,13 @@ func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *
 		}
 	}
 
+	// The GET can complete as the caller cancels, and select picks either
+	// ready case. Match the ctx.Done branch: keep the evidence, report ctx.
+	if err := ctx.Err(); err != nil {
+		_ = inspectUnwoundRead(*gotRead)
+		return OutcomeUncertain, confirmNone, err
+	}
+
 	// Confirming GET completed.
 	if gotRead.err != nil {
 		if errors.Is(gotRead.err, ErrMissing) {
