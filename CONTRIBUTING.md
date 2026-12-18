@@ -22,11 +22,14 @@ make fuzz FUZZTIME=5s
 # 3. Experimental mutation testing (pure logic packages)
 make mutate
 
-# 4. Container hardening and mount persistence check
-make container-check
+# 4. Docker image build, hardening, and compose.yaml mount check
+make image-check
 
 # 5. Isolated Docker Compose black-box scenarios
 make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls
+
+# 6. Integration harness self-test (requires ADAPTER_IMAGE_ID from image-check)
+make integration-selftest
 ```
 
 To run targeted package tests during iteration:
@@ -66,7 +69,7 @@ PR descriptions reference these automated and manual verification levels:
 | **L0** | Static analysis, toolchain pin, module integrity, vulnerabilities, secret & code scanning | `make check` (static stages), `Gitleaks`, `CodeQL` — enforced by branch rulesets |
 | **L1** | Unit tests with `-race`, per-package coverage floors (`80%`–`90%`), parser fuzzing, mutation tests | `go test -race`, `scripts/check-coverage.sh`, `make fuzz`, `make mutate` |
 | **L2** | Component tests over real TLS/HTTP/WebSocket against `tests/simulator` | `go test -race ./internal/homeassistant ./internal/app ./cmd/alisa-ha-adapter` |
-| **L3** | Isolated Docker Compose black-box scenarios against the immutable Linux `amd64` image (`B01`–`B33`) | `make container-check`, `make integration`, `make integration-check` |
+| **L3** | Isolated Docker Compose black-box scenarios against the immutable Linux `amd64` image (`B01`–`B33`) | `make image-check`, `make integration`, `make integration-selftest` |
 | **L4** | Live household acceptance against the real private Yandex skill and HA instance (manual) | [docs/acceptance.md](docs/acceptance.md#household-acceptance) |
 
 ## Pull Request Expectations

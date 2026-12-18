@@ -4,8 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: '13 3 * * 0'
   workflow_dispatch:
 
 permissions:
@@ -18,7 +16,6 @@ concurrency:
 jobs:
   go:
     name: Go checks
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -39,7 +36,6 @@ jobs:
   container:
     name: Container checks
     needs: go
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -53,21 +49,21 @@ jobs:
           go-version-file: go.mod
           cache: true
       - id: container
-        name: Build and smoke-test Linux amd64 container
-        run: make container-check
-      - name: Run focused Compose scenarios on the tested image
+        name: Build image and verify container hardening
+        run: make image-check
+      - name: Run Docker Compose black-box scenarios
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
         run: make integration SCENARIOS=smoke,simulator,bootstrap,subscription,recovery,tls,storage
-      - name: Check isolation and failure handling
+      - name: Run integration harness self-test
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
-        run: make integration-check
+        run: make integration-selftest
 
   mutate:
     name: Mutation check (experimental)
     needs: go
-    if: ${{ !failure() && !cancelled() && github.event_name != 'push' }}
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     continue-on-error: true
@@ -87,6 +83,6 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: make mutate MUTATE_FLAGS="--diff origin/$BASE_REF"
-      - name: Run core package mutation tests on schedule or dispatch
-        if: github.event_name != 'pull_request'
+      - name: Run full core package mutation tests on manual dispatch
+        if: github.event_name == 'workflow_dispatch'
         run: make mutate

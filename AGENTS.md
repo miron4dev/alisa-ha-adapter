@@ -47,9 +47,9 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 | `make lint` | Run `golangci-lint` v2 (`.golangci.yml`) across `./...` |
 | `make fuzz FUZZTIME=5s` | Run all 5 fuzz targets (`config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
 | `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
-| `make container-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
+| `make image-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
 | `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls` | Run all 7 currently implemented isolated Docker Compose black-box scenarios |
-| `make integration-check` | Verify integration harness negative controls and cleanup (requires `ADAPTER_IMAGE_ID`) |
+| `make integration-selftest` | Self-test integration harness negative controls, redaction, and cleanup (requires `ADAPTER_IMAGE_ID`) |
 | `go test ./internal/device -run TestGoldenDiscovery -update` | Regenerate discovery golden fixtures after intentional schema changes |
 | `make clean` | Remove build artifacts (`bin/`, `coverage.out`, legacy binary) |
 
@@ -66,6 +66,6 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 
 - [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
 - [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.
-- [ ] If touching container, storage, TLS, or runtime startup: `make container-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls`, and `make integration-check` pass.
+- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls`, and `make integration-selftest` pass.
 - [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
 - [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.

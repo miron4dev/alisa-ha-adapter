@@ -31,16 +31,16 @@ Start from [examples/household.yaml](examples/household.yaml) or [examples/studi
 
 ## Verification & CI
 
-All required checks run on pull requests and pushes to `main` ([CI](.github/workflows/ci.yml): `Go checks`, `Container checks`, plus experimental PR/scheduled `Mutation check`; [Gitleaks](.github/workflows/secret-scan.yml); and [CodeQL](.github/workflows/codeql.yml)):
+All required checks run on pull requests and pushes to `main` ([CI](.github/workflows/ci.yml): `Go checks`, `Container checks`, plus experimental PR/manual `Mutation check`; [Gitleaks](.github/workflows/secret-scan.yml); and [CodeQL](.github/workflows/codeql.yml)):
 
 | Target | What it runs |
 | --- | --- |
 | `make check` | Exact Go `1.27.5` check, `go mod tidy -diff`, `go mod verify`, `gofmt`, `go vet`, blocking `golangci-lint`, `staticcheck`, `govulncheck`, `go test -race`, per-package coverage gates (`80%`–`90%`), and `go build` |
 | `make fuzz FUZZTIME=5s` | Bounded fuzzing across `config`, `thermostat`, `homeassistant`, `storage`, and `yandex` |
 | `make mutate` | Mutation testing (`gremlins`) on pure domain, config, and public HTTP logic |
-| `make container-check` | Linux `amd64` Docker image build, non-root/read-only hardening check, and mount persistence check |
+| `make image-check` | Linux `amd64` Docker image build, non-root/read-only hardening check, and mount persistence check |
 | `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls` | Isolated Docker Compose black-box scenarios against the immutable production image |
-| `make integration-check` | Harness self-check (negative controls, redaction, and cleanup; requires `ADAPTER_IMAGE_ID`) |
+| `make integration-selftest` | Integration harness self-test (negative controls, redaction, and cleanup; requires `ADAPTER_IMAGE_ID`) |
 
 **Release gate:** Plain `make integration` enforces all [33 acceptance families](docs/acceptance.md#black-box-scenarios) (`B01`–`B33`) and fails until every family is implemented and registered.
 
