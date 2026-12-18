@@ -91,6 +91,7 @@ func TestLocalFailureBeforeHA(t *testing.T) {
 func localInputs(t *testing.T, example string) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("ALISA_HA_RUNTIME_DIR", dir+"/runtime")
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +117,7 @@ func localInputs(t *testing.T, example string) (string, string) {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"state", "installation"} {
+	for _, name := range []string{"state", "installation", "runtime"} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -176,7 +177,6 @@ func TestOfflineCommands(t *testing.T) {
 	}{
 		{"init", 0, "unlinked"},
 		{"init", 1, "empty"},
-		{"serve", 1, "Local configuration passed"},
 	} {
 		var out, diag bytes.Buffer
 		code := run([]string{tc.command, "--config", path}, &out, &diag)

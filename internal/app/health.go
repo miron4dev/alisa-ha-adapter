@@ -32,3 +32,54 @@ type source struct {
 	Selected  bool            `json:"selected"`
 	Fault     string          `json:"fault,omitempty"`
 }
+
+type observation struct {
+	generation int64
+	report
+}
+
+func (a *adapter) health() report {
+	// Read storage first. Verification can wait behind a durable commit,
+	// so sample volatile connection and source status afterwards.
+	v, err := a.store.Read()
+	var h report
+	if obs := a.status.Load(); obs != nil {
+		h = obs.report
+		h.Snapshot = obs.generation != 0 && obs.generation == a.ha.Snapshot().Generation()
+		if !h.Snapshot {
+			h.Sources = nil
+		}
+	}
+	h.Live = true
+	h.Credential, h.NotifyCredential = "unknown", "unknown"
+	var authenticated bool
+	h.Connected, authenticated = a.ha.StreamStatus()
+	switch {
+	case h.Fault == "ha_unauthorized":
+		h.Credential = "rejected"
+	case authenticated:
+		h.Credential = "accepted"
+	}
+	if !h.Snapshot && h.Fault == "" {
+		h.Fault = "snapshot_pending"
+	}
+
+	h.Expiry, h.ReloadFailed = a.public.CertificateStatus()
+	if h.ReloadFailed {
+		h.Fault = "tls_reload_failed"
+	}
+	if !time.Now().Before(h.Expiry) {
+		h.Fault = "tls_expired"
+	}
+	if err != nil {
+		h.Fault = "storage_failure"
+	} else {
+		h.Linked = v.Data.Grant != nil && v.Data.Grant.RefreshExpires > time.Now().Unix()
+		h.Backlog = len(v.Data.Notifications.Queue)
+	}
+	h.Ready = h.Connected && h.Snapshot && h.Fault == ""
+	if !h.Ready {
+		h.LastFault = h.Fault
+	}
+	return h
+}

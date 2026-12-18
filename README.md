@@ -4,7 +4,7 @@
 
 The first release focuses on thermostats and room climate. The adapter will work with compatible Home Assistant entities regardless of manufacturer. My first setup uses tado X and SwitchBot.
 
-**Project status** — The CLI and Linux amd64 image validate local configuration, initialize and recover paired storage offline and check live Home Assistant bindings. The public HTTPS transport is tested in isolation. Server startup integration is still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
+**Project status** — The CLI and Linux amd64 image validate local configuration, initialize and recover paired storage offline and check live Home Assistant bindings. The server runs the HA subscription, public HTTPS probes and private health checks. OAuth, public device handlers and callback delivery are still pending. [Go checks](.github/workflows/go.yml), a [container smoke test](.github/workflows/container.yml), [Gitleaks](.github/workflows/secret-scan.yml) and [CodeQL](.github/workflows/codeql.yml) run on pull requests to main and pushes to main. CodeQL analyzes both Go and GitHub Actions.
 
 ## Build and check
 
@@ -62,11 +62,11 @@ Run `go test -race ./internal/storage/...` to exercise concurrent writers, rollb
 1. Stop the adapter and disable automatic startup before any restore. Keep the original instance stopped. Disconnect a restored VM from the network before booting it and prevent the adapter from starting. A simultaneous restore of both stores can look exactly like a clean restart. Always recover a restored VM offline, even when both files match.
 2. Check the configuration, intended HA origin, skill, client, device exposure and limits. Replace potentially exposed credentials at their issuers. Use isolated storage and exclude the installation record from state restores. Verify the `state_dir` and `installation_dir` mounts. If either contains files reserved for the other role, startup and recovery refuse to proceed. Correct the mounts and repeat recovery offline. If both directories contain both roles, isolate the conflicting copies and recover into separate, unambiguous directories. Keep every old copy offline.
 3. As the adapter user, run `./alisa-ha-adapter recover --config <file>`. Type `RECOVER` and press Enter to confirm. With exclusive access, the command invalidates the old record first, creates a new installation ID and verifies empty, unlinked storage before marking it clean. It makes no network calls. If interrupted, stay offline and repeat the command.
-4. Wait for the verified unlinked result. Follow the [post-recovery checks](docs/specification.md#offline-recovery) before resuming household use. Reconnect, run `check`, verify unlinked health and an empty callback backlog, then link anew. Server health and account linking are still pending in this build.
+4. Wait for the verified unlinked result. Follow the [post-recovery checks](docs/specification.md#offline-recovery) before resuming household use. Reconnect, run `check`, verify unlinked health and an empty callback backlog, then link anew. Account linking is still pending in this build.
 
 ### Check a configuration against Home Assistant
 
-Run `./alisa-ha-adapter check --config <file>`. Both `check` and `serve` validate local inputs and compile the mapping before any network activity. They reject a discovery response that could exceed 5,000 bytes with a 128-byte request ID. Until server integration, `serve` completes a local startup and clean shutdown without opening listeners and exits with status 1 to report that HTTPS serving is unavailable.
+Run `./alisa-ha-adapter check --config <file>`. Both `check` and `serve` validate local inputs and compile the mapping before any network activity. They reject a discovery response that could exceed 5,000 bytes with a 128-byte request ID.
 
 After local validation, `check` reads each distinct configured entity once with `GET /api/states/{entity_id}`. For thermostats or measured climate temperatures it first reads `unit_system.temperature` from [`GET /api/config`](https://contributors.home-assistant.io/core/internals/rest-api/#get-apiconfig). The reads share a 1.5-second deadline. An authentication rejection stops further requests. The command opens no listener, calls no services or callbacks and leaves authorization and stored records untouched.
 
@@ -75,6 +75,26 @@ After local validation, `check` reads each distinct configured entity once with 
 - Exit 2 indicates incorrect command arguments.
 
 Compare each thermostat's effective range and step with the configured bounds. This preview uses the proposed file and current HA metadata. It neither reads nor updates persisted approvals, so an earlier runtime restriction can remain tighter.
+
+### Serve and inspect private health
+
+After initialization and a successful live check, run `./alisa-ha-adapter serve --config <file>` in the foreground. Use the same user and runtime directory for `./alisa-ha-adapter health` in another terminal. Compose supplies `/run/alisa-ha-adapter`. For a local run outside Compose, set `ALISA_HA_RUNTIME_DIR` in both terminals to the same existing, absolute directory owned by the adapter user with mode `0700`. Use a short path separate from both stores.
+
+The private listener serves `GET /healthz` on `control.sock` with mode `0600`. The health command needs no configuration file or credentials. Keep its JSON private because it identifies configured devices and selectors.
+
+| CLI exit | Private HTTP status | Meaning |
+| --- | --- | --- |
+| 0 | 200 | Ready. An unlinked installation can be healthy. |
+| 1 | 503 | Live but degraded. Inspect `fault`, `ha_connected`, `snapshot_ready` and the selected sources. |
+| 1 | No valid reply | Check the process, socket path and permissions. |
+
+Each source reports its role, selection and any normalized fault. A failed primary degrades readiness while a healthy fallback remains selected. Disconnects invalidate all selections. Transient HA failures trigger automatic reconnects. A temporary failure reading the installation unit is retried within the current subscription. After credential rejection, correct the token and restart cleanly.
+
+The report includes the active certificate expiry, reload status, link, callback backlog and credential status. `last_success` is the latest fully healthy HA observation. `last_fault` retains the last HA fault after recovery. The callback credential stays unknown until delivery observes a response.
+
+Send SIGTERM or interrupt the foreground process to stop. The listeners, HA workers and storage writers share a 25-second shutdown budget. Allow the process to exit before replacing it. A port conflict before admission can finish an empty drain and return a startup error without requiring recovery. For a failed drain or persistence error, follow [offline recovery](#recover-offline).
+
+Use `go test -race ./internal/app ./cmd/alisa-ha-adapter` for the local lifecycle tests. They use synthetic TLS, the HA simulator and disposable paired stores.
 
 ## Device mapping
 
@@ -124,7 +144,7 @@ The public listener negotiates HTTP/1.1 over TLS. HTTP/2 stays disabled until th
 
 Logs record an HMAC-SHA-256 fingerprint of each validated request ID. Each server generates a fresh key in memory, so fingerprints change after restart. Handlers receive the original ID for protocol responses.
 
-The server checks the configured certificate and key every minute while serving. A failed reload logs a diagnostic and leaves the previous pair active. Only the two probes bypass the application handler. Startup must verify local storage and install the OAuth and device handlers before opening the listener.
+The server checks the configured certificate and key every minute while serving. A failed reload logs a diagnostic and leaves the previous pair active. Only `HEAD /v1.0` and `HEAD /v1.0/` return success. They remain available during HA outages. Public requests cannot reach operator controls, and unimplemented OAuth and device routes stay closed.
 
 ## Container
 
@@ -145,7 +165,7 @@ docker compose -p adapter-help -f compose.yaml run --rm adapter --help
 docker compose -p adapter-help -f compose.yaml down
 ```
 
-For an already loaded image, skip the build and set `image` to its full verified `sha256:…` ID. Compare the inspected ID with the recorded ID before starting it. [Compose](compose.yaml) takes the 64 hexadecimal digits in `ADAPTER_IMAGE_ID`, adds the prefix and never pulls or builds. The image defaults to `--help` and exits. No host port is published. Port 8443 is reserved for the future HTTPS listener.
+For an already loaded image, skip the build and set `image` to its full verified `sha256:…` ID. Compare the inspected ID with the recorded ID before starting it. [Compose](compose.yaml) takes the 64 hexadecimal digits in `ADAPTER_IMAGE_ID`, adds the prefix and never pulls or builds. The image defaults to `--help` and exits. No host port is published. The examples configure the HTTPS listener on port 8443.
 
 ### Isolated integration tests
 

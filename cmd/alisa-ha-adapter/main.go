@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
-	"time"
+	"os/signal"
+	"syscall"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/app"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
@@ -23,7 +25,7 @@ const usage = `Usage: alisa-ha-adapter [command]
   check --config <file>    Validate local inputs and read live HA metadata
   init --config <file>     Initialize empty storage offline
   recover --config <file>  Reset storage offline after confirmation
-  serve --config <file>    Verify local inputs and storage (server pending)
+  serve --config <file>    Run HTTPS and private operator control
 `
 
 func main() {
@@ -60,6 +62,15 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if len(args) == 3 && args[1] == "--config" && args[2] != "" &&
 		(args[0] == "check" || args[0] == "init" || args[0] == "recover" || args[0] == "serve") {
+		if args[0] == "serve" {
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := app.Serve(ctx, args[2], slog.New(slog.NewJSONHandler(stdout, nil))); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			return 0
+		}
 		c, err := config.Load(args[2])
 		if err != nil {
 			fmt.Fprintln(stderr, err)
@@ -83,21 +94,6 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			fmt.Fprintln(stdout, "Initialized unlinked storage.")
 			return 0
 		}
-		store, err := storage.Open(c)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		defer store.Close()
-		// Until server integration, complete the local lifecycle with no workers.
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		if err := store.Shutdown(ctx); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		fmt.Fprintln(stderr, "Local configuration passed. HTTPS serving is not implemented yet.")
-		return 1
 	}
 	fmt.Fprintln(stderr, "Invalid command or arguments.")
 	fmt.Fprint(stderr, usage)
