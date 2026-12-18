@@ -345,16 +345,18 @@ func TestThermostatStalledReadCanceledByStream(t *testing.T) {
 	t.Run("room_temp_does_not_confirm", func(t *testing.T) {
 		h := startHarness(t, harnessOpts{})
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
-		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
-			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19, "current_temperature": 20.5}),
-		))
+		heldG := h.sim.HoldNext(http.MethodGet, "/api/states/"+heaterEntity)
 		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 		defer cancel()
-		go func() {
-			time.Sleep(40 * time.Millisecond)
-			h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.5}}))
-		}()
-		res := h.actCtx(ctx, heaterID, absReq("20.5"))
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.actCtx(ctx, heaterID, absReq("20.5")) }()
+		held := waitHeld(t, heldG, "G")
+		// Guarantee the room-only WS frame is observed before G returns.
+		h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.5}}))
+		held.Respond(simulator.JSONResponse(
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19, "current_temperature": 20.5}),
+		))
+		res := <-done
 		expectOutcome(t, res, homeassistant.OutcomeUncertain, "DEVICE_UNREACHABLE")
 	})
 }
@@ -501,17 +503,57 @@ func TestThermostatConfirmWaitAndNeighborIsolation(t *testing.T) {
 	t.Run("C13_neighbor_S_does_not_confirm", func(t *testing.T) {
 		h := startHarness(t, harnessOpts{})
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
-		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
-			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19}),
-		))
+		heldG := h.sim.HoldNext(http.MethodGet, "/api/states/"+heaterEntity)
 		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 		defer cancel()
-		go func() {
-			time.Sleep(50 * time.Millisecond)
-			h.live.Push(simulator.CompactChangeFrame(secondEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
-		}()
-		res := h.actCtx(ctx, heaterID, absReq("20.5"))
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.actCtx(ctx, heaterID, absReq("20.5")) }()
+		held := waitHeld(t, heldG, "G")
+		// Guarantee the neighbor WS update is processed before G completes.
+		h.pushAndWait(simulator.CompactChangeFrame(secondEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+		held.Respond(simulator.JSONResponse(
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19}),
+		))
+		res := <-done
 		expectOutcome(t, res, homeassistant.OutcomeUncertain, "DEVICE_UNREACHABLE")
+	})
+
+	t.Run("confirming_G_contradictions_and_missing_target", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			state    string
+			attrs    map[string]any
+			wantCode string
+		}{
+			{"off", "off", map[string]any{"temperature": 20.5}, "DEVICE_OFF"},
+			{"mode_switch_cool", "cool", map[string]any{"temperature": 20.5}, "INVALID_ACTION"},
+			{"unit_F", "heat", map[string]any{"temperature": 20.5, "temperature_unit": "°F"}, "INTERNAL_ERROR"},
+			{"features_0", "heat", map[string]any{"temperature": 20.5, "supported_features": 0}, "INVALID_ACTION"},
+			{"narrowed_below_target", "heat", map[string]any{"temperature": 20.5, "max_temp": 20}, "DEVICE_UNREACHABLE"},
+			{"missing_temperature", "heat", map[string]any{}, "DEVICE_UNREACHABLE"},
+			{"non_numeric_temperature", "heat", map[string]any{"temperature": "bad"}, "DEVICE_UNREACHABLE"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := startHarness(t, harnessOpts{})
+				h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
+				h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
+					simulator.ClimateStateJSON(heaterEntity, tc.state, tc.attrs),
+				))
+				res := h.act(heaterID, absReq("20.5"))
+				expectOutcome(t, res, homeassistant.OutcomeUncertain, tc.wantCode)
+			})
+		}
+	})
+
+	t.Run("POST_400_bad_request_is_uncertain_internal_error", func(t *testing.T) {
+		h := startHarness(t, harnessOpts{})
+		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusBadRequest, `{"message":"bad"}`))
+		res := h.act(heaterID, absReq("20.5"))
+		expectOutcome(t, res, homeassistant.OutcomeUncertain, "INTERNAL_ERROR")
+		if len(h.sim.Posts()) != 1 || len(h.sim.Gets(heaterEntity)) != 0 {
+			t.Fatalf("posts=%d gets=%d, want 1 and 0", len(h.sim.Posts()), len(h.sim.Gets(heaterEntity)))
+		}
 	})
 }
 

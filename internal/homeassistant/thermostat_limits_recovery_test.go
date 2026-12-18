@@ -145,6 +145,23 @@ func TestThermostatMandatoryPreReadUnderAmbiguity(t *testing.T) {
 		}
 		assertPOST(t, h.sim.Posts()[0], heaterEntity, "23")
 	})
+
+	t.Run("R04b_G0_mode_mismatch_vs_live_WS_rejected", func(t *testing.T) {
+		h := startHarness(t, harnessOpts{})
+		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusGatewayTimeout, ""))
+		expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeUncertain, "INTERNAL_ERROR")
+		h.sim.ResetJournal()
+
+		// Live WS is "heat", but G0 reports "cool" (while hvac_modes lists both).
+		coolAttrs := cloneAttrs(baseClimateAttrs(19), map[string]any{"hvac_modes": []string{"heat", "cool", "off"}})
+		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
+			simulator.ClimateStateJSON(heaterEntity, "cool", coolAttrs),
+		))
+		expectOutcome(t, h.act(heaterID, absReq("21")), homeassistant.OutcomeNotSent, "INVALID_ACTION")
+		if len(h.sim.Posts()) != 0 {
+			t.Fatalf("G0 mode mismatch still sent POST")
+		}
+	})
 }
 
 // Revoked eligibility requires strictly full valid recovery; partial patches never recover it.

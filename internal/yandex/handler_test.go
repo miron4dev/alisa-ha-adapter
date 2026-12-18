@@ -135,9 +135,106 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 	}
 	check(request("POST", "/oauth/token", strings.Repeat("a", 65537)))
 	check(request("HEAD", "/v1.0", strings.Repeat("a", 65537)))
+
+	// Reject even 1-byte bodies on routes that forbid request payloads.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", discovery},
+		{"POST", "/v1.0/user/unlink"},
+		{"HEAD", "/v1.0"},
+		{"GET", "/oauth/authorize"},
+	} {
+		check(request(tc.method, tc.path, "x"))
+	}
+
+	// Reject Content-Encoding and trailers on public requests.
+	for _, r := range []*http.Request{
+		func() *http.Request {
+			req := request("POST", query, validQuery)
+			req.Header.Set("Content-Encoding", "gzip")
+			return req
+		}(),
+		func() *http.Request {
+			req := request("GET", discovery, "")
+			req.Header.Set("Content-Encoding", "br")
+			return req
+		}(),
+		func() *http.Request {
+			req := request("POST", query, validQuery)
+			req.Trailer = http.Header{"X-Checksum": {"abc"}}
+			return req
+		}(),
+	} {
+		check(r)
+	}
+
+	// Reject query strings and non-form media types on OAuth POST routes.
+	for _, path := range []string{"/oauth/authorize", "/oauth/token"} {
+		for _, targetPath := range []string{path + "?foo=bar", path + "?"} {
+			r := request("POST", targetPath, "code=synthetic")
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			check(r)
+		}
+		for _, ct := range []string{"", "application/json", "text/plain"} {
+			r := request("POST", path, "code=synthetic")
+			if ct == "" {
+				r.Header.Del("Content-Type")
+			} else {
+				r.Header.Set("Content-Type", ct)
+			}
+			check(r)
+		}
+	}
+
+	// Reject blank device IDs and missing/blank capability fields.
+	check(request("POST", query, `{"devices":[{"id":"   "}]}`))
+	for _, body := range []string{
+		`{"payload":{"devices":[{"id":"  ","capabilities":[` + capability + `]}]}}`,
+		`{"payload":{"devices":[{"id":"test","capabilities":[{"type":"  ","state":{"instance":"temperature","value":21}}]}]}}`,
+		`{"payload":{"devices":[{"id":"test","capabilities":[{"type":"range","state":{"instance":"  ","value":21}}]}]}}`,
+		`{"payload":{"devices":[{"id":"test","capabilities":[{"type":"range","state":{"instance":"temperature"}}]}]}}`,
+	} {
+		check(request("POST", action, body))
+	}
+
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	h.ServeHTTP(httptest.NewRecorder(), request("GET", discovery, "").WithContext(ctx))
+}
+
+func TestOAuthSecurityHeaders(t *testing.T) {
+	h := newHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), slog.New(slog.DiscardHandler))
+	for _, tc := range []struct {
+		method, path, body, ct string
+		wantCSP                bool
+	}{
+		{"GET", "/oauth/authorize", "", "", true},
+		{"POST", "/oauth/authorize", "code=12345678", "application/x-www-form-urlencoded", true},
+		{"POST", "/oauth/token", "grant_type=refresh_token", "application/x-www-form-urlencoded", false},
+	} {
+		r := request(tc.method, tc.path, tc.body)
+		if tc.ct != "" {
+			r.Header.Set("Content-Type", tc.ct)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 204 {
+			t.Fatalf("%s %s: got %d", tc.method, tc.path, w.Code)
+		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s Cache-Control = %q, want no-store", tc.method, tc.path, got)
+		}
+		if tc.wantCSP {
+			if got := w.Header().Get("Content-Security-Policy"); got != "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" {
+				t.Errorf("%s %s CSP = %q", tc.method, tc.path, got)
+			}
+			if got := w.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Errorf("%s %s X-Frame-Options = %q", tc.method, tc.path, got)
+			}
+			if got := w.Header().Get("Referrer-Policy"); got != "no-referrer" {
+				t.Errorf("%s %s Referrer-Policy = %q", tc.method, tc.path, got)
+			}
+		}
+	}
 }
 
 func TestMetadataBoundaries(t *testing.T) {

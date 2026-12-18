@@ -564,3 +564,56 @@ func TestConcurrentReads(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestNeedsTemperatureUnit(t *testing.T) {
+	cases := []struct {
+		name    string
+		devices []config.Device
+		want    bool
+	}{
+		{
+			name:    "thermostat only",
+			devices: []config.Device{thermostat("heat", "climate.living", "16", "24")},
+			want:    true,
+		},
+		{
+			name: "sensor with climate current_temperature",
+			devices: []config.Device{{
+				ID: "air", Type: config.ClimateSensor, Name: "Air", Room: "Room",
+				Properties: map[string]config.Reading{
+					"temperature": {Primary: sel("climate.living", "current_temperature")},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "sensor with sensor temp and climate current_humidity",
+			devices: []config.Device{{
+				ID: "air", Type: config.ClimateSensor, Name: "Air", Room: "Room",
+				Properties: map[string]config.Reading{
+					"temperature": {Primary: sel("sensor.temp", "")},
+					"humidity":    {Primary: sel("climate.living", "current_humidity")},
+				},
+			}},
+			want: false,
+		},
+		{
+			name: "sensor with co2 only",
+			devices: []config.Device{{
+				ID: "air", Type: config.ClimateSensor, Name: "Air", Room: "Room",
+				Properties: map[string]config.Reading{
+					"co2_level": {Primary: sel("sensor.co2", "")},
+				},
+			}},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mustCompile(t, tc.devices)
+			if got := r.NeedsTemperatureUnit(); got != tc.want {
+				t.Errorf("NeedsTemperatureUnit() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -24,6 +24,7 @@ type RESTRequest struct {
 	Header   http.Header
 	Body     []byte
 	Canceled bool
+	BadAuth  bool
 }
 
 // RESTResponse configures how the simulator answers one REST call.
@@ -251,15 +252,30 @@ func (c *Controlled) Configs() []RESTRequest {
 }
 
 // UnexpectedREST returns requests outside /api/config, /api/states/*, and
-// /api/services/climate/set_temperature.
+// /api/services/climate/set_temperature, or any request failing Bearer auth.
 func (c *Controlled) UnexpectedREST() []RESTRequest {
 	var out []RESTRequest
 	for _, r := range c.Requests() {
+		if r.BadAuth {
+			out = append(out, r)
+			continue
+		}
 		switch {
 		case r.Method == http.MethodGet && r.Path == "/api/config":
 		case r.Method == http.MethodGet && strings.HasPrefix(r.Path, "/api/states/"):
 		case r.Method == http.MethodPost && r.Path == "/api/services/climate/set_temperature":
 		default:
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// BadAuthRequests returns all REST calls that omitted or sent the wrong Bearer token.
+func (c *Controlled) BadAuthRequests() []RESTRequest {
+	var out []RESTRequest
+	for _, r := range c.Requests() {
+		if r.BadAuth {
 			out = append(out, r)
 		}
 	}
@@ -291,6 +307,14 @@ func (c *Controlled) handleREST(w http.ResponseWriter, r *http.Request) {
 		Path:   r.URL.Path,
 		Header: r.Header.Clone(),
 		Body:   body,
+	}
+	if c.token != "" && r.Header.Get("Authorization") != "Bearer "+c.token {
+		rec.BadAuth = true
+		c.mu.Lock()
+		c.requests = append(c.requests, rec)
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		return
 	}
 
 	c.mu.Lock()
@@ -415,12 +439,15 @@ func ConfigUnitJSON(unit string) string {
 	return fmt.Sprintf(`{"unit_system":{"temperature":%q}}`, unit)
 }
 
-// ClimateStateJSON builds a full REST /api/states/{entity} JSON object.
+// ClimateStateJSON builds a realistic REST /api/states/{entity} JSON object.
 func ClimateStateJSON(entity, state string, attrs map[string]any) string {
 	raw, err := json.Marshal(map[string]any{
-		"entity_id":  entity,
-		"state":      state,
-		"attributes": attrs,
+		"entity_id":    entity,
+		"state":        state,
+		"attributes":   attrs,
+		"last_changed": "2026-12-18T10:00:00+00:00",
+		"last_updated": "2026-12-18T10:00:00+00:00",
+		"context":      map[string]any{"id": "01J00000000000000000000000", "parent_id": nil, "user_id": nil},
 	})
 	if err != nil {
 		panic(err)

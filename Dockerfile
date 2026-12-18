@@ -1,11 +1,16 @@
 FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 WORKDIR /src
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
+COPY go.mod go.sum ./
+RUN test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)" && \
+    go mod download
 COPY . .
 ARG TARGETOS
 ARG TARGETARCH
-RUN test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)" && \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath \
+ARG VERSION=dev
+ARG COMMIT=none
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath \
+    -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
     -o /out/alisa-ha-adapter ./cmd/alisa-ha-adapter
 
 FROM scratch

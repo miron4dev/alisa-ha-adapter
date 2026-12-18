@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -341,5 +342,66 @@ func TestSectionBudgets(t *testing.T) {
 	}
 	if d.valid() {
 		t.Fatal("accepted requests over 8 MiB")
+	}
+}
+
+func TestDataValidationInvariants(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Data)
+	}{
+		{"access expires zero", func(d *Data) { d.Grant.AccessExpires = 0 }},
+		{"refresh expires zero", func(d *Data) { d.Grant.RefreshExpires = -1 }},
+		{"spent zero digest", func(d *Data) { d.Grant.Spent = []Digest{{}} }},
+		{"spent equals refresh", func(d *Data) { d.Grant.Spent = []Digest{d.Grant.Refresh} }},
+		{"spent duplicate", func(d *Data) { d.Grant.Spent = []Digest{{9}, {9}} }},
+		{"duplicate request id", func(d *Data) { d.Requests = append(d.Requests, d.Requests[0]) }},
+		{"request expires zero", func(d *Data) { d.Requests[0].Expires = 0 }},
+		{"invalid outcome", func(d *Data) { d.Requests[0].Results["heater"] = "UNKNOWN_CODE" }},
+		{"invalid request device id", func(d *Data) { d.Requests[0].Results["bad id"] = "DONE" }},
+		{"queue zero time", func(d *Data) { d.Notifications.Queue[0].Time = 0 }},
+		{"queue uppercase mapping", func(d *Data) { d.Notifications.Queue[0].Mapping = strings.Repeat("A", 64) }},
+		{"accepted invalid device", func(d *Data) {
+			d.Notifications.Accepted = map[string]MappedProjection{"bad/id": {Mapping: strings.Repeat("a", 64)}}
+		}},
+		{"accepted invalid fingerprint", func(d *Data) {
+			d.Notifications.Accepted = map[string]MappedProjection{"heater": {Mapping: "not-hex"}}
+		}},
+		{"unlinked with requests", func(d *Data) {
+			*d = Data{Requests: d.Requests}
+		}},
+		{"unlinked with queue", func(d *Data) {
+			*d = Data{Notifications: Notifications{Queue: d.Notifications.Queue}}
+		}},
+		{"unlinked with accepted", func(d *Data) {
+			*d = Data{Notifications: Notifications{Accepted: map[string]MappedProjection{"heater": {Mapping: strings.Repeat("a", 64)}}}}
+		}},
+		{"unlinked with descriptor", func(d *Data) {
+			*d = Data{Notifications: Notifications{Descriptor: Digest{1}}}
+		}},
+		{"unlinked with lost", func(d *Data) {
+			*d = Data{Notifications: Notifications{Lost: 1}}
+		}},
+		{"approval invalid id", func(d *Data) {
+			d.Approvals = map[string]thermostat.Approval{
+				"bad/id": {Limits: device.Limits{Min: "16", Max: "24"}, Range: device.Range{Min: "16", Max: "24", Precision: "1"}},
+			}
+		}},
+		{"too many approvals", func(d *Data) {
+			d.Approvals = make(map[string]thermostat.Approval, device.MaxDevices+1)
+			a := thermostat.Approval{Limits: device.Limits{Min: "16", Max: "24"}, Range: device.Range{Min: "16", Max: "24", Precision: "1"}}
+			for i := range device.MaxDevices + 1 {
+				d.Approvals[fmt.Sprintf("dev-%d", i)] = a
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := linked()
+			tc.mutate(&d)
+			if d.valid() {
+				t.Fatalf("accepted invalid data for %s", tc.name)
+			}
+		})
 	}
 }
