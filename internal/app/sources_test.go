@@ -122,4 +122,11 @@ func TestSourcesThermostat(t *testing.T) {
 	if len(got) != 1 || got[0].Selected || got[0].Fault != "unsupported_mode" {
 		t.Fatalf("fan_only: %+v", got)
 	}
+	// Unavailable entity with empty attributes must report "unavailable", not "incompatible_metadata".
+	got = a.sources(&climate.Snapshot{TemperatureUnit: "°C", Entities: map[string]climate.Entity{
+		"climate.test": {State: "unavailable", Attributes: map[string]json.RawMessage{}},
+	}})
+	if len(got) != 1 || got[0].Selected || got[0].Fault != "unavailable" {
+		t.Fatalf("unavailable empty attrs: %+v", got)
+	}
 }

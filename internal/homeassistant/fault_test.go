@@ -105,12 +105,13 @@ func TestRedirects(t *testing.T) {
 				// Route both names to the same loopback listener without DNS.
 				addr := strings.TrimPrefix(c.origin, "https://")
 				c.origin = "https://example.com:443"
-				c.http.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+				dial := func(ctx context.Context, network, target string) (net.Conn, error) {
 					if target == "example.com:443" || target == "sub.example.com:443" {
 						target = addr
 					}
 					return new(net.Dialer).DialContext(ctx, network, target)
 				}
+				c.http.Transport.(*http.Transport).DialContext = dial
 				checkBoth(t, c, ErrRedirect, ErrRedirect)
 				checkUpgradeFailure(t, c, ErrRedirect)
 				if calls.Load() != 3 || destinations.Load() != 0 {

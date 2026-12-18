@@ -4,28 +4,43 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"sync"
 	"time"
 )
 
-// Keep a blocked stdout off every request, HA and shutdown path. A single
-// writer preserves record order. Drop new records when the queue is full.
-type logQueue chan []byte
+// logQueue keeps a blocked stdout off every request, HA and shutdown path.
+// A single writer preserves record order and drops new records when full or
+// after flush begins without panicking.
+type logQueue struct {
+	mu     sync.RWMutex
+	closed bool
+	ch     chan []byte
+}
 
-func (q logQueue) Write(p []byte) (int, error) {
+func newLogQueue(capacity int) *logQueue {
+	return &logQueue{ch: make(chan []byte, capacity)}
+}
+
+func (q *logQueue) Write(p []byte) (int, error) {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if q.closed {
+		return len(p), nil
+	}
 	select {
-	case q <- bytes.Clone(p):
+	case q.ch <- bytes.Clone(p):
 	default:
 	}
 	return len(p), nil
 }
 
-func (q logQueue) run(ctx context.Context, out io.Writer, done chan<- struct{}) {
+func (q *logQueue) run(ctx context.Context, out io.Writer, done chan<- struct{}) {
 	defer close(done)
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
-		case record, ok := <-q:
+		case record, ok := <-q.ch:
 			if !ok {
 				return
 			}
@@ -34,14 +49,25 @@ func (q logQueue) run(ctx context.Context, out io.Writer, done chan<- struct{}) 
 	}
 }
 
-// Only close the queue after all producers have drained. A writer already
-// inside Write may remain blocked until the process exits.
-func (q logQueue) flush(ctx context.Context, done <-chan struct{}) {
-	close(q)
-	deadline, _ := ctx.Deadline()
+// flush closes admission and gives queued logs a bounded window to drain.
+func (q *logQueue) flush(ctx context.Context, done <-chan struct{}) {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.ch)
+	}
+	q.mu.Unlock()
+	budget := 100 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline) / 10
+		if remaining < 0 {
+			remaining = 0
+		}
+		budget = min(budget, remaining)
+	}
 	select {
 	case <-done:
 	case <-ctx.Done():
-	case <-time.After(min(100*time.Millisecond, time.Until(deadline)/10)):
+	case <-time.After(budget):
 	}
 }

@@ -58,7 +58,7 @@ func TestSnapshot(t *testing.T) {
 	if len(mapped.Measurements) != 1 || mapped.Measurements[0].Value != "18.0" {
 		t.Fatal(mapped)
 	}
-	third, devices, err := apply(reg, second, 1, []byte(`{"c":{"climate.heater":{"+":{"a":{"extra":2}}},"light.other":null}}`))
+	third, devices, err := apply(reg, second, 1, []byte(`{"c":{"climate.heater":{"+":{"a":{"extra":2},"lr":9999,"future_meta":{"ok":true}},"-":{"a":["not_present"]}},"light.other":null}}`))
 	if err != nil || !slices.Equal(devices, []string{"heater"}) {
 		t.Fatal(devices, err)
 	}
@@ -69,6 +69,19 @@ func TestSnapshot(t *testing.T) {
 	ignored, devices, err := apply(reg, third, 1, []byte(`{"c":{"sensor.unconfigured":"garbage"}}`))
 	if err != nil || ignored != third || len(devices) != 0 {
 		t.Fatal("unrelated change delivered")
+	}
+}
+
+func TestRepeatedTargetRemoval(t *testing.T) {
+	entity := &climate.Entity{Attributes: fields{"temperature": json.RawMessage("19")}}
+	patch := json.RawMessage(`{"-":{"a":["temperature"]}}`)
+	next, first, err := compact(patch, entity)
+	if err != nil || !first.controlChanged || !first.targetReported {
+		t.Fatalf("first removal: event=%+v error=%v", first, err)
+	}
+	_, repeated, err := compact(patch, next)
+	if err != nil || repeated.controlChanged || repeated.targetReported {
+		t.Fatalf("repeated removal: event=%+v error=%v", repeated, err)
 	}
 }
 
@@ -97,8 +110,8 @@ func TestSnapshotFailsAtomically(t *testing.T) {
 		invalid(first, 1, data)
 	}
 	for _, patch := range []string{
-		`null`, `{}`, `{"?":{}}`, `{"+":null}`, `{"+":{}}`, `{"+":{"s":2}}`, `{"+":{"a":[]}}`, `{"+":{"oops":1}}`,
-		`{"-":{"s":true}}`, `{"-":{"a":"temperature"}}`, `{"-":{"a":[null]}}`, `{"-":{"a":["missing"]}}`,
+		`null`, `{}`, `{"?":{}}`, `{"+":null}`, `{"+":{}}`, `{"+":{"s":2}}`, `{"+":{"a":[]}}`,
+		`{"-":{"s":true}}`, `{"-":{"a":"temperature"}}`, `{"-":{"a":[null]}}`, `{"-":{"a":[""]}}`,
 		`{"+":{"a":{"temperature":22}},"-":{"a":["temperature"]}}`,
 	} {
 		invalid(first, 1, `{"r":["sensor.room"],"c":{"climate.heater":`+patch+`}}`)

@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/app"
@@ -14,6 +16,31 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
+
+var (
+	version = "dev"
+	commit  = "none"
+)
+
+func buildVersion() string {
+	v, c := version, commit
+	if v == "dev" && c == "none" {
+		if info, ok := debug.ReadBuildInfo(); ok {
+			if info.Main.Version != "" && info.Main.Version != "(devel)" {
+				v = info.Main.Version
+			}
+			for _, s := range info.Settings {
+				if s.Key == "vcs.revision" && len(s.Value) >= 12 {
+					c = s.Value[:12]
+				}
+			}
+		}
+	}
+	if c != "" && c != "none" {
+		return "alisa-ha-adapter " + v + " (" + c + ")"
+	}
+	return "alisa-ha-adapter " + v
+}
 
 const usage = `Usage: alisa-ha-adapter [command]
 
@@ -28,6 +55,9 @@ const usage = `Usage: alisa-ha-adapter [command]
 `
 
 func main() {
+	// Prevent stdlib net/http idle connection diagnostics from writing
+	// unsolicited upstream bytes directly to stderr outside slog.
+	log.SetOutput(io.Discard)
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -55,7 +85,7 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			}
 			return 0
 		case "version", "--version":
-			fmt.Fprintln(stdout, "alisa-ha-adapter dev")
+			fmt.Fprintln(stdout, buildVersion())
 			return 0
 		}
 	}

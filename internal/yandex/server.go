@@ -27,7 +27,12 @@ type Server struct {
 	log          *slog.Logger
 }
 
+// NewServer constructs the public HTTPS server from validated configuration
+// and an OAuth-protected application handler.
 func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	s := &Server{
 		files:       config.TLS{CertFile: cfg.TLS.CertFile, KeyFile: cfg.TLS.KeyFile},
 		log:         logger,
@@ -79,7 +84,10 @@ func (s *Server) ReloadCertificate() error {
 // CertificateStatus reports the serving leaf's expiry and whether the
 // last replacement failed. Never expose the pair or block on file reads.
 func (s *Server) CertificateStatus() (expiry time.Time, reloadFailed bool) {
-	return s.current.Load().Leaf.NotAfter, s.reloadFailed.Load()
+	if cert := s.current.Load(); cert != nil && cert.Leaf != nil {
+		expiry = cert.Leaf.NotAfter
+	}
+	return expiry, s.reloadFailed.Load()
 }
 
 // ListenAndServe must only be called after the startup storage checks.

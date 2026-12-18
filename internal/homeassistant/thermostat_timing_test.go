@@ -107,19 +107,23 @@ func TestThermostatSharedBudgetAndEchoRejection(t *testing.T) {
 		// G0(19) -> P(22) empty -> G(19) -> WS S(22) within budget => DONE.
 		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity,
 			simulator.RESTResponse{Status: http.StatusOK, Body: []byte(simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(19))), Delay: 50 * time.Millisecond},
-			simulator.RESTResponse{Status: http.StatusOK, Body: []byte(simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19})), Delay: 50 * time.Millisecond},
+			simulator.RESTResponse{Status: http.StatusOK, Body: []byte(simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19, "max_temp": 22.5})), Delay: 50 * time.Millisecond},
 		)
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.RESTResponse{
 			Status: http.StatusOK, Body: []byte(`[]`), Delay: 50 * time.Millisecond,
 		})
-		go func() {
-			time.Sleep(240 * time.Millisecond)
-			h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 22}}))
-		}()
-
 		ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
 		defer cancel()
-		res := h.actCtx(ctx, heaterID, absReq("22"))
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.actCtx(ctx, heaterID, absReq("22")) }()
+		// Only the confirming GET narrows the approval. Wait for that evidence
+		// so the WS match cannot cancel the GET before it reaches HA.
+		h.waitFor(800*time.Millisecond, "confirming GET approval", func() bool {
+			approval, ok := h.client.ThermostatApproval(heaterID)
+			return ok && approval.Range.Max == "22.5"
+		})
+		h.pushTarget(22)
+		res := <-done
 		expectOutcome(t, res, homeassistant.OutcomeDone, "")
 		if len(h.sim.Posts()) != 1 || len(h.sim.Gets(heaterEntity)) != 2 {
 			t.Fatalf("posts=%d gets=%d, want 1 P and 2 G (G0+G)", len(h.sim.Posts()), len(h.sim.Gets(heaterEntity)))
@@ -268,6 +272,12 @@ func TestThermostatControlRevAndABABeforeWire(t *testing.T) {
 				return h.client.Snapshot().Generation() == 0
 			})
 		}},
+		{"unit_changed_to_fahrenheit", func(h *harness) {
+			h.sim.Queue(http.MethodGet, "/api/config", simulator.JSONResponse(simulator.ConfigUnitJSON("°F")))
+			if _, err := h.client.VerifySubscriptionUnit(t.Context(), h.client.Snapshot().Generation()); err != nil {
+				t.Fatalf("VerifySubscriptionUnit: %v", err)
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -293,6 +303,32 @@ func TestThermostatControlRevAndABABeforeWire(t *testing.T) {
 	}
 }
 
+// Canceling after net/http buffers headers (WroteHeaders) but before socket
+// flush must remain OutcomeNotSent and not mark the thermostat ambiguous.
+func TestThermostatCancelBeforeSocketFlushIsNotSent(t *testing.T) {
+	h := startHarness(t, harnessOpts{})
+	h.setPostConfirm(heaterEntity, "heat", 20.5, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() { cancel() },
+	}
+	res := h.actCtx(httptrace.WithClientTrace(ctx, trace), heaterID, absReq("20.5"))
+	expectOutcome(t, res, homeassistant.OutcomeNotSent, "DEVICE_UNREACHABLE")
+	if len(h.sim.Posts()) != 0 {
+		t.Fatalf("canceled request reached HA: posts=%d", len(h.sim.Posts()))
+	}
+
+	// Next action must not require a preliminary G0 read.
+	h.sim.ResetJournal()
+	h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
+	expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeDone, "")
+	if got := len(h.sim.Gets(heaterEntity)); got != 0 {
+		t.Fatalf("unsent cancel triggered unexpected ambiguity G0 reads=%d", got)
+	}
+}
+
 // Unrelated entity updates and room-only measurements after TLS before first HTTP byte do not cancel a valid plan.
 func TestThermostatRoomOnlyAndUnrelatedUpdatesAllowPlan(t *testing.T) {
 	cases := []struct {
@@ -301,6 +337,7 @@ func TestThermostatRoomOnlyAndUnrelatedUpdatesAllowPlan(t *testing.T) {
 	}{
 		{"other_entity", simulator.CompactChangeFrame(secondEntity, map[string]any{"a": map[string]any{"temperature": 22}})},
 		{"room_current_temperature", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.9}})},
+		{"room_update_removing_absent_limit", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_temperature": 20.9}}, "target_temp_low")},
 		{"room_current_humidity", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"current_humidity": 48}})},
 		{"hvac_action", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"hvac_action": "heating"}})},
 		{"friendly_name", simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"friendly_name": "Heater"}})},

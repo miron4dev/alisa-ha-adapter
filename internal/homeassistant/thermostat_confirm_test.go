@@ -701,3 +701,32 @@ func TestThermostatDiscoveryRangeDescriptor(t *testing.T) {
 		t.Fatalf("discovery range=%+v ok=%v", r, ok)
 	}
 }
+
+func TestThermostatConfirmGetConflictBlocksDoneAndTriggersAmbiguity(t *testing.T) {
+	h := startHarness(t, harnessOpts{})
+	h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
+	heldGet := h.sim.HoldNext(http.MethodGet, "/api/states/"+heaterEntity)
+
+	done := make(chan homeassistant.ActionResult, 1)
+	go func() { done <- h.act(heaterID, absReq("20.5")) }()
+
+	g := waitHeld(t, heldGet, "confirm GET")
+	// Push a conflicting target over WS while confirming GET is in flight, then
+	// let GET report the requested target. The WS conflict must block DONE and
+	// leave the thermostat ambiguous for the next action.
+	h.pushAndWait(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 18}}))
+	g.Respond(simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(20.5))))
+
+	res := <-done
+	expectOutcome(t, res, homeassistant.OutcomeUncertain, "DEVICE_UNREACHABLE")
+
+	h.sim.ResetJournal()
+	h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
+		simulator.ClimateStateJSON(heaterEntity, "heat", baseClimateAttrs(18)),
+	))
+	h.queuePostConfirm(heaterEntity, "heat", 20.5, nil)
+	expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeDone, "")
+	if got := len(h.sim.Gets(heaterEntity)); got != 1 {
+		t.Fatalf("expected 1 preliminary G0 after conflict ambiguity, got %d", got)
+	}
+}

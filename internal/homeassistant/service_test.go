@@ -1,7 +1,9 @@
 package homeassistant
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -69,6 +71,50 @@ func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
 				t.Fatalf("current=%v error=%v posts=%d", c.Current(basis, heater), err, posts.Load())
 			}
 		})
+	}
+	t.Run("preWire_rejects_after_TLS", func(t *testing.T) {
+		var posts atomic.Int32
+		c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+			posts.Add(1)
+			io.WriteString(w, "[]")
+		})
+		plan, basis := planned(t, c)
+		var reject atomic.Bool
+		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+			reject.Store(true)
+		}}
+		ctx := httptrace.WithClientTrace(t.Context(), trace)
+		_, err := c.setTemperature(ctx, "heater", plan, basis, func() error {
+			if reject.Load() {
+				return thermostat.ErrMetadata
+			}
+			return nil
+		})
+		if err != thermostat.ErrMetadata || posts.Load() != 0 {
+			t.Fatalf("error=%v posts=%d", err, posts.Load())
+		}
+	})
+}
+
+func TestServiceCanceledDuringFinalCheck(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("canceled POST reached HA")
+	})
+	plan, basis := planned(t, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		connected.Store(true)
+	}}
+	result, err := c.setTemperature(httptrace.WithClientTrace(ctx, trace), "heater", plan, basis, func() error {
+		if connected.Load() {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || result.handedOff {
+		t.Fatalf("error=%v handedOff=%v", err, result.handedOff)
 	}
 }
 

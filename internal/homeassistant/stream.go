@@ -59,7 +59,7 @@ type liveSnapshot struct {
 func (c *Client) StreamStatus() (connected bool, credential string) {
 	connected = c.stream.connected.Load()
 	switch {
-	case c.credential.Err() != nil:
+	case c.isRejected():
 		return connected, "rejected"
 	case c.stream.authenticated.Load():
 		return connected, "accepted"
@@ -79,7 +79,7 @@ func (c *Client) Snapshot() Snapshot {
 
 func (c *Client) live() *liveSnapshot {
 	latest := c.stream.latest.Load()
-	if latest == nil || c.credential.Err() != nil {
+	if latest == nil || c.isRejected() {
 		return nil
 	}
 	// Cancellation and heartbeat expiry invalidate the observation even
@@ -127,7 +127,9 @@ func (c *Client) RunStream(ctx context.Context, observe func(StreamUpdate)) erro
 }
 
 // Base delays are 1, 2, 4 and 8 seconds. Keep jitter at the cap, too.
-func retryDelay(base time.Duration) time.Duration { return base + rand.N(base/4) }
+func retryDelay(base time.Duration) time.Duration {
+	return base + rand.N(base/4) //nolint:gosec // Non-cryptographic jitter for reconnect backoff.
+}
 
 func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timing streamTiming) error {
 	s := c.stream
@@ -137,19 +139,24 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 	defer s.running.Store(false)
 	sessionCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	unregister := context.AfterFunc(c.credential, stop)
-	defer unregister()
+	go func() {
+		select {
+		case <-c.rejected.done:
+			stop()
+		case <-sessionCtx.Done():
+		}
+	}()
 	base := time.Second
 	for ctx.Err() == nil {
-		if c.credential.Err() != nil {
+		if c.isRejected() {
 			return ErrUnauthorized
 		}
 		s.generation++
 		live, err := c.session(sessionCtx, s.generation, observe, timing)
-		if err == ErrUnauthorized {
+		if errors.Is(err, ErrUnauthorized) {
 			c.reject()
 		}
-		if c.credential.Err() != nil {
+		if c.isRejected() {
 			err = ErrUnauthorized
 		}
 		if ctx.Err() != nil {
@@ -165,13 +172,13 @@ func (c *Client) runStream(ctx context.Context, observe func(StreamUpdate), timi
 		if observe != nil {
 			observe(update)
 		}
-		if c.credential.Err() != nil {
+		if c.isRejected() {
 			return ErrUnauthorized
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-c.credential.Done():
+		case <-c.rejected.done:
 			return ErrUnauthorized
 		case <-time.After(timing.retry(base)):
 		}
@@ -189,7 +196,7 @@ func (c *Client) session(parent context.Context, id int64, observe func(StreamUp
 	if err != nil {
 		return false, err
 	}
-	defer conn.CloseNow()
+	defer func() { _ = conn.CloseNow() }()
 	c.stream.connected.Store(true)
 	defer c.stream.connected.Store(false)
 	event, err := c.subscribe(setup, conn, id)

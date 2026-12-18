@@ -137,6 +137,32 @@ func (s *Store) Close() {
 	}
 }
 
+// Abort stops admission, cancels tracked work, latches terminal failure, and
+// waits for active operations only up to ctx. Unlike Shutdown, it never marks
+// the run clean; unlike Close, it never blocks past the drain deadline.
+func (s *Store) Abort(ctx context.Context) error {
+	if !s.stop() {
+		return errClosed
+	}
+	err := s.fail(errClosed)
+	drained := make(chan struct{})
+	go func() {
+		s.work.Wait()
+		close(drained)
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			<-drained
+			s.release()
+		}()
+		return ctx.Err()
+	case <-drained:
+		s.release()
+		return err
+	}
+}
+
 // Shutdown stops admission and cancels work. Only the first caller can
 // finalize. A late writer can never turn a timed-out drain into a clean stop.
 func (s *Store) Shutdown(ctx context.Context) error {

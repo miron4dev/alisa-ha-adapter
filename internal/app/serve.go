@@ -21,6 +21,26 @@ const drainTimeout = 25 * time.Second
 
 var errStopped = errors.New("adapter stopped unexpectedly; keep offline and follow offline recovery procedure")
 
+// Listener errors can contain bind addresses and private socket paths. Only
+// fixed component codes cross the worker boundary into logs and CLI errors.
+type runFault string
+
+const (
+	publicFailure  runFault = "public_listener_failed"
+	controlFailure runFault = "control_listener_failed"
+	monitorFailure runFault = "monitor_failure"
+	storageFailure runFault = "storage_failure"
+)
+
+func (f runFault) Error() string { return string(f) }
+
+func listenerResult(err error, failure runFault) runFault {
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return ""
+	}
+	return failure
+}
+
 // Serve completes all local checks and durable startup before opening either
 // listener or contacting HA. Only the two public probes are enabled.
 func Serve(ctx context.Context, path string, stdout io.Writer) error {
@@ -40,7 +60,7 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	store, err := storage.Open(c)
 	if err != nil {
 		return err
@@ -48,7 +68,7 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	defer store.Close()
 	a := &adapter{reg: reg, ha: ha, store: store}
 	if err := a.restore(c); err != nil {
-		return err
+		return a.abandonStartup(err)
 	}
 
 	// No worker has been admitted yet. A bind error can finish an empty
@@ -57,10 +77,10 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	if err != nil {
 		return a.abandonStartup(err)
 	}
-	defer private.Close()
+	defer func() { _ = private.Close() }()
 	public, err := (&net.ListenConfig{}).Listen(ctx, "tcp", c.Listen)
 	if err != nil {
-		private.Close()
+		_ = private.Close()
 		return a.abandonStartup(errors.New("public HTTPS listener unavailable"))
 	}
 	return a.run(ctx, c, public, private, stdout, drainTimeout)
@@ -73,7 +93,7 @@ func (a *adapter) abandonStartup(cause error) error {
 }
 
 func (a *adapter) run(ctx context.Context, c *config.Config, public, private net.Listener, stdout io.Writer, timeout time.Duration) error {
-	logs := make(logQueue, 128)
+	logs := newLogQueue(128)
 	logCtx, stopLogs := context.WithCancel(context.Background())
 	defer stopLogs()
 	logged := make(chan struct{})
@@ -85,56 +105,67 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	defer stop()
 	// Collect both Serve loops (including the certificate reloader), both
 	// HTTP drains and the HA monitor under one deadline.
-	done := make(chan error, 5)
-	serve := func(err error) {
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
+	done := make(chan runFault, 5)
+	go func() { done <- listenerResult(a.public.Serve(public), publicFailure) }()
+	go func() { done <- listenerResult(control.Serve(private), controlFailure) }()
+	go func() {
+		// The monitor can stop unexpectedly or fail to persist approvals.
+		switch err := a.monitor(worker); {
+		case err == nil:
+			done <- ""
+		case errors.Is(err, errStopped):
+			done <- monitorFailure
+		default:
+			done <- storageFailure
 		}
-		done <- err
-	}
-	go func() { serve(a.public.Serve(public)) }()
-	go func() { serve(control.Serve(private)) }()
-	go func() { done <- a.monitor(worker) }()
+	}()
 	a.log.Info("started")
 
 	remaining := cap(done)
-	var failure error
+	var fault runFault
 	select {
 	case <-ctx.Done():
 	case <-a.store.Failed():
-		failure = errStopped
-	case <-done:
+		fault = storageFailure
+	case fault = <-done:
 		remaining--
-		failure = errStopped
+		if fault == "" {
+			fault = "unexpected_stop"
+		}
 	}
 	drain, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	stop()
-	go func() { done <- a.public.Shutdown(drain) }()
-	go func() { done <- control.Shutdown(drain) }()
-	a.log.Info("stopping", "terminal_failure", failure != nil)
+	go func() { done <- listenerResult(a.public.Shutdown(drain), publicFailure) }()
+	go func() { done <- listenerResult(control.Shutdown(drain), controlFailure) }()
+	a.log.Info("stopping", "terminal_failure", fault != "", "fault", string(fault))
+	var cause error
+	if fault != "" {
+		cause = fault
+	}
 	for range remaining {
 		select {
-		case err := <-done:
-			if err != nil {
-				failure = errStopped
+		case failure := <-done:
+			if failure != "" && !errors.Is(cause, failure) {
+				a.log.Error("shutdown_failed", "fault", string(failure))
+				cause = errors.Join(cause, failure)
 			}
 		case <-drain.Done():
+			logs.flush(drain, logged)
+			stopLogs()
 			// A timed-out shutdown closes admission permanently, even if a
 			// blocked writer finishes after the deadline.
-			_ = a.store.Shutdown(drain)
-			return errStopped
+			return errors.Join(errStopped, cause, a.store.Shutdown(drain))
 		}
-	}
-	if failure != nil {
-		// Stop admission and cancel any remaining store work without
-		// allowing a failed listener or monitor to publish a clean marker.
-		cancel()
-		_ = a.store.Shutdown(drain)
-		return failure
 	}
 	logs.flush(drain, logged)
 	stopLogs()
+	if cause != nil {
+		// Stop admission and wait up to the drain deadline without publishing a
+		// clean marker after a listener, monitor or storage failure.
+		_ = a.store.Abort(drain)
+		return errors.Join(errStopped, cause)
+	}
 	if err := a.store.Shutdown(drain); err != nil {
 		return errors.Join(errStopped, err)
 	}

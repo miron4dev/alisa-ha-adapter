@@ -161,6 +161,11 @@ func TestTLSRotation(t *testing.T) {
 	if strings.Count(logs.String(), "tls_reload_failed") != 2 || strings.Contains(logs.String(), "private-marker") {
 		t.Error("missing or unsafe reload fault")
 	}
+	// Nil logger and nil leaf certificate must never panic.
+	bare := NewServer(&config.Config{Listen: ":8443"}, rejectHandler(t), nil)
+	if exp, failed := bare.CertificateStatus(); !exp.IsZero() || failed {
+		t.Errorf("bare server status = (%v, %v), want zero/false", exp, failed)
+	}
 }
 
 func TestPublicProtocolNegotiation(t *testing.T) {

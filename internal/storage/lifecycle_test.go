@@ -132,6 +132,95 @@ func TestDrainTimeout(t *testing.T) {
 	}
 }
 
+// Abort is the terminal-failure stop. It drains like Shutdown but must leave
+// the run unclean so the next start requires offline recovery.
+func TestAbortNeverMarksClean(t *testing.T) {
+	c := dirs(t)
+	must(t, Init(c))
+	s := openStore(t, c)
+	must(t, s.Update(func(d *Data) error { *d = linked(); return nil }))
+	running := pair(t, c)
+	worker := make(chan error, 1)
+	ready := make(chan struct{})
+	go func() {
+		worker <- s.Do(func(ctx context.Context) error {
+			close(ready)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}()
+	<-ready
+	if err := s.Abort(t.Context()); !errors.Is(err, errClosed) {
+		t.Fatal("abort did not report the terminal failure", err)
+	}
+	if err := <-worker; !errors.Is(err, context.Canceled) {
+		t.Fatal("worker was not cancelled", err)
+	}
+	select {
+	case <-s.Failed():
+	default:
+		t.Fatal("abort did not latch terminal failure")
+	}
+	if err := s.Update(func(*Data) error { t.Fatal("new writer"); return nil }); err == nil {
+		t.Fatal("admission still open")
+	}
+	if s.Abort(t.Context()) != errClosed || s.Shutdown(t.Context()) != errClosed {
+		t.Fatal("stopped store finalized again")
+	}
+	if pair(t, c) != running {
+		t.Fatal("abort rewrote the store or published a clean marker")
+	}
+	// Both locks are free, but the unclean run must not reopen.
+	if _, err := Open(c); err != ErrInvalid {
+		t.Fatal("aborted run reopened without recovery", err)
+	}
+	must(t, Recover(c))
+}
+
+func TestAbortTimeout(t *testing.T) {
+	c := dirs(t)
+	must(t, Init(c))
+	s := openStore(t, c)
+	running := pair(t, c)
+	writing, resume := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Update(func(d *Data) error {
+			close(writing)
+			<-resume
+			*d = linked()
+			return nil
+		})
+	}()
+	<-writing
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if err := s.Abort(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("abort waited past its deadline", err)
+	}
+	if err := Recover(c); err != ErrBusy {
+		t.Fatal("released lock with live writer", err)
+	}
+	close(resume)
+	if err := <-done; !errors.Is(err, errClosed) {
+		t.Fatal("late writer committed after abort", err)
+	}
+	if pair(t, c) != running {
+		t.Fatal("late writer changed the store")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := Open(c)
+		if err != ErrBusy || time.Now().After(deadline) {
+			if err != ErrInvalid {
+				t.Fatal("aborted run reopened or did not release locks", err)
+			}
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestUnsafeRevocation(t *testing.T) {
 	for _, stage := range []string{"cancelled", "permissions", "between commits"} {
 		t.Run(stage, func(t *testing.T) {

@@ -7,9 +7,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
@@ -43,27 +47,51 @@ func WithBudget(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, maxDuration)
 }
 
+type credentialState struct {
+	done chan struct{}
+	once sync.Once
+}
+
 // Client is bound to one configuration revision and safe for concurrent use.
 type Client struct {
 	origin   string
 	token    config.Secret
-	http     *http.Client
+	http     *http.Client // Fresh TLS connection per REST call (no idle leak or silent GET retry).
 	registry *device.Registry
 	stream   *stream
 
-	// Both transports share one immutable credential. Cancellation is a
-	// permanent rejection and interrupts an active subscription or retry.
-	credential context.Context
-	reject     context.CancelFunc
+	// Both transports share one immutable credential. Closing done marks a
+	// permanent authentication failure and interrupts an active subscription.
+	rejected *credentialState
 }
 
-func (Client) String() string   { return "[redacted]" }
+// String redacts client internals including the HA token.
+func (Client) String() string { return "[redacted]" }
+
+// GoString redacts client internals including the HA token.
 func (Client) GoString() string { return "[redacted]" }
+
+// LogValue redacts client internals for structured logging.
+func (Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+func (c *Client) isRejected() bool {
+	select {
+	case <-c.rejected.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) reject() {
+	c.rejected.once.Do(func() { close(c.rejected.done) })
+}
 
 // New uses only the HA credentials and trust roots loaded by config.Load.
 func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	origin, err := ha.Origin()
-	if err != nil || ha.Token == "" || (ha.CAFile != "" && ha.Roots == nil) || registry == nil {
+	if err != nil || ha.Token == "" || strings.ContainsFunc(string(ha.Token), unicode.IsControl) ||
+		(ha.CAFile != "" && ha.Roots == nil) || registry == nil {
 		return nil, ErrConfig
 	}
 	ids := registry.Subscription()
@@ -81,14 +109,15 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	}
 	// A dial can finish after its initiating request is canceled.
 	// Bound that work independently of the caller's shorter deadline.
+	// Keep-alives stay disabled on REST calls so net/http neither logs
+	// unsolicited trailing bytes to stdlog nor silently retries confirming GETs
+	// on TCP reset (which would violate the 1-GET confirmation budget).
 	transport := &http.Transport{
 		DialContext:            (&net.Dialer{Timeout: maxDuration}).DialContext,
 		TLSHandshakeTimeout:    maxDuration,
 		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
 		MaxResponseHeaderBytes: 32 << 10,
-		// On idle connections net/http logs unsolicited bytes verbatim
-		// through the standard logger, bypassing our error redaction.
-		DisableKeepAlives: true,
+		DisableKeepAlives:      true,
 	}
 	client := &http.Client{
 		Transport:     transport,
@@ -100,10 +129,9 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 			thermostats[entity] = newThermostatState(limits)
 		}
 	}
-	credential, reject := context.WithCancel(context.Background())
 	return &Client{
 		origin: origin, token: ha.Token, http: client, registry: registry,
-		stream: &stream{thermostats: thermostats}, credential: credential, reject: reject,
+		stream: &stream{thermostats: thermostats}, rejected: &credentialState{done: make(chan struct{})},
 	}, nil
 }
 
@@ -124,38 +152,41 @@ func statusError(method string, code int) error {
 	}
 }
 
-func (c *Client) request(ctx context.Context, method, path string, body io.Reader, dst any, guard *writeGuard) error {
-	ctx, cancel := WithBudget(ctx)
-	defer cancel()
+// requestJSON uses the caller's bounded context. Once a complete response
+// has arrived, decode it even if cancellation races with EOF or decoding.
+// The caller decides whether that evidence can authorize success.
+func (c *Client) requestJSON(ctx context.Context, method, path string, body io.Reader, dst any, guard *writeGuard) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.credential.Err() != nil {
+	if c.isRejected() {
 		return ErrUnauthorized
+	}
+	if method == http.MethodPost && guard == nil {
+		return ErrDenied
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.origin+path, body)
 	if err != nil {
 		return ErrConfig
 	}
 	req.Header.Set("Authorization", "Bearer "+string(c.token))
-	client := *c.http
+	client := c.http
 	if method == http.MethodPost {
-		base, ok := client.Transport.(*http.Transport)
-		if !ok || guard == nil {
-			return ErrDenied
-		}
-		if !c.Current(guard.basis, guard.entity) {
-			return thermostat.ErrUnavailable
-		}
-		client.Transport = guard.transport(base, req)
 		req.Header.Set("Content-Type", "application/json")
 		// A service body must never be rewindable, even on a stale connection.
 		req.GetBody = nil
+		client = &http.Client{
+			Transport:     guard.transport(c.http.Transport.(*http.Transport), req),
+			CheckRedirect: c.http.CheckRedirect,
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, ErrUnauthorized) {
+			return ErrUnauthorized
 		}
 		if errors.Is(err, thermostat.ErrUnavailable) {
 			return thermostat.ErrUnavailable
@@ -174,7 +205,7 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 		}
 		return ErrTransport
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized {
 		c.reject()
 	}
@@ -191,7 +222,7 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	switch {
-	case ctx.Err() != nil:
+	case err != nil && ctx.Err() != nil:
 		return ctx.Err()
 	case err != nil:
 		return ErrTransport
@@ -200,5 +231,5 @@ func (c *Client) request(ctx context.Context, method, path string, body io.Reade
 	case json.Unmarshal(data, dst) != nil:
 		return ErrResponse
 	}
-	return ctx.Err()
+	return nil
 }

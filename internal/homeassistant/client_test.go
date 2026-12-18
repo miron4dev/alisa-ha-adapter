@@ -118,7 +118,7 @@ func TestReadBindings(t *testing.T) {
 	if _, err := c.Read(t.Context(), backup); err != nil || count.Load() != 1 {
 		t.Fatalf("fallback read: %v, %d calls", err, count.Load())
 	}
-	if strings.Contains(fmt.Sprintf("%+v %#v", c, c), token) {
+	if strings.Contains(fmt.Sprintf("%+v %#v %s", c, c, c.LogValue().String()), token) {
 		t.Error("client exposes token")
 	}
 }
@@ -127,6 +127,7 @@ func TestInvalidConfig(t *testing.T) {
 	r := bindings(t)
 	for _, ha := range []config.HomeAssistant{
 		{URL: "https://ha.test"},
+		{URL: "https://ha.test", Token: "bad\r\ntoken"},
 		{URL: "http://ha.test", Token: token},
 		{URL: "https://user@ha.test", Token: token},
 		{URL: "https://ha.test/path", Token: token},

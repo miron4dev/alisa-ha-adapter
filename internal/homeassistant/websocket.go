@@ -49,8 +49,11 @@ func (t upgradeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 func (c *Client) dial(ctx context.Context) (*websocket.Conn, error) {
 	client := *c.http
 	client.Transport = upgradeTransport{client.Transport}
-	conn, resp, err := websocket.Dial(ctx, c.origin+"/api/websocket", &websocket.DialOptions{HTTPClient: &client})
+	conn, resp, err := websocket.Dial(ctx, c.origin+"/api/websocket", &websocket.DialOptions{HTTPClient: &client}) //nolint:bodyclose // Closed below on non-101 failure; owned by conn on success.
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		// Dial may spend the remaining setup budget reading the error
 		// body after HA has already rejected the credential.
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
@@ -129,11 +132,14 @@ func (c *Client) subscribe(ctx context.Context, conn *websocket.Conn, id int64) 
 			return nil, ErrResponse
 		}
 		if expected == "auth_required" {
-			if c.credential.Err() != nil {
+			if c.isRejected() {
 				return nil, ErrUnauthorized
 			}
 			auth := map[string]string{"type": "auth", "access_token": string(c.token)}
 			if wsjson.Write(ctx, conn, auth) != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, ErrTransport
 			}
 		}
@@ -141,6 +147,9 @@ func (c *Client) subscribe(ctx context.Context, conn *websocket.Conn, id int64) 
 	c.stream.authenticated.Store(true)
 	sub := map[string]any{"id": id, "type": "subscribe_entities", "entity_ids": ids}
 	if wsjson.Write(ctx, conn, sub) != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, ErrTransport
 	}
 	// Gate publication on both messages, even if the event arrives first.
