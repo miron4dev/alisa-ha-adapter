@@ -6,22 +6,37 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
-	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
 
+type stalledLog struct {
+	message string
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (w *stalledLog) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"msg":"`+w.message+`"`)) {
+		close(w.blocked)
+		<-w.release
+	}
+	return len(p), nil
+}
+
 func TestRun(t *testing.T) {
-	for _, scenario := range []string{"normal", "deadline", "listener_failure"} {
+	for _, scenario := range []string{"normal", "deadline", "listener_failure", "block_started", "block_stopping"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, c := newTestAdapter(t)
 			sim := simulator.New("fake", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +60,13 @@ func TestRun(t *testing.T) {
 			}
 			c.TLS.Certificate = ha.TLS.Certificates[0]
 			c.TLS.Certificate.Leaf = ha.Certificate()
-			a.public = yandex.NewServer(c, http.NotFoundHandler(), a.log)
+			var out io.Writer = io.Discard
+			message, stall := strings.CutPrefix(scenario, "block_")
+			w := &stalledLog{message, make(chan struct{}), make(chan struct{})}
+			if stall {
+				defer close(w.release)
+				out = w
+			}
 			public, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -65,7 +86,7 @@ func TestRun(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- a.run(ctx, public, private, time.Second) }()
+			go func() { done <- a.run(ctx, c, public, private, out, time.Second) }()
 			wait := func(ready bool) {
 				t.Helper()
 				var buf bytes.Buffer
@@ -85,11 +106,24 @@ func TestRun(t *testing.T) {
 				close(drop)
 				wait(false)
 				wait(true)
+				if a.status.Load() == nil {
+					t.Fatal("missing HA observation")
+				}
 				if err := a.public.ReloadCertificate(); err == nil {
 					t.Fatal("missing replacement accepted")
 				}
 				if h := a.health(); h.Ready || h.Fault != "tls_reload_failed" {
 					t.Fatal("TLS fault missing")
+				}
+				cancel()
+			case "block_started", "block_stopping":
+				if message == "stopping" {
+					cancel()
+				}
+				select {
+				case <-w.blocked:
+				case <-time.After(time.Second):
+					t.Fatal("log writer did not stall")
 				}
 				cancel()
 			case "deadline":
@@ -105,14 +139,14 @@ func TestRun(t *testing.T) {
 			}
 			select {
 			case err := <-done:
-				if (err == nil) != (scenario == "normal") {
+				if (err == nil) != (scenario == "normal" || stall) {
 					t.Fatalf("shutdown: %v", err)
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("shutdown exceeded deadline")
 			}
 			record, err := os.ReadFile(filepath.Join(c.InstallationDir, "installation.json"))
-			if err != nil || bytes.Contains(record, []byte(`"marker":"clean"`)) != (scenario == "normal") {
+			if err != nil || bytes.Contains(record, []byte(`"marker":"clean"`)) != (scenario == "normal" || stall) {
 				t.Fatal("wrong final marker")
 			}
 			if scenario == "normal" {

@@ -142,6 +142,8 @@ Run `go test -race ./internal/yandex` to exercise the [public request limits](do
 
 The public listener negotiates HTTP/1.1 over TLS. HTTP/2 stays disabled until the two-second header timeout covers its preface and header reads. A test-only server still exercises per-peer limits across concurrent HTTP/2 streams.
 
+Runtime JSON logs go to stdout through a queue of 128 records. If stdout stalls, the adapter drops new records once the queue fills. Shutdown allows at most 100 ms and one tenth of the remaining drain time for queued logs. A stalled output can leave records unwritten.
+
 Logs record an HMAC-SHA-256 fingerprint of each validated request ID. Each server generates a fresh key in memory, so fingerprints change after restart. Handlers receive the original ID for protocol responses.
 
 The server checks the configured certificate and key every minute while serving. A failed reload logs a diagnostic and leaves the previous pair active. Only `HEAD /v1.0` and `HEAD /v1.0/` return success. They remain available during HA outages. Public requests cannot reach operator controls, and unimplemented OAuth and device routes stay closed.

@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -65,7 +64,7 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		if args[0] == "serve" {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			if err := app.Serve(ctx, args[2], slog.New(slog.NewJSONHandler(stdout, nil))); err != nil {
+			if err := app.Serve(ctx, args[2], stdout); err != nil {
 				fmt.Fprintln(stderr, err)
 				return 1
 			}

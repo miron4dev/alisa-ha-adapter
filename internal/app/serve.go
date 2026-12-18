@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,7 +23,7 @@ var errStopped = errors.New("adapter stopped unexpectedly; keep offline and foll
 
 // Serve completes all local checks and durable startup before opening either
 // listener or contacting HA. Only the two public probes are enabled.
-func Serve(ctx context.Context, path string, logger *slog.Logger) error {
+func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	c, err := config.Load(path)
 	if err != nil {
 		return err
@@ -45,7 +46,7 @@ func Serve(ctx context.Context, path string, logger *slog.Logger) error {
 		return err
 	}
 	defer store.Close()
-	a := &adapter{reg: reg, ha: ha, store: store, public: yandex.NewServer(c, http.NotFoundHandler(), logger), log: logger}
+	a := &adapter{reg: reg, ha: ha, store: store}
 	if err := a.restore(c); err != nil {
 		return err
 	}
@@ -62,7 +63,7 @@ func Serve(ctx context.Context, path string, logger *slog.Logger) error {
 		private.Close()
 		return a.abandonStartup(errors.New("public HTTPS listener unavailable"))
 	}
-	return a.run(ctx, public, private, drainTimeout)
+	return a.run(ctx, c, public, private, stdout, drainTimeout)
 }
 
 func (a *adapter) abandonStartup(cause error) error {
@@ -71,7 +72,14 @@ func (a *adapter) abandonStartup(cause error) error {
 	return errors.Join(cause, a.store.Shutdown(ctx))
 }
 
-func (a *adapter) run(ctx context.Context, public, private net.Listener, timeout time.Duration) error {
+func (a *adapter) run(ctx context.Context, c *config.Config, public, private net.Listener, stdout io.Writer, timeout time.Duration) error {
+	logs := make(logQueue, 128)
+	logCtx, stopLogs := context.WithCancel(context.Background())
+	defer stopLogs()
+	logged := make(chan struct{})
+	go logs.run(logCtx, stdout, logged)
+	a.log = slog.New(slog.NewJSONHandler(logs, nil))
+	a.public = yandex.NewServer(c, http.NotFoundHandler(), a.log)
 	control := controlServer(a.health)
 	worker, stop := context.WithCancel(context.Background())
 	defer stop()
@@ -125,6 +133,8 @@ func (a *adapter) run(ctx context.Context, public, private net.Listener, timeout
 		_ = a.store.Shutdown(drain)
 		return failure
 	}
+	logs.flush(drain, logged)
+	stopLogs()
 	if err := a.store.Shutdown(drain); err != nil {
 		return errors.Join(errStopped, err)
 	}
