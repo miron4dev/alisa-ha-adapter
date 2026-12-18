@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const (
@@ -210,6 +211,9 @@ func TestCheckOutageAndRecovery(t *testing.T) {
 }
 
 func TestCheckDeadline(t *testing.T) {
+	origBudget := checkBudget
+	checkBudget = 200 * time.Millisecond
+	t.Cleanup(func() { checkBudget = origBudget })
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.RequestURI != configPath {
 			t.Error("unexpected request after budget exhausted")

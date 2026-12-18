@@ -65,7 +65,7 @@ func selectScenarios(names string, registered map[string]scenario) ([]string, er
 func dockerContext(t *testing.T) context.Context {
 	t.Helper()
 	if !*withDocker {
-		t.Skip("use make integration or make integration-check")
+		t.Skip("use make integration or make integration-selftest")
 	}
 	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	t.Cleanup(stop)

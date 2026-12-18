@@ -22,11 +22,14 @@ make fuzz FUZZTIME=5s
 # 3. Experimental mutation testing (pure logic packages)
 make mutate
 
-# 4. Container hardening and mount persistence check
-make container-check
+# 4. Docker image build, hardening, and compose.yaml mount check
+make image-check
 
 # 5. Isolated Docker Compose black-box scenarios
 make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls
+
+# 6. Integration harness self-test (requires ADAPTER_IMAGE_ID from image-check)
+make integration-selftest
 ```
 
 To run targeted package tests during iteration:
@@ -57,8 +60,20 @@ go test ./internal/device -run TestGoldenDiscovery -update
 5. **Architecture Decision Records (ADRs):** Significant changes to security boundaries, persistence semantics, transport guarantees, or protocol contracts require a new ADR in `docs/adr/` and matching updates to [docs/specification.md](docs/specification.md), [docs/architecture.md](docs/architecture.md), and [docs/runbook.md](docs/runbook.md).
 6. **Pin CI actions and tools:** GitHub Actions workflows must pin actions by full commit SHA and keep minimal `permissions`.
 
+## Testing Levels
+
+PR descriptions reference these automated and manual verification levels:
+
+| Level | Scope | Commands / CI Gate |
+| --- | --- | --- |
+| **L0** | Static analysis, toolchain pin, module integrity, vulnerabilities, secret & code scanning | `make check` (static stages), `Gitleaks`, `CodeQL` — enforced by branch rulesets |
+| **L1** | Unit tests with `-race`, per-package coverage floors (`80%`–`90%`), parser fuzzing, mutation tests | `go test -race`, `scripts/check-coverage.sh`, `make fuzz`, `make mutate` |
+| **L2** | Component tests over real TLS/HTTP/WebSocket against `tests/simulator` | `go test -race ./internal/homeassistant ./internal/app ./cmd/alisa-ha-adapter` |
+| **L3** | Isolated Docker Compose black-box scenarios against the immutable Linux `amd64` image (`B01`–`B33`) | `make image-check`, `make integration`, `make integration-selftest` |
+| **L4** | Live household acceptance against the real private Yandex skill and HA instance (manual) | [docs/acceptance.md](docs/acceptance.md#household-acceptance) |
+
 ## Pull Request Expectations
 
 - Keep PRs focused and logically scoped (use stacked PRs for multi-part refactors).
-- Complete the checklist in `.github/pull_request_template.md`.
-- Ensure all CI checks (`Go`, `Container`, `Secret Scan`, `CodeQL`) pass on the head commit.
+- Follow `.github/pull_request_template.md`: explain observable behavior changes, map each claim to its automated test level (`L1`–`L3`), and state gaps explicitly.
+- Do not use PR checkboxes to substitute for automated CI gates; branch rulesets enforce `Go checks`, `Container checks`, `Gitleaks`, and `CodeQL` on the head commit.

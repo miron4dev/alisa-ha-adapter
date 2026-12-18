@@ -86,7 +86,7 @@ func (s *Server) ReloadCertificate() error {
 	}
 	prev := s.current.Swap(&pair)
 	wasFailed := s.reloadFailed.Swap(false)
-	changed := prev == nil || prev.Leaf == nil || pair.Leaf == nil || !bytes.Equal(prev.Leaf.Raw, pair.Leaf.Raw)
+	changed := prev == nil || prev.Leaf == nil || !bytes.Equal(prev.Leaf.Raw, pair.Leaf.Raw)
 	if changed || wasFailed {
 		s.log.Info("tls_reloaded", "not_after", pair.Leaf.NotAfter.UTC().Format(time.RFC3339))
 	}

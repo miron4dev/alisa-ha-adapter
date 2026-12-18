@@ -3,6 +3,7 @@ services:
     image: "sha256:${ADAPTER_IMAGE_ID:?Set ADAPTER_IMAGE_ID to the local image ID without the sha256 prefix}"
     platform: linux/amd64
     pull_policy: never
+    command: [serve, --config, /etc/alisa-ha-adapter/adapter.yaml]
     user: "10001:10001"
     read_only: true
     cap_drop: [ALL]

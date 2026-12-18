@@ -145,8 +145,8 @@ func TestStreamLossDuringDispatch(t *testing.T) {
 		t.Fatal("expected current thermostat")
 	}
 
-	// Hold the same read lock as a blocked first HTTP write. A pending
-	// exclusive lock confirms the reader has detected the disconnect.
+	// Hold the same read lock as the pre-wire check inside serviceConn.Write.
+	// A pending exclusive lock confirms the reader has detected the disconnect.
 	lock := &c.stream.dispatch
 	lock.RLock()
 	server.Reset(nil)

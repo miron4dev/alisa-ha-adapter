@@ -97,13 +97,16 @@ func TestThermostatCriticalPairsBothOrders(t *testing.T) {
 		h := startHarness(t, harnessOpts{})
 		h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse(`[]`))
 		h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(
-			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19}),
+			simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 19, "max_temp": 22.5}),
 		))
-		go func() {
-			time.Sleep(80 * time.Millisecond)
-			h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
-		}()
-		expectOutcome(t, h.act(heaterID, absReq("20.5")), homeassistant.OutcomeDone, "")
+		done := make(chan homeassistant.ActionResult, 1)
+		go func() { done <- h.act(heaterID, absReq("20.5")) }()
+		h.waitFor(time.Second, "confirming GET processed", func() bool {
+			approval, ok := h.client.ThermostatApproval(heaterID)
+			return ok && approval.Range.Max == "22.5"
+		})
+		h.live.Push(simulator.CompactChangeFrame(heaterEntity, map[string]any{"a": map[string]any{"temperature": 20.5}}))
+		expectOutcome(t, <-done, homeassistant.OutcomeDone, "")
 	})
 
 	// Pair 3: (narrow, widen) across REST and WS in both orders (L06).

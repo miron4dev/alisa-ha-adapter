@@ -25,9 +25,9 @@ Before starting the OAuth, public device handler, and callback milestone, a full
 - Valid lifecycle markers are `"clean"` and `"revoking"`.
 - `Open` acquires exclusive `flock` on both `0700` directories, verifies the full pair on disk (`marker == "clean"`, exact `installation_id`, `revision`, `sha256`, permissions, and schema), and caches the verified `Snapshot` in memory without mutating disk.
 - Ordinary crashes (`SIGKILL`, VM power cut) between atomic commits leave a valid `"clean"` pair and restart cleanly without losing the household link or narrowed thermostat approvals.
-- `Revoke` uses a two-phase protocol:
-  1. **Phase 1:** Atomically write and `fsync` `marker: "revoking"` to `installation.json` before modifying state.
-  2. **Phase 2:** Clear `Grant`, `Requests`, and `Notifications`, advance `Revision`, and atomically write and `fsync` `state.json` followed by `installation.json` (`marker: "clean"`).
+- `Revoke` and grant-invalidating `Update` calls (unlink or link generation/binding replacement) share the same two-phase protocol:
+  1. **Phase 1:** After validating the target snapshot and marshaled payload, atomically write and `fsync` `marker: "revoking"` to `installation.json` before modifying `state.json`.
+  2. **Phase 2:** Clear `Grant` (or install the fresh replacement generation), `Requests`, and `Notifications`, advance `Revision`, and atomically write and `fsync` `state.json` followed by `installation.json` (`marker: "clean"`).
 - Any crash, cancellation, or I/O failure during Phase 2—or any torn commit, leftover `.tmp` file, or state-only backup rollback—leaves an invalid/revoking pair that fails closed with `ErrInvalid` on every subsequent start until offline `recover` runs.
 - `Store.Read`, `Update`, `PendingNotifications`, and `Revoke` take an explicit `context.Context` (removing `ctx` from `Store`), check directory protection, `installation.json` bytes (<=1 KiB), and `state.json` inode/mode/size/mtime in microseconds, and return deep-cloned snapshots from the in-memory cache.
 - Strict decoding uses `encoding/json/v2` with `RejectUnknownMembers(true)` and deterministic marshaling instead of byte-equality `canonical()`, paired with zero-buffer `jsonv2.MarshalWrite` section sizing.

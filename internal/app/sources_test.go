@@ -130,3 +130,35 @@ func TestSourcesThermostat(t *testing.T) {
 		t.Fatalf("unavailable empty attrs: %+v", got)
 	}
 }
+
+func TestSourcesConcurrentWithPersistLimits(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	snap := &climate.Snapshot{TemperatureUnit: "°C", Entities: map[string]climate.Entity{
+		"climate.test": {State: "heat", Attributes: map[string]json.RawMessage{
+			"supported_features": json.RawMessage(`1`),
+			"hvac_modes":         json.RawMessage(`["heat","off"]`),
+			"min_temp":           json.RawMessage(`5`),
+			"max_temp":           json.RawMessage(`25`),
+			"target_temp_step":   json.RawMessage(`0.5`),
+			"temperature":        json.RawMessage(`21`),
+		}},
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			a.savedMu.Lock()
+			a.saved = map[string]thermostat.Approval{
+				"heat": {
+					Limits: device.Limits{Min: "16", Max: "24"},
+					Range:  device.Range{Min: "16", Max: "23", Precision: "0.5"},
+				},
+			}
+			a.savedMu.Unlock()
+		}
+	}()
+	for range 50 {
+		_ = a.sources(snap)
+	}
+	<-done
+}

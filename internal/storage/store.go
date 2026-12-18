@@ -88,7 +88,7 @@ func Init(c *config.Config) error {
 	if !s.state.empty() || !s.installation.empty() {
 		return errors.New("init requires two empty storage directories")
 	}
-	if err := s.commit(fresh(), true); err != nil {
+	if err := s.commit(context.Background(), fresh(), true, false); err != nil {
 		return err
 	}
 	return s.verifyDisk()
@@ -159,7 +159,8 @@ func (s *Store) Update(ctx context.Context, change func(*Data) error) error {
 		return err
 	}
 	next := v.Data.Grant
-	if old != nil && (next == nil || next.Binding != old.Binding || next.Generation != old.Generation) {
+	revoking := old != nil && (next == nil || next.Binding != old.Binding || next.Generation != old.Generation)
+	if revoking {
 		if next != nil && (next.Generation == old.Generation || next.reusesCredential(old)) {
 			return ErrData
 		}
@@ -172,7 +173,7 @@ func (s *Store) Update(ctx context.Context, change func(*Data) error) error {
 		}
 	}
 	v.Revision++
-	return s.commit(v, false)
+	return s.commit(ctx, v, false, revoking)
 }
 
 // PendingNotifications checks the active link and compiled mappings before
@@ -217,7 +218,7 @@ func (s *Store) PendingNotifications(ctx context.Context, binding, generation Di
 			return nil, err
 		}
 		v.Revision++
-		if err := s.commit(v, false); err != nil {
+		if err := s.commit(ctx, v, false, false); err != nil {
 			return nil, err
 		}
 	}
@@ -298,7 +299,7 @@ func (s *Store) checkLive() (Snapshot, error) {
 	return cloneSnapshot(s.cached), nil
 }
 
-func (s *Store) commit(v Snapshot, initial bool) error {
+func (s *Store) commit(ctx context.Context, v Snapshot, initial, revokeFirst bool) error {
 	if err := s.failure(); err != nil {
 		return err
 	}
@@ -319,6 +320,17 @@ func (s *Store) commit(v Snapshot, initial bool) error {
 	raw, err := marshalJSON(next)
 	if err != nil || len(raw) > maxRecordBytes {
 		return s.fail(errCommit)
+	}
+	if revokeFirst {
+		// Phase 1: durably mark "revoking" before mutating state so any crash,
+		// cancellation, or flush error during grant invalidation or replacement
+		// fails closed until offline recovery.
+		if err := s.mark(markerRevoking); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return s.fail(errCommit)
+		}
 	}
 	if err = s.replace(s.state, data, initial); err != nil {
 		return s.fail(err)

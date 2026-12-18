@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"os"
 
@@ -30,7 +31,7 @@ func (s *Store) reset() error {
 			return err
 		}
 	}
-	if err := s.commit(fresh(), false); err != nil {
+	if err := s.commit(context.Background(), fresh(), false, false); err != nil {
 		return err
 	}
 	return s.verifyDisk()

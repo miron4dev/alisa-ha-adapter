@@ -65,7 +65,7 @@ func (a *adapter) sources(s *climate.Snapshot) []source {
 				// Evaluate runtime availability and approved range first so an
 				// unavailable entity with empty attributes reports "unavailable"
 				// instead of "incompatible_metadata".
-				_, err := thermostat.Evaluate(limits, a.saved[d.ID()], view)
+				_, err := thermostat.Evaluate(limits, a.savedApproval(d.ID()), view)
 				if err == nil {
 					switch e.State {
 					case "off":

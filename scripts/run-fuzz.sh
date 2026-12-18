@@ -5,7 +5,8 @@ fuzztime="${FUZZTIME:-10s}"
 found=0
 
 for pkg in $(go list ./cmd/... ./internal/...); do
-    targets=$(go test -list '^Fuzz' "$pkg" | awk '/^Fuzz/ {print $1}')
+    list=$(go test -list '^Fuzz' "$pkg")
+    targets=$(printf '%s\n' "$list" | awk '/^Fuzz/ {print $1}')
     for target in $targets; do
         found=1
         echo "Fuzzing $pkg::$target for $fuzztime"

@@ -28,16 +28,20 @@ flowchart TD
     CMD["cmd/alisa-ha-adapter (CLI)"] --> APP["internal/app (Runtime & /healthz)"]
     CMD --> CFG["internal/config (YAML, Secrets, TLS)"]
     CMD --> DEV["internal/device (Registry & Discovery)"]
+    CMD --> CLIM["internal/device/climate (Pure Sensor Mapper)"]
+    CMD --> THERM["internal/device/thermostat (Pure Decimal Grid Planner)"]
     CMD --> HA["internal/homeassistant (REST, WS, Thermostat Engine)"]
     CMD --> STO["internal/storage (Paired Store & Revoking Marker)"]
     APP --> CFG
     APP --> DEV
+    APP --> CLIM
+    APP --> THERM
     APP --> HA
     APP --> STO
     APP --> YDX["internal/yandex (Public HTTPS & Limits)"]
     DEV --> CFG
-    CLIM["internal/device/climate (Pure Sensor Mapper)"] --> DEV
-    THERM["internal/device/thermostat (Pure Decimal Grid Planner)"] --> DEV
+    CLIM --> DEV
+    THERM --> DEV
     HA --> CFG
     HA --> DEV
     HA --> CLIM
@@ -56,7 +60,7 @@ flowchart TD
 | `internal/device/climate` | Pure room climate sensor mapper & change tracker | Independent per-property priority fallback; exact pre/post-rounding bounds; allows `climate.*` `unknown` HVAC mode when measured attributes are numeric |
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner & monotonic limits | Intersects household + HA + persisted bounds; narrows immediately, never widens automatically; 64-byte numeric input cap |
 | `internal/homeassistant` | Scoped HA REST + `/api/websocket` stream + thermostat confirmation | `DisableKeepAlives: true` on REST (ADR-0003); pre-wire `serviceConn.Write` check after TLS handshake with `dispatch.RLock()` released before socket I/O; forward-compatible compact WS patches; permanent credential suspension on `401`/`auth_invalid` |
-| `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker (ADR-0003); in-memory verified snapshot cache; strict `encoding/json/v2` decoding + zero-buffer section sizing; explicit `ctx` on all methods |
+| `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker across revocation, unlink, and grant replacement (ADR-0003); in-memory verified snapshot cache; strict `encoding/json/v2` decoding + zero-buffer section sizing; explicit `ctx` on all methods |
 | `internal/yandex` | Public HTTPS/1.1 transport, request bounds, and TLS reloader | HTTP/1.1 over TLS 1.2+; 64 KiB body + strict `json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` rate/concurrency buckets; sanitized panic recovery (`public_panic`); HMAC-SHA-256 request IDs; 1-min TLS poll with retry |
 | `internal/app` | Composition root, HA monitor, private control socket, graceful drain | `os.Root`-anchored Unix socket (`control.sock`, `0600`); non-blocking 128-entry JSON log queue; 25s coordinated shutdown drain; mutex-protected approval persistence |
 
@@ -194,7 +198,7 @@ To handle all interleavings cleanly without a growing ledger and without trustin
 
 ## 3. Complete Thermostat Fields Reference
 
-### 3.1 Operator Configuration Fields (`config.yaml`)
+### 3.1 Operator Configuration Fields (`adapter.yaml`)
 
 Declared by the operator under `devices[]` in the strict YAML configuration file:
 
@@ -205,9 +209,9 @@ Declared by the operator under `devices[]` in the strict YAML configuration file
 | `name` | string | Yes | Display name shown in Yandex Smart Home (operator text; changing it does not widen saved limits). |
 | `room` | string | Yes | Room name shown in Yandex Smart Home (operator text; changing it does not widen saved limits). |
 | `entity` | string | Yes | Single HA `climate.*` entity ID. Only one thermostat device may write to a given HA entity. |
-| `min` | decimal string | Yes | Household-approved minimum target temperature in °C. Must be strictly less than `max`. |
-| `max` | decimal string | Yes | Household-approved maximum target temperature in °C. Changing `min`, `max`, or `step` in config is the operator's explicit approval of a new range. |
-| `step` | decimal string | No | Optional device-verified temperature step in °C. Used when HA omits `target_temp_step`, or to coarsen HA's step by a positive whole multiple. |
+| `min` | YAML number | Yes | Unquoted finite decimal minimum target temperature in °C (quoted strings are rejected). Must be strictly less than `max`. |
+| `max` | YAML number | Yes | Unquoted finite decimal maximum target temperature in °C (quoted strings are rejected). Changing `min`, `max`, or `step` in config is the operator's explicit approval of a new range. |
+| `step` | YAML number | No | Optional unquoted finite decimal device-verified temperature step in °C (quoted strings are rejected). Used when HA omits `target_temp_step`, or to coarsen HA's step by a positive whole multiple. |
 
 ---
 

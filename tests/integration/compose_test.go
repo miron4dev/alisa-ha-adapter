@@ -68,7 +68,14 @@ var errInvalidImage = errors.New("invalid adapter image")
 func imageID(ctx context.Context) (string, error) {
 	id, supplied := os.LookupEnv("ADAPTER_IMAGE_ID")
 	if !supplied {
-		out, err := docker(ctx, 8*time.Minute, nil, nil, "build", "--platform", "linux/amd64", "--load", "--quiet", "../..")
+		buildArgs := []string{"build", "--platform", "linux/amd64"}
+		if rev, err := exec.CommandContext(ctx, "git", "rev-parse", "--short=12", "HEAD").Output(); err == nil {
+			if commit := strings.TrimSpace(string(rev)); commit != "" {
+				buildArgs = append(buildArgs, "--build-arg", "COMMIT="+commit)
+			}
+		}
+		buildArgs = append(buildArgs, "--load", "--quiet", "../..")
+		out, err := docker(ctx, 8*time.Minute, nil, nil, buildArgs...)
 		if err != nil {
 			return "", err
 		}

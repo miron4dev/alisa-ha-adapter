@@ -34,7 +34,7 @@ Always verify changes against the authoritative specs and ADRs before editing:
 | **Security & Trust Boundaries** | Closed entity/service allowlist; zero HTTP redirects (`http.ErrUseLastResponse`); separate HA CA pool vs public system roots; distinct credentials; zero secret/token/PII leaks in errors, logs, or health JSON; no test-only bypass routes | [docs/specification.md](docs/specification.md), [ADR-0001](docs/adr/0001-terminate-tls-in-adapter.md) |
 | **Thermostat Safety** | Exact decimal grid arithmetic; monotonic limit narrowing across restarts (never widened automatically); at most one `POST` per action (no blind retries); bounded `G0`/`G` readback within shared 1.5s budget; lock order `execLock -> stream.dispatch -> ts.mu` | [ADR-0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [docs/architecture.md](docs/architecture.md) |
 | **HA Transport** | `DisableKeepAlives: true` on HA REST calls (prevents stdlog idle leaks and silent confirming-GET retries on reset); recheck `(subGen, controlRev, preWire)` and mark `handedOff` inside `serviceConn.Write` after TLS negotiation while releasing `stream.dispatch.RLock()` before socket I/O; ignore unknown compact WS metadata keys | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md) |
-| **Storage Integrity** | Paired `state.json` + `installation.json` in separate `0700` dirs (`flock`); ordinary idle crashes restart cleanly from `"clean"`; interrupted revocations (`"revoking"`), torn commits, leftover `.tmp` files, and state-only rollbacks fail closed (`ErrInvalid`) until offline `recover` | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [docs/specification.md](docs/specification.md#installation-record-and-startup) |
+| **Storage Integrity** | Paired `state.json` + `installation.json` in separate `0700` dirs (`flock`); ordinary idle crashes restart cleanly from `"clean"`; interrupted revocations, unlinks, or grant replacements (`"revoking"`), torn commits, leftover `.tmp` files, and state-only rollbacks fail closed (`ErrInvalid`) until offline `recover` | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [docs/specification.md](docs/specification.md#installation-record-and-startup) |
 | **Public HTTP** | HTTP/1.1 over TLS 1.2+; 64 KiB max body; strict `encoding/json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` per-peer limits; sanitized panic recovery; HMAC-hashed `X-Request-Id` in logs | [docs/specification.md](docs/specification.md#resource-limits) |
 
 ## 4. Verification Commands
@@ -47,9 +47,9 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 | `make lint` | Run `golangci-lint` v2 (`.golangci.yml`) across `./...` |
 | `make fuzz FUZZTIME=5s` | Run all 5 fuzz targets (`config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
 | `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
-| `make container-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
+| `make image-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
 | `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls` | Run all 7 currently implemented isolated Docker Compose black-box scenarios |
-| `make integration-check` | Verify integration harness negative controls and cleanup (requires `ADAPTER_IMAGE_ID`) |
+| `make integration-selftest` | Self-test integration harness negative controls, redaction, and cleanup (requires `ADAPTER_IMAGE_ID`) |
 | `go test ./internal/device -run TestGoldenDiscovery -update` | Regenerate discovery golden fixtures after intentional schema changes |
 | `make clean` | Remove build artifacts (`bin/`, `coverage.out`, legacy binary) |
 
@@ -66,6 +66,6 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 
 - [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
 - [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.
-- [ ] If touching container, storage, TLS, or runtime startup: `make container-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls`, and `make integration-check` pass.
+- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls`, and `make integration-selftest` pass.
 - [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
 - [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.

@@ -11,7 +11,7 @@ STATICCHECK_VERSION   := v0.8.2
 GOVULNCHECK_VERSION   := v1.11.0
 GREMLINS_VERSION      := v0.9.2
 
-.PHONY: build check clean toolchain modules fmt-check vet lint staticcheck govulncheck test fuzz mutate container-check integration integration-check
+.PHONY: build check clean toolchain modules fmt-check vet lint staticcheck govulncheck test fuzz mutate image-check integration integration-selftest
 
 build: toolchain
 	@mkdir -p bin
@@ -63,11 +63,14 @@ fuzz: toolchain
 mutate: toolchain
 	go run github.com/go-gremlins/gremlins/cmd/gremlins@$(GREMLINS_VERSION) unleash --test-selection --output-statuses=l $(MUTATE_FLAGS) ./internal/device/... ./internal/config ./internal/yandex
 
-container-check:
+# Build the Linux amd64 image and verify .dockerignore, version, hardening, and compose.yaml mounts.
+image-check:
 	sh scripts/check-container.sh
 
+# Run isolated Docker Compose black-box adapter scenarios against the production image.
 integration: toolchain
 	go test -count=1 -timeout=15m -v -run '^TestIntegration$$' ./tests/integration -args -docker
 
-integration-check: toolchain
+# Self-test the integration harness itself (negative controls, redaction, and cleanup; requires ADAPTER_IMAGE_ID).
+integration-selftest: toolchain
 	go test -count=1 -timeout=15m -v -skip '^TestIntegration$$' ./tests/integration -args -docker
