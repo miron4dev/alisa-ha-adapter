@@ -63,3 +63,43 @@ func pairing(ctx context.Context, p *project) error {
 	}
 	return nil
 }
+
+// Keep synthetic credentials inside a disposable runner-only volume across
+// clean adapter recreation. The host sees only the private pairing PIN.
+func tokens(ctx context.Context, p *project) error {
+	if err := p.init(ctx); err != nil {
+		return err
+	}
+	if err := p.startReady(ctx); err != nil {
+		return err
+	}
+	for _, step := range []string{"form", "basic"} {
+		p.stage = "tokens-" + step
+		pin, err := docker(ctx, 5*time.Second, nil, nil, "exec", "-t", p.id, binaryPath, "link")
+		pin = strings.ReplaceAll(pin, "\r\n", "\n")
+		if err != nil || !regexp.MustCompile(`^[0-9]{8}\n$`).MatchString(pin) {
+			return errMismatch
+		}
+		if _, err := p.compose(ctx, 30*time.Second, []byte(pin), "run", "--rm", "-T", "--no-deps", "runner", p.stage); err != nil {
+			return err
+		}
+		p.linked = true
+		if err := p.ready(ctx); err != nil {
+			return err
+		}
+	}
+	if err := p.finish(ctx, false); err != nil {
+		return err
+	}
+	if err := p.startReady(ctx); err != nil {
+		return err
+	}
+	if err := p.runner(ctx, "tokens-restart"); err != nil {
+		return err
+	}
+	p.linked = false
+	if err := p.ready(ctx); err != nil {
+		return err
+	}
+	return p.finish(ctx, false)
+}

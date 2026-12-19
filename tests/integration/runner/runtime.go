@@ -129,6 +129,8 @@ func (m mock) runtime(action string) error {
 			return err
 		}
 		return program()
+	case "tokens":
+		return tokenScenario(name)
 	case "pairing":
 		return pairing(name)
 	case "public":
@@ -163,7 +165,14 @@ func publicProbe(name string) error {
 				return err
 			}
 			_ = resp.Body.Close()
-			if resp.StatusCode != 404 || resp.Header.Get("Location") != "" {
+			want := 404
+			if strings.HasPrefix(path, "/v1.0/user/") {
+				want = 401
+				if resp.Header.Get("WWW-Authenticate") != "Bearer" {
+					return errAssertion
+				}
+			}
+			if resp.StatusCode != want || resp.Header.Get("Location") != "" {
 				return errAssertion
 			}
 		}

@@ -54,7 +54,7 @@ jobs:
       - name: Run Docker Compose black-box scenarios
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}
-        run: make integration SCENARIOS=smoke,simulator,bootstrap,subscription,recovery,tls,storage,pairing
+        run: make integration SCENARIOS=smoke,simulator,bootstrap,subscription,recovery,tls,storage,pairing,tokens
       - name: Run integration harness self-test
         env:
           ADAPTER_IMAGE_ID: ${{ steps.container.outputs.image }}

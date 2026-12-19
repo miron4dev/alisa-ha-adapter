@@ -56,6 +56,7 @@ func browserRequest(client *http.Client, query, body string, headers ...string) 
 		if err != nil || len(raw) != 32 {
 			return 0, ""
 		}
+		return 303, q.Get("code")
 	} else if len(h.Values("Location")) != 0 {
 		return 0, ""
 	}
