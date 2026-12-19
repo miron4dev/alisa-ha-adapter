@@ -1,4 +1,4 @@
-// Package oauth manages the adapter's transient browser authorization flow.
+// Package oauth manages browser authorization and durable household credentials.
 package oauth
 
 import (

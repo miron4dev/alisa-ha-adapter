@@ -357,3 +357,19 @@ func TestLogFingerprints(t *testing.T) {
 		seen[key] = true
 	}
 }
+
+func TestTokenRejectionJSON(t *testing.T) {
+	h := rejectHandler(t)
+	for i := range 21 {
+		r := request("POST", "/oauth/token?code=synthetic", "code=synthetic")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		status, body := 400, `{"error":"invalid_request"}`
+		if i == 20 {
+			status, body = 429, `{"error":"temporarily_unavailable"}`
+		}
+		if w.Code != status || w.Body.String() != body || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Pragma") != "no-cache" {
+			t.Fatal("unprotected token rejection")
+		}
+	}
+}

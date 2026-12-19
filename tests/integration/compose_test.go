@@ -102,6 +102,7 @@ type project struct {
 	stage    string
 	id       string
 	recovery time.Duration
+	linked   bool
 }
 
 func newProject(digest string) *project {

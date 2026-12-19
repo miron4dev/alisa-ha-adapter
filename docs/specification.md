@@ -268,6 +268,8 @@ Follow [Yandex's authorization server contract](https://yandex.ru/dev/dialogs/sm
 5. Return JSON with `access_token`, `token_type: Bearer`, integer `expires_in: 86400` and `refresh_token`. Refresh tokens expire 180 days after issue. Generate opaque codes and tokens from 32 random bytes, base64url encoded, except for the human code. Store only SHA-256 digests of high-entropy credentials and compare in constant time. Use no-store responses. Respect Yandex's 2,048-character token and 5,000-character response limits. Use standard OAuth errors including `invalid_client`, `invalid_grant` and `unsupported_grant_type`.
 6. On unlink or grant expiry, apply the revocation procedure below. Access token expiry alone still permits a valid refresh grant to be used.
 
+Token responses include `Cache-Control: no-store` and `Pragma: no-cache`. Return HTTP 400 with a JSON OAuth error for invalid form requests. Failed HTTP Basic authentication returns 401 with a Basic challenge. A failed storage commit releases no credentials. See [ADR-0005](adr/0005-oauth-token-families.md).
+
 ### OAuth replay retention
 
 One link generation forms one token family. Following the [refresh rotation model in RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2), keep the relationship between spent tokens and the active grant. The storage limit below is a project decision.

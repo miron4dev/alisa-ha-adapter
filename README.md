@@ -4,7 +4,7 @@
 
 The first release focuses on writable **thermostats** and read-only **room climate sensors** (`temperature`, `humidity`, `co2_level`), regardless of vendor (for example, tado X and SwitchBot).
 
-> **Project status:** Local configuration validation, strict paired storage (`init`/`recover`), live Home Assistant metadata checks (`check`), WebSocket state streaming, thermostat write confirmation, public HTTPS probes, browser authorization, and private `/healthz` monitoring are implemented and tested end-to-end in isolated Docker containers. OAuth token exchange, public `/v1.0/user/*` device handlers, and Yandex Dialogs callbacks are scheduled for the next milestone.
+> **Project status:** Local configuration validation, strict paired storage (`init`/`recover`), live Home Assistant metadata checks (`check`), WebSocket state streaming, thermostat write confirmation, public HTTPS probes, browser authorization, OAuth token exchange and refresh rotation, and private `/healthz` monitoring are implemented and tested end-to-end in isolated Docker containers. Bearer authentication protects the user routes. Device handlers, unlink, private revocation and Yandex Dialogs callbacks are scheduled for the next milestone.
 
 ## Quick Start
 
@@ -40,7 +40,7 @@ All required checks run on pull requests and pushes to `main` ([CI](.github/work
 | `make fuzz FUZZTIME=5s` | Bounded fuzzing across `config`, `thermostat`, `homeassistant`, `storage`, and `yandex` |
 | `make mutate` | Mutation testing (`gremlins`) on pure domain, config, and public HTTP logic |
 | `make image-check` | Linux `amd64` Docker image build, non-root/read-only hardening check, and mount persistence check |
-| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing` | Isolated Docker Compose black-box scenarios against the immutable production image |
+| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens` | Isolated Docker Compose black-box scenarios against the immutable production image |
 | `make integration-selftest` | Integration harness self-test (negative controls, redaction, and cleanup; requires `ADAPTER_IMAGE_ID`) |
 
 **Release gate:** Plain `make integration` enforces all [33 acceptance families](docs/acceptance.md#black-box-scenarios) (`B01`–`B33`) and fails until every family is implemented and registered.
@@ -53,7 +53,7 @@ All required checks run on pull requests and pushes to `main` ([CI](.github/work
 | [docs/runbook.md](docs/runbook.md) | Operators | Host directory permissions, provisioning, `/healthz` fault table, TLS rotation, backups, offline `recover` |
 | [docs/specification.md](docs/specification.md) | Engineers & reviewers | Authoritative v1 protocol, security, resource-limit, and persistence specification |
 | [docs/acceptance.md](docs/acceptance.md) | QA & engineers | 33 black-box acceptance scenarios (`B01`–`B33`), CI gates, and live household checklist |
-| [docs/adr/](docs/adr/) | Engineers | Architecture Decision Records ([0001](docs/adr/0001-terminate-tls-in-adapter.md), [0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [0004](docs/adr/0004-private-pairing.md)) |
+| [docs/adr/](docs/adr/) | Engineers | Architecture Decision Records ([0001](docs/adr/0001-terminate-tls-in-adapter.md), [0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [0004](docs/adr/0004-private-pairing.md), [0005](docs/adr/0005-oauth-token-families.md)) |
 | [AGENTS.md](AGENTS.md) | Coding agents & engineers | Fast codebase map, non-negotiable invariants, commands, conventions, pre-PR checklist |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contributors | Local environment, testing pyramid, golden fixtures, PR standards |
 | [SECURITY.md](SECURITY.md) | Security & operators | Threat model, vulnerability reporting, credential incident response |

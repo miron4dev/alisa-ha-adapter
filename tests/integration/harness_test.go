@@ -166,7 +166,7 @@ func TestHarness(t *testing.T) {
 }
 
 func TestBootstrapRegistration(t *testing.T) {
-	if _, err := selectScenarios("bootstrap,subscription,recovery,tls,storage,pairing", scenarios); err != nil {
+	if _, err := selectScenarios("bootstrap,subscription,recovery,tls,storage,pairing,tokens", scenarios); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -89,7 +89,7 @@ func rotation(ctx context.Context, p *project) error {
 	if err != nil {
 		return err
 	}
-	if !regexp.MustCompile(`"route":"/v1.0/user/devices","request_id":"hmac-sha256:[0-9a-f]{64}","status":404`).MatchString(logs) {
+	if !regexp.MustCompile(`"route":"/v1.0/user/devices","request_id":"hmac-sha256:[0-9a-f]{64}","status":401`).MatchString(logs) {
 		return errMismatch
 	}
 	return p.runner(ctx, "end-adapter")

@@ -130,7 +130,7 @@ func (p *project) await(ctx context.Context, stage string, within time.Duration,
 		}
 		var h health
 		if out != "" {
-			if json.Unmarshal([]byte(out), &h) != nil || !h.Live || h.Ready != (err == nil) || h.Linked || h.Backlog != 0 || h.Notify != "unknown" || h.Expiry.IsZero() ||
+			if json.Unmarshal([]byte(out), &h) != nil || !h.Live || h.Ready != (err == nil) || h.Linked != p.linked || h.Backlog != 0 || h.Notify != "unknown" || h.Expiry.IsZero() ||
 				h.Ready != (h.Connected && h.Snapshot && h.Fault == "") || !h.Snapshot && len(h.Sources) != 0 ||
 				h.Ready && (h.LastSuccess == nil || h.Credential != "accepted" || len(h.Sources) == 0) {
 				return errMismatch

@@ -38,7 +38,9 @@ flowchart TD
     APP --> THERM
     APP --> HA
     APP --> STO
-    APP --> OAUTH["internal/oauth (Browser Authorization)"]
+    APP --> OAUTH["internal/oauth (Pairing and token families)"]
+    OAUTH --> STO
+    OAUTH --> CFG
     APP --> YDX["internal/yandex (Public HTTPS & Limits)"]
     OAUTH --> PEER["internal/peeraddr (Peer prefixes)"]
     YDX --> PEER
@@ -65,15 +67,21 @@ flowchart TD
 | `internal/homeassistant` | Scoped HA REST + `/api/websocket` stream + thermostat confirmation | `DisableKeepAlives: true` on REST (ADR-0003); pre-wire `serviceConn.Write` check after TLS handshake with `dispatch.RLock()` released before socket I/O; forward-compatible compact WS patches; permanent credential suspension on `401`/`auth_invalid` |
 | `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker across revocation, unlink, and grant replacement (ADR-0003); in-memory verified snapshot cache; strict `encoding/json/v2` decoding + zero-buffer section sizing; explicit `ctx` on all methods |
 | `internal/peeraddr` | Shared per-peer limits | Derives the IPv4 `/32` or IPv6 `/64` from the socket address for connections, requests and browser transactions. |
-| `internal/oauth` | [Private pairing and browser authorization](adr/0004-private-pairing.md) | One process-local window with up to two transactions per peer and eight overall, or one pending code digest. A mutex serializes replacement, approval, expiry, consumption and shutdown. |
+| `internal/oauth` | [Browser authorization](adr/0004-private-pairing.md) and [token families](adr/0005-oauth-token-families.md) | One process-local window with up to two transactions per peer and eight overall, or one pending code digest. A mutex serializes replacement, approval, expiry, consumption and shutdown. |
 | `internal/yandex` | Public HTTPS/1.1 transport, request bounds, and TLS reloader | HTTP/1.1 over TLS 1.2+; 64 KiB body + strict `json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` rate/concurrency buckets; sanitized panic recovery (`public_panic`); HMAC-SHA-256 request IDs; 1-min TLS poll with retry |
 | `internal/app` | Composition root, HA monitor, private control socket, graceful drain | `os.Root`-anchored Unix socket (`control.sock`, `0600`); non-blocking 128-entry JSON log queue; 25s coordinated shutdown drain; mutex-protected approval persistence |
 
 ### Browser authorization
 
-The CLI verifies that stdout is a terminal before it opens a pairing window through `POST /link` on the owner-only Unix socket. The public listener exposes only the probes and `GET` and `POST /oauth/authorize` at this milestone. Its existing limits and browser headers apply before dispatch, including on rejected requests.
+The CLI verifies that stdout is a terminal before it opens a pairing window through `POST /link` on the owner-only Unix socket. The public listener exposes the probes, `GET` and `POST /oauth/authorize`, and `POST /oauth/token`. Its existing limits and browser headers apply before dispatch, including on rejected requests.
 
-The browser receives an independent CSRF token and a host-only cookie. The transaction holds their digests, the peer prefix, optional state and S256 challenge in memory. An accepted GET presenting the current cookie rotates both credentials and invalidates the previous form. The peer prefix limits admission only. A network change during submission does not invalidate the browser binding. Successful consent returns a 303 to the registered broker and replaces the entire window with a single pending authorization. The future authenticated token handler can consume it using the code digest, client ID, exact redirect and optional verifier. Browser approval alone leaves storage, HA and the current link unchanged.
+The browser receives an independent CSRF token and a host-only cookie. The transaction holds their digests, the peer prefix, optional state and S256 challenge in memory. An accepted GET presenting the current cookie rotates both credentials and invalidates the previous form. The peer prefix limits admission only. A network change during submission does not invalidate the browser binding. Successful consent returns a 303 to the registered broker and replaces the entire window with a single pending authorization. The authenticated token handler consumes it using the code digest, client ID, exact redirect and optional verifier. Browser approval alone leaves storage, HA and the current link unchanged.
+
+### Token families and bearer admission
+
+The [OAuth service](adr/0005-oauth-token-families.md) serializes exchange, refresh, replay detection, grant expiry and bearer admission. The store verifies the live pair under its writer lock and exposes the current grant without copying the replay history or queued work. Rotation records the old refresh digest with its successor. A replacement or revocation cancels requests and clears the old generation’s work through the two-phase storage protocol.
+
+The public user routes require a valid access token and a request ID. The service removes the bearer header before passing a verified identity and cancellable context to the handler. Device responses and unlink remain pending. A valid bearer currently reaches the 404 fallback.
 
 ### Trust Boundaries and Credentials
 

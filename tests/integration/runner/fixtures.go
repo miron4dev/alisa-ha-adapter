@@ -114,6 +114,11 @@ func fixtures() error {
 				return err
 			}
 		}
+		if name == "oauth_client_secret" {
+			if err := os.WriteFile("/tokens/client", value, 0600); err != nil {
+				return err
+			}
+		}
 		if err := os.WriteFile("/secrets/"+name, value, 0600); err != nil {
 			return err
 		}
@@ -121,7 +126,7 @@ func fixtures() error {
 	if err := os.WriteFile("/config/adapter.yaml", config, 0600); err != nil {
 		return err
 	}
-	for _, dir := range []string{"/offline", "/config", "/secrets", "/tls", "/roots", "/state", "/installation", "/ha", "/ha-rest", "/control", "/dialogs"} {
+	for _, dir := range []string{"/tokens", "/offline", "/config", "/secrets", "/tls", "/roots", "/state", "/installation", "/ha", "/ha-rest", "/control", "/dialogs"} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			return err
 		}
