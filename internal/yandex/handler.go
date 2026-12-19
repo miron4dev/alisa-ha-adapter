@@ -78,6 +78,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
+	if path == "/oauth/token" {
+		w.Header().Set("Pragma", "no-cache")
+	}
 	user := strings.HasPrefix(path, "/v1.0/user/")
 	if user || strings.HasPrefix(path, "/oauth/") {
 		w.Header().Set("Cache-Control", "no-store")
@@ -192,6 +195,16 @@ func (w *response) reject(r *http.Request, status int) {
 	if r.ProtoMajor == 1 && r.Body != http.NoBody {
 		w.Header().Set("Connection", "close")
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	}
+	if r.URL.EscapedPath() == "/oauth/token" && r.Method == http.MethodPost {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status == 400 {
+			_, _ = w.Write([]byte(`{"error":"invalid_request"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"error":"temporarily_unavailable"}`))
+		}
+		return
 	}
 	w.WriteHeader(status)
 }

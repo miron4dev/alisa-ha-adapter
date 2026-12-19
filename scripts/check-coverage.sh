@@ -11,7 +11,7 @@ status=0
 
 min_for() {
     case "$1" in
-        internal/config|internal/device/climate|internal/yandex) echo 90 ;;
+        internal/config|internal/device/climate|internal/oauth|internal/yandex) echo 90 ;;
         cmd/alisa-ha-adapter|internal/device|internal/device/thermostat|internal/homeassistant|internal/storage) echo 85 ;;
         *) echo 80 ;;
     esac
