@@ -36,12 +36,18 @@ type stream struct {
 	thermostats   map[string]*thermostatState
 	unitCheck     atomic.Uint64 // issue order of concurrent /api/config requests
 	unitApplied   uint64        // newest successful check, protected by dispatch
+	unitGen       int64         // subscription generation for unit, protected by dispatch
+	unit          string        // HA installation temperature unit for unitGen, protected by dispatch
 }
 
 // Order every publication and invalidation against the first HTTP write.
 // Snapshot readers remain independent of requests in flight.
 func (s *stream) publish(next *liveSnapshot) {
 	s.dispatch.Lock()
+	if next == nil || next.generation != s.unitGen {
+		s.unitGen = 0
+		s.unit = ""
+	}
 	for entity, ts := range s.thermostats {
 		ts.onPublish(entity, next)
 	}
@@ -75,6 +81,23 @@ func (c *Client) Snapshot() Snapshot {
 		return latest.Snapshot
 	}
 	return Snapshot{}
+}
+
+// LiveSnapshot returns the latest complete event together with the HA
+// installation temperature unit verified for its subscription generation, or
+// empty when unverified. Returns the zero Snapshot and empty unit when no
+// snapshot is current.
+func (c *Client) LiveSnapshot() (Snapshot, string) {
+	c.stream.dispatch.RLock()
+	defer c.stream.dispatch.RUnlock()
+	live := c.live()
+	if live == nil {
+		return Snapshot{}, ""
+	}
+	if c.stream.unitGen != live.generation {
+		return live.Snapshot, ""
+	}
+	return live.Snapshot, c.stream.unit
 }
 
 func (c *Client) live() *liveSnapshot {

@@ -36,6 +36,33 @@ func (s *Service) Dispatch(ctx context.Context, id Identity, handoff func() erro
 	return decision
 }
 
+// RecordDescriptor verifies the original unexpired bearer under the same
+// serialization as revocation and refresh, then atomically persists the
+// discovery descriptor fingerprint when it changed. A rotated, expired, or
+// revoked credential returns ErrDenied without mutating durable storage.
+func (s *Service) RecordDescriptor(ctx context.Context, id Identity, fp storage.Digest) error {
+	decision := ErrDenied
+	err := s.transact(ctx, func(tx *storage.GrantTransaction, now int64) error {
+		g := tx.Grant
+		if g == nil || g.Binding != id.Binding || g.Generation != id.Generation || ctx.Err() != nil {
+			return errUnchanged
+		}
+		if !id.callback && (now >= g.AccessExpires || !equal(id.access, g.Access)) {
+			return errUnchanged
+		}
+		decision = nil
+		if tx.Descriptor == fp {
+			return errUnchanged
+		}
+		tx.Descriptor = fp
+		return nil
+	})
+	if err != nil {
+		return storage.ErrInvalid
+	}
+	return decision
+}
+
 // WithCallback tracks a delivery through cancellation, including retry waits.
 // The worker runs outside the locks and must use Dispatch for each attempt.
 func (s *Service) WithCallback(ctx context.Context, binding, generation storage.Digest, work func(context.Context, Identity) error) error {

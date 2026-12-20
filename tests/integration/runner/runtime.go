@@ -137,6 +137,8 @@ func (m mock) runtime(action string) error {
 		return restoreScenario(name)
 	case "identity":
 		return identityScenario(name)
+	case "discovery":
+		return m.discoveryScenario(name)
 	case "pairing":
 		return pairing(name)
 	case "public":

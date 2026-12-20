@@ -152,3 +152,58 @@ func TestNilCallbackDenied(t *testing.T) {
 		t.Fatal("nil callback admitted")
 	}
 }
+
+func TestRecordDescriptorAuthAndAtomicity(t *testing.T) {
+	s, _, now := service(t)
+	active := exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
+	id := bearer(t, s, active.Access, 204)
+
+	fp1 := storage.Digest{1}
+	fp2 := storage.Digest{2}
+	mustOK(t, s.RecordDescriptor(t.Context(), id, fp1))
+	snap1 := snapshot(t, s)
+	if snap1.Data.Notifications.Descriptor != fp1 {
+		t.Fatalf("descriptor = %x, want %x", snap1.Data.Notifications.Descriptor, fp1)
+	}
+	// Repeating the same fingerprint still validates the bearer without rewriting disk.
+	mustOK(t, s.RecordDescriptor(t.Context(), id, fp1))
+	if snapshot(t, s).Revision != snap1.Revision {
+		t.Fatal("steady-state RecordDescriptor rewrote storage")
+	}
+
+	// Rotated access token (same generation) must fail with ErrDenied and leave Descriptor untouched.
+	next := exchangeOK(t, s, refreshBody(active.Refresh))
+	if !errors.Is(s.RecordDescriptor(t.Context(), id, fp2), ErrDenied) {
+		t.Fatal("rotated bearer updated descriptor")
+	}
+	if !errors.Is(s.RecordDescriptor(t.Context(), id, fp1), ErrDenied) {
+		t.Fatal("rotated bearer passed steady-state check")
+	}
+	if snapshot(t, s).Data.Notifications.Descriptor != fp1 {
+		t.Fatal("rotated bearer mutated persisted descriptor")
+	}
+
+	// New bearer succeeds and updates descriptor; expired bearer fails without mutating disk.
+	id2 := bearer(t, s, next.Access, 204)
+	mustOK(t, s.RecordDescriptor(t.Context(), id2, fp2))
+	if snapshot(t, s).Data.Notifications.Descriptor != fp2 {
+		t.Fatal("fresh bearer did not update descriptor")
+	}
+	*now = now.Add(24 * time.Hour)
+	fp3 := storage.Digest{3}
+	if !errors.Is(s.RecordDescriptor(t.Context(), id2, fp3), ErrDenied) {
+		t.Fatal("expired bearer updated descriptor")
+	}
+	if snapshot(t, s).Data.Notifications.Descriptor != fp2 {
+		t.Fatal("expired bearer mutated persisted descriptor")
+	}
+
+	// Revocation clears descriptor and rejects further RecordDescriptor calls.
+	mustOK(t, s.RevokeLocal(t.Context()))
+	if !errors.Is(s.RecordDescriptor(t.Context(), id2, fp3), ErrDenied) {
+		t.Fatal("revoked bearer admitted")
+	}
+	if snapshot(t, s).Data.Notifications.Descriptor != (storage.Digest{}) {
+		t.Fatal("descriptor survived revocation")
+	}
+}

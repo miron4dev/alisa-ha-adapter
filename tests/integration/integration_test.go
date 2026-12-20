@@ -38,6 +38,7 @@ var scenarios = map[string]scenario{
 	"replay":       replay,
 	"restore":      restore,
 	"identity":     identity,
+	"discovery":    discovery,
 	"storage":      storage,
 	"subscription": subscription,
 	"recovery":     recovery,

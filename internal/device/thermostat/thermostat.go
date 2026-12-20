@@ -139,6 +139,33 @@ func (s Snapshot) CanonicalTarget() (json.Number, bool) {
 	return json.Number(decimal(v)), true
 }
 
+// Query returns the live single-target setpoint for Yandex device queries.
+// It enforces unit and metadata quarantine checks, reads only
+// attributes.temperature, never room measurements, and never reuses stale
+// snapshots.
+func Query(s Snapshot) (json.Number, error) {
+	if !s.Current || !available(s.State) || s.Unit == "" {
+		return "", ErrUnavailable
+	}
+	if err := s.checkUnit(); err != nil {
+		return "", err
+	}
+	if err := s.checkSupport(runtimeRange); err != nil {
+		return "", err
+	}
+	if s.State == "off" {
+		return "", ErrOff
+	}
+	if !singleTargetMode(s.State) {
+		return "", ErrMode
+	}
+	target, ok := s.CanonicalTarget()
+	if !ok || len(target) > maxDecimal {
+		return "", ErrUnconfirmed
+	}
+	return target, nil
+}
+
 // ReportsTarget checks whether s explicitly reports an active single-target
 // setpoint exactly equal to target with no conflicting unit or dual-target
 // attributes.

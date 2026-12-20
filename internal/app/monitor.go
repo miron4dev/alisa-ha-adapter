@@ -81,7 +81,7 @@ func (a *adapter) monitor(parent context.Context) error {
 			}
 			// Persist final narrowed approvals under a bounded non-canceled context.
 			finalCtx, finalCancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
-			err := a.persistLimits(finalCtx)
+			_, _, err := a.syncLimits(finalCtx)
 			finalCancel()
 			return err
 		case update := <-updates:

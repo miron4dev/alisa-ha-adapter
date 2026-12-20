@@ -149,7 +149,7 @@ func (s *Store) Update(ctx context.Context, change func(*Data) error) error {
 func (s *Store) UpdateGrant(ctx context.Context, change func(*GrantTransaction) error) error {
 	return s.update(ctx, func(v *Snapshot) error {
 		old := v.Data.Grant
-		tx := newGrantTransaction(old)
+		tx := newGrantTransaction(old, v.Data.Notifications.Descriptor)
 		if err := change(&tx); err != nil {
 			return err
 		}
@@ -159,12 +159,23 @@ func (s *Store) UpdateGrant(ctx context.Context, change func(*GrantTransaction) 
 				return ErrData
 			}
 			if old != nil && next.Generation == old.Generation {
-				if len(old.Spent) >= MaxSpent || !next.rotates(old) {
-					return ErrData
+				if next.Access == old.Access && next.Refresh == old.Refresh &&
+					next.AccessExpires == old.AccessExpires && next.RefreshExpires == old.RefreshExpires &&
+					next.Binding == old.Binding && next.ConsumedCode == old.ConsumedCode {
+					// Same-generation descriptor baseline update without rotating credentials.
+					if tx.Descriptor == v.Data.Notifications.Descriptor {
+						return ErrData
+					}
+					next.Spent = slices.Clone(old.Spent)
+				} else {
+					if len(old.Spent) >= MaxSpent || !next.rotates(old) {
+						return ErrData
+					}
+					next.Spent = make([]Digest, len(old.Spent)+1)
+					copy(next.Spent, old.Spent)
+					next.Spent[len(old.Spent)] = old.Refresh
 				}
-				next.Spent = make([]Digest, len(old.Spent)+1)
-				copy(next.Spent, old.Spent)
-				next.Spent[len(old.Spent)] = old.Refresh
+				v.Data.Notifications.Descriptor = tx.Descriptor
 			}
 		}
 		v.Data.Grant = next

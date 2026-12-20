@@ -2,6 +2,7 @@ package device
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -137,37 +138,82 @@ func (d *Device) Descriptor(ranges Ranges) (Descriptor, error) {
 	return out, nil
 }
 
-// Discovery encodes the complete GET /v1.0/user/devices response in
-// configuration order, or fails without truncating when it is too large.
-func (r *Registry) Discovery(requestID string, ranges Ranges) ([]byte, error) {
-	var payload struct {
-		RequestID string `json:"request_id"`
-		Payload   struct {
-			UserID  string       `json:"user_id"`
-			Devices []Descriptor `json:"devices"`
-		} `json:"payload"`
+type discoveryPayload struct {
+	UserID  string       `json:"user_id"`
+	Devices []Descriptor `json:"devices"`
+}
+
+func (r *Registry) discoveryPayload(ranges Ranges) (discoveryPayload, error) {
+	out := discoveryPayload{
+		UserID:  UserID,
+		Devices: make([]Descriptor, 0, len(r.devices)),
 	}
-	payload.RequestID = requestID
-	payload.Payload.UserID = UserID
-	payload.Payload.Devices = make([]Descriptor, 0, len(r.devices))
 	for _, d := range r.devices {
 		desc, err := d.Descriptor(ranges)
 		if err != nil {
-			return nil, err
+			return discoveryPayload{}, err
 		}
-		payload.Payload.Devices = append(payload.Payload.Devices, desc)
+		out.Devices = append(out.Devices, desc)
 	}
+	return out, nil
+}
+
+func encodeNoEscape(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(payload); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	out := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	if len(out) > MaxResponse {
-		return nil, ErrTooLarge
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// Discovery encodes the complete GET /v1.0/user/devices response in
+// configuration order, or fails without truncating when it is too large.
+func (r *Registry) Discovery(requestID string, ranges Ranges) ([]byte, error) {
+	out, _, err := r.DiscoveryWithFingerprint(requestID, ranges)
+	return out, err
+}
+
+// DiscoveryWithFingerprint encodes GET /v1.0/user/devices and returns the
+// SHA-256 fingerprint of its visible payload (excluding request_id) from one
+// consistent evaluation of ranges.
+func (r *Registry) DiscoveryWithFingerprint(requestID string, ranges Ranges) ([]byte, [sha256.Size]byte, error) {
+	payload, err := r.discoveryPayload(ranges)
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
 	}
-	return out, nil
+	payloadRaw, err := encodeNoEscape(payload)
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	out, err := encodeNoEscape(struct {
+		RequestID string           `json:"request_id"`
+		Payload   discoveryPayload `json:"payload"`
+	}{requestID, payload})
+	if err != nil {
+		return nil, [sha256.Size]byte{}, err
+	}
+	if len(out) > MaxResponse {
+		return nil, [sha256.Size]byte{}, ErrTooLarge
+	}
+	return out, sha256.Sum256(payloadRaw), nil
+}
+
+// DiscoveryFingerprint returns the SHA-256 digest of the visible discovery
+// payload (excluding request_id) for the given ranges. Only changes visible
+// to Yandex (device list, order, names, rooms, types, properties, or effective
+// thermostat ranges) change the fingerprint.
+func (r *Registry) DiscoveryFingerprint(ranges Ranges) ([sha256.Size]byte, error) {
+	payload, err := r.discoveryPayload(ranges)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	raw, err := encodeNoEscape(payload)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(raw), nil
 }
 
 var (
