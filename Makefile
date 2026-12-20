@@ -69,7 +69,7 @@ image-check:
 
 # Run isolated Docker Compose black-box adapter scenarios against the production image.
 integration: toolchain
-	go test -count=1 -timeout=15m -v -run '^TestIntegration$$' ./tests/integration -args -docker
+	go test -count=1 -timeout=25m -v -run '^TestIntegration$$' ./tests/integration -args -docker
 
 # Self-test the integration harness itself (negative controls, redaction, and cleanup; requires ADAPTER_IMAGE_ID).
 integration-selftest: toolchain

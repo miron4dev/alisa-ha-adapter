@@ -135,6 +135,23 @@ var controlClient = &http.Client{
 	}},
 }
 
+func waitSimulator() error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := controlClient.Get("http://control/")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return errAssertion
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func program(sessions ...simulator.Session) error {
 	body, err := json.Marshal(sessions)
 	if err != nil {
