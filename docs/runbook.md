@@ -63,11 +63,11 @@ docker compose -f compose.yaml run --rm adapter check --config /etc/alisa-ha-ada
 docker compose -f compose.yaml -f /path/to/compose.override.yaml up -d
 ```
 
-For local runs outside Compose, set `ALISA_HA_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user for `serve`, `health` and `link`.
+For local runs outside Compose, set `ALISA_HA_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user for `serve`, `health`, `link` and `revoke`.
 
 ### Browser authorization
 
-Configure the private skill to use `/oauth/authorize` for consent and `/oauth/token` for both exchange and refresh. Use the same registered client ID and secret as the adapter. Approval alone leaves the existing link unchanged. After the broker exchanges the code, check `health` for `"linked": true`. Device handlers and unlink are still pending.
+Configure the private skill to use `/oauth/authorize` for consent and `/oauth/token` for both exchange and refresh. Use the same registered client ID and secret as the adapter. Approval alone leaves the existing link unchanged. After the broker exchanges the code, check `health` for `"linked": true`. Device handlers are still pending.
 
 Run this command in a private, unrecorded terminal against the running container. The CLI refuses files, pipes and other non-terminal output before it contacts the adapter. A wrapper that allocates a pseudo-terminal can still record the code. Avoid logged sessions and output redirection.
 
@@ -82,6 +82,19 @@ The broker has 60 seconds to exchange the code. A successful exchange replaces t
 If the broker loses a successful response, avoid retrying the same code or refresh token. Reuse revokes the link, even when two requests arrive together. Start fresh pairing after replay, refresh expiry or exhaustion of the 4,096 rotations. For a storage fault, follow the offline recovery procedure before relinking.
 
 The window closes after ten minutes, five incorrect entries across all browsers, success or a restart. Running `link` again invalidates every earlier form and any unredeemed code. Start the browser flow again after replacement. A browser with its current cookie can reload the form. Use the newest form only. Two browsers can start at the same time from one public IPv4 address or IPv6 `/64`, with eight slots across the household. For HTTP 429, wait for the one-minute request limit to clear. If abandoned forms still occupy the available slots, run `link` again from the private terminal.
+
+### Revoking access
+
+If unlink delivery is uncertain or a credential may have leaked, run the following command against the running adapter. It uses the private Unix socket and works with HA and Yandex offline.
+
+```sh
+docker compose -f compose.yaml exec -T adapter alisa-ha-adapter revoke
+docker compose -f compose.yaml exec -T adapter alisa-ha-adapter health
+```
+
+A successful `revoke` exits silently with code 0. Check for `"linked": false` and `"callback_backlog": 0` even if HA downtime makes `health` exit with code 1. Repeating the command is safe. Each invocation also closes pending pairing and discards unredeemed codes. Requests already handed to HA can still complete. Check the physical device before issuing another command.
+
+A nonzero exit means revocation is unconfirmed. Verify the adapter is running and the socket is accessible. For a storage fault, keep the adapter offline, repair storage and perform [offline recovery](#6-offline-recovery) before restarting, even if the files appear clean. Rotate compromised upstream credentials at their issuers and start fresh pairing.
 
 ---
 

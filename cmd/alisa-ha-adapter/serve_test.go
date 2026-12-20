@@ -170,6 +170,13 @@ func TestServeLifecycle(t *testing.T) {
 		t.Fatal("expected clean marker on verified startup")
 	}
 	testPublic(t, dir, addr)
+	for range 2 {
+		var out, diag bytes.Buffer
+		if run([]string{"revoke"}, &out, &diag) != 0 || diag.Len() != 0 {
+			t.Fatal("private revoke failed")
+		}
+		noSecrets(t, out.String())
+	}
 	waitHealth(t, 0, `"linked":false`, `"ha_credential":"accepted"`, `"snapshot_ready":true`, `"selected":true`, `"callback_backlog":0`)
 	if checks.Load() != 2 || len(sim.Journal()) != 2 {
 		t.Fatal("unexpected subscription or unit checks")
@@ -220,7 +227,9 @@ func TestServeLifecycle(t *testing.T) {
 	if err := os.Rename(state, state+".held"); err != nil {
 		t.Fatal(err)
 	}
-	run([]string{"health"}, io.Discard, io.Discard)
+	if run([]string{"revoke"}, io.Discard, io.Discard) != 1 {
+		t.Fatal("acknowledged revocation on invalid storage")
+	}
 	if err := os.Rename(state+".held", state); err != nil {
 		t.Fatal(err)
 	}

@@ -68,6 +68,14 @@ func TestRestoreLink(t *testing.T) {
 	}
 	save()
 	c.HomeAssistant.Token = "rotated"
+	c.Yandex.OAuthClientSecret = "rotated-client"
+	c.Yandex.NotifyToken = "rotated-notify"
+	// config.Load normalizes the origin before restore.
+	equivalent, err := (config.HomeAssistant{URL: "HTTPS://HA.Example/"}).Origin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.HomeAssistant.URL = equivalent
 	check(true)
 
 	// Changing SkillID revokes the grant, and reverting does not resurrect it.
@@ -82,6 +90,12 @@ func TestRestoreLink(t *testing.T) {
 	c.HomeAssistant.URL = "https://other-ha.example:443"
 	check(false)
 	c.HomeAssistant.URL = origURL
+	check(false)
+	save()
+	c.HomeAssistant.URL = "https://ha.example:8443"
+	check(false)
+	c.HomeAssistant.URL = origURL
+	check(false)
 
 	// Changing OAuthClientID revokes the grant.
 	save()
@@ -89,6 +103,16 @@ func TestRestoreLink(t *testing.T) {
 	c.Yandex.OAuthClientID = "other-client"
 	check(false)
 	c.Yandex.OAuthClientID = origClient
+	check(false)
+
+	// A grant copied from another installation cannot be resumed.
+	other := v.InstallationID
+	other[0] ^= 1
+	g.Binding = binding(c, other)
+	save()
+	check(false)
+	g.Binding = binding(c, v.InstallationID)
+	check(false)
 
 	// Startup prunes obsolete notifications when device mapping changes while preserving matching ones.
 	d, err := a.reg.Lookup("heat")

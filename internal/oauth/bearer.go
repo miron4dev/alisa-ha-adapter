@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json/v2"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -11,11 +12,11 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
 
-// Identity binds a user request to the exact access grant admitted. A future
-// write must recheck this authority at handoff, including after any wait.
+// Identity binds work to its link and, for user requests, the original bearer.
 type Identity struct {
 	Binding, Generation storage.Digest
 	access              storage.Digest
+	callback            bool
 }
 
 func (Identity) String() string { return "[redacted]" }
@@ -26,48 +27,97 @@ func (Identity) GoString() string { return "[redacted]" }
 // LogValue hides credential digests in structured logs.
 func (Identity) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
-func (s *Service) admit(ctx context.Context, id *Identity, cancel context.CancelFunc) (bool, error) {
-	var allowed bool
-	err := s.transact(ctx, func(tx *storage.GrantTransaction, now int64) error {
-		g := tx.Grant
-		if g != nil && equal(id.access, g.Access) && now < g.AccessExpires && ctx.Err() == nil {
-			id.Binding, id.Generation = g.Binding, g.Generation
-			s.requests[id] = cancel
-			allowed = true
+// Authenticate and apply the decision in one transaction. In particular,
+// refresh or replacement cannot slip between checking a bearer and unlink.
+func (s *Service) authenticateBearer(w http.ResponseWriter, r *http.Request, accept func(*storage.GrantTransaction) error) bool {
+	if r.URL.RawQuery != "" {
+		q, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return false
 		}
-		return errUnchanged
-	})
-	return allowed, err
+		for key, values := range q {
+			if len(values) != 1 || strings.EqualFold(key, "access_token") {
+				w.WriteHeader(http.StatusBadRequest)
+				return false
+			}
+		}
+	}
+	auth := r.Header.Values("Authorization")
+	if len(auth) > 1 || len(auth) == 1 && (strings.Contains(auth[0], ",") || len(strings.Fields(auth[0])) > 2) {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
+	}
+	scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if ok && strings.EqualFold(scheme, "Bearer") && len(value) == 43 {
+		access := sha256.Sum256([]byte(value))
+		allowed := false
+		err := s.transact(r.Context(), func(tx *storage.GrantTransaction, now int64) error {
+			g := tx.Grant
+			if g == nil || !equal(access, g.Access) || now >= g.AccessExpires || r.Context().Err() != nil {
+				return errUnchanged
+			}
+			allowed = true
+			return accept(tx)
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return false
+		}
+		if allowed {
+			r.Header.Del("Authorization")
+			return true
+		}
+	}
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	w.WriteHeader(http.StatusUnauthorized)
+	return false
+}
+
+func (s *Service) release(id *Identity) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.requests, id)
 }
 
 // User protects each user route with a generation-scoped cancellation hook.
 func (s *Service) User(next func(http.ResponseWriter, *http.Request, Identity)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RawQuery != "" {
-			q, err := url.ParseQuery(r.URL.RawQuery)
-			if err != nil || q.Has("access_token") {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
+		ctx, cancel := context.WithCancelCause(r.Context())
+		defer cancel(nil)
+		id := new(Identity)
+		if s.authenticateBearer(w, r, func(tx *storage.GrantTransaction) error {
+			g := tx.Grant
+			id.Binding, id.Generation, id.access = g.Binding, g.Generation, g.Access
+			s.requests[id] = cancel
+			return errUnchanged
+		}) {
+			defer s.release(id)
+			next(w, r.WithContext(ctx), *id)
 		}
-		scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-		if ok && strings.EqualFold(scheme, "Bearer") && len(value) == 43 && len(r.Header.Values("Authorization")) == 1 {
-			ctx, cancel := context.WithCancel(r.Context())
-			defer cancel()
-			id := &Identity{access: sha256.Sum256([]byte(value))}
-			allowed, err := s.admit(ctx, id, cancel)
-			if err != nil {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			if allowed {
-				defer func() { s.mu.Lock(); delete(s.requests, id); s.mu.Unlock() }()
-				r.Header.Del("Authorization")
-				next(w, r.WithContext(ctx), *id)
-				return
-			}
-		}
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		w.WriteHeader(http.StatusUnauthorized)
 	}
+}
+
+// Unlink acknowledges only a committed revocation. The public envelope
+// has already validated the method, request ID and empty body.
+func (s *Service) Unlink(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := json.Marshal(struct {
+		RequestID string `json:"request_id"`
+	}{r.Header.Get("X-Request-Id")})
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !s.authenticateBearer(w, r, func(tx *storage.GrantTransaction) error {
+		s.invalidate(tx)
+		return nil
+	}) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }

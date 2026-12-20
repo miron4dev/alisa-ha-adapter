@@ -38,6 +38,8 @@ func validBody(w http.ResponseWriter, r *http.Request) bool {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(data))
 	switch r.URL.Path {
+	case "/v1.0/user/unlink":
+		return len(data) == 0 && r.URL.RawQuery == "" && !r.URL.ForceQuery
 	case queryPath, actionPath:
 		return mediaType(r, "application/json") && validEnvelope(data, r.URL.Path == actionPath)
 	case "/oauth/authorize", "/oauth/token":

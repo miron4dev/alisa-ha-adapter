@@ -352,10 +352,9 @@ func TestLifecycleFlushFailure(t *testing.T) {
 				if err == nil {
 					t.Fatalf("%s accepted failed flush %d", phase, at)
 				}
-				// Every flush from phase 1 staging through phase 2 installation staging
-				// (revoke/replay/replace/unlink 1..5) and after discarding installation.json
-				// (recovery 1..4) must block startup until offline recovery.
-				mustBlock := (phase != "recovery" && at >= 1 && at <= 5) || (phase == "recovery" && at <= 4)
+				// Even a failed directory sync after publishing the clean
+				// record must prevent restart after grant invalidation.
+				mustBlock := phase != "recovery" || at <= 4
 				if mustBlock {
 					for range 2 {
 						if _, err := Open(c); !errors.Is(err, ErrInvalid) {
@@ -410,4 +409,80 @@ func TestPhase1RenameFailureFailsClosed(t *testing.T) {
 	}
 	must(t, Recover(c))
 	must(t, openStore(t, c).Shutdown(t.Context()))
+}
+
+// An ordinary issue or rotation can publish a consistent pair before the
+// last directory flush fails. Invalidation must leave a recovery barrier
+// even if every subsequent flush (including that barrier's) fails too.
+func TestGrantPersistentFlushFailure(t *testing.T) {
+	for _, phase := range []string{"issue", "rotate", "revoke", "replace"} {
+		t.Run(phase, func(t *testing.T) {
+			c := dirs(t)
+			must(t, Init(c))
+			s := openStore(t, c)
+			if phase != "issue" {
+				must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
+			}
+			before := read(t, s)
+			invalidating := phase == "revoke" || phase == "replace"
+			last := 4
+			if invalidating {
+				last = 6
+			}
+			n := 0
+			s.syncFile = func(f *os.File) error {
+				n++
+				if n >= last {
+					return errors.New("persistent flush failure")
+				}
+				return f.Sync()
+			}
+			err := s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+				switch phase {
+				case "issue":
+					tx.Grant = linked().Grant
+				case "rotate":
+					tx.Grant.Access, tx.Grant.Refresh = Digest{12}, Digest{13}
+				case "revoke":
+					tx.Grant = nil
+				case "replace":
+					tx.Grant.Access, tx.Grant.Refresh, tx.Grant.Generation, tx.Grant.ConsumedCode = Digest{12}, Digest{13}, Digest{14}, Digest{15}
+				}
+				return nil
+			})
+			if err == nil || n < last {
+				t.Fatalf("expected failure at flush %d, saw %d flushes", last, n)
+			}
+			select {
+			case <-s.Failed():
+			default:
+				t.Fatal("missing terminal signal")
+			}
+			if _, err := s.Read(t.Context()); err == nil {
+				t.Fatal("served failed store")
+			}
+			s.Close()
+			for range 2 {
+				if invalidating {
+					if _, err := Open(c); !errors.Is(err, ErrInvalid) {
+						t.Fatalf("reopened after failed invalidation: %v", err)
+					}
+					continue
+				}
+				r := openStore(t, c)
+				v := read(t, r)
+				r.Close()
+				g := v.Data.Grant
+				if v.Revision != before.Revision+1 || g == nil {
+					t.Fatal("lost published grant")
+				}
+				if phase == "issue" && !reflect.DeepEqual(g, linked().Grant) {
+					t.Fatal("unexpected initial grant")
+				}
+				if phase == "rotate" && (g.Generation != before.Data.Grant.Generation || g.Access != (Digest{12}) || g.Refresh != (Digest{13}) || len(g.Spent) != 1 || g.Spent[0] != before.Data.Grant.Refresh) {
+					t.Fatal("inconsistent rotation or replay history")
+				}
+			}
+		})
+	}
 }

@@ -61,7 +61,12 @@ func TestControl(t *testing.T) {
 			pins <- value
 		}
 		close(pins)
-		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func() string { return <-pins })
+		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func(context.Context) string { return <-pins }, func(context.Context) error {
+			if ready {
+				return nil
+			}
+			return storageFailure
+		})
 		ln, err := lock.listen(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -73,6 +78,12 @@ func TestControl(t *testing.T) {
 		var h report
 		if err != nil || ok != ready || json.Unmarshal(buf.Bytes(), &h) != nil || h.Ready != ready {
 			t.Errorf("health ready=%v: %v %s", ok, err, buf.String())
+		}
+		if _, status, err := controlRequest(http.MethodPost, "/revoke?", 128); err != nil || status != http.StatusBadRequest {
+			t.Fatal("revoke accepted query")
+		}
+		if err := Revoke(); (err == nil) != ready {
+			t.Fatal("incorrect revoke status")
 		}
 		if _, status, err := controlRequest(http.MethodGet, "/link", 128); err != nil || status != http.StatusMethodNotAllowed {
 			t.Fatal("link requires POST")
@@ -98,6 +109,9 @@ func TestControl(t *testing.T) {
 		}
 		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
 			t.Fatal(err)
+		}
+		if !errors.Is(Revoke(), errSocket) {
+			t.Fatal("revoke succeeded without server")
 		}
 		if _, err := Health(&buf); !errors.Is(err, errSocket) {
 			t.Fatal("socket survived shutdown")

@@ -4,7 +4,7 @@
 
 The first release focuses on writable **thermostats** and read-only **room climate sensors** (`temperature`, `humidity`, `co2_level`), regardless of vendor (for example, tado X and SwitchBot).
 
-> **Project status:** Local configuration validation, strict paired storage (`init`/`recover`), live Home Assistant metadata checks (`check`), WebSocket state streaming, thermostat write confirmation, public HTTPS probes, browser authorization, OAuth token exchange and refresh rotation, and private `/healthz` monitoring are implemented and tested end-to-end in isolated Docker containers. Bearer authentication protects the user routes. Device handlers, unlink, private revocation and Yandex Dialogs callbacks are scheduled for the next milestone.
+> **Project status:** Local configuration validation, strict paired storage (`init`/`recover`), live Home Assistant metadata checks (`check`), WebSocket state streaming, thermostat write confirmation, public HTTPS probes, browser authorization, OAuth token exchange and refresh rotation, and private `/healthz` monitoring are implemented and tested end-to-end in isolated Docker containers. Bearer authentication protects the user routes. Authenticated unlink and private revocation work even when HA is down. Device handlers and Yandex Dialogs delivery are still pending.
 
 ## Quick Start
 
@@ -24,6 +24,7 @@ make check                    # Toolchain, tidy, fmt, vet, golangci-lint, static
 | `alisa-ha-adapter check --config <file>` | Read-only: validate config and inspect live HA metadata & effective thermostat ranges |
 | `alisa-ha-adapter serve --config <file>` | Run the public HTTPS server, HA WebSocket stream, and private Unix control socket |
 | `alisa-ha-adapter health` | Query private `/healthz` over the local Unix socket (exit `0` when ready, `1` when degraded) |
+| `alisa-ha-adapter revoke` | [Revoke the link](docs/runbook.md#revoking-access) and cancel pending pairing through the running adapter’s private socket |
 | `alisa-ha-adapter link` | Open [private pairing](docs/runbook.md#browser-authorization) for ten minutes and print one eight-digit code |
 | `alisa-ha-adapter recover --config <file>` | Offline destructive reset (requires interactive `RECOVER` confirmation) |
 | `alisa-ha-adapter version` | Print embedded version and commit metadata |

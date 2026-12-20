@@ -74,13 +74,7 @@ func tokens(ctx context.Context, p *project) error {
 		return err
 	}
 	for _, step := range []string{"form", "basic"} {
-		p.stage = "tokens-" + step
-		pin, err := docker(ctx, 5*time.Second, nil, nil, "exec", "-t", p.id, binaryPath, "link")
-		pin = strings.ReplaceAll(pin, "\r\n", "\n")
-		if err != nil || !regexp.MustCompile(`^[0-9]{8}\n$`).MatchString(pin) {
-			return errMismatch
-		}
-		if _, err := p.compose(ctx, 30*time.Second, []byte(pin), "run", "--rm", "-T", "--no-deps", "runner", p.stage); err != nil {
+		if err := p.issue(ctx, step); err != nil {
 			return err
 		}
 		p.linked = true
@@ -101,5 +95,77 @@ func tokens(ctx context.Context, p *project) error {
 	if err := p.ready(ctx); err != nil {
 		return err
 	}
-	return p.finish(ctx, false)
+	if err := p.finish(ctx, false); err != nil {
+		return err
+	}
+	return p.offlineRevocation(ctx)
+}
+
+func (p *project) issue(ctx context.Context, step string) error {
+	p.stage = "tokens-" + step
+	pin, err := docker(ctx, 5*time.Second, nil, nil, "exec", "-t", p.id, binaryPath, "link")
+	pin = strings.ReplaceAll(pin, "\r\n", "\n")
+	if err != nil || !regexp.MustCompile(`^[0-9]{8}\n$`).MatchString(pin) {
+		return errMismatch
+	}
+	if _, err := p.compose(ctx, 30*time.Second, []byte(pin), "run", "--rm", "-T", "--no-deps", "runner", p.stage); err != nil {
+		return err
+	}
+	return nil
+}
+
+// The HA simulator listens only on 443. Preserve this unreachable origin
+// across both revocations and recreations so identity changes cannot mask a failure.
+func (p *project) offlineRevocation(ctx context.Context) error {
+	if err := p.offline(ctx, nil, `sed 's/ha.test$/ha.test:444/' /config/adapter.yaml > /config/down.yaml`); err != nil {
+		return err
+	}
+	down := func() error {
+		return p.await(ctx, "ha-down", 15*time.Second, func(h health) bool { return !h.Connected && h.Fault == "ha_unavailable" })
+	}
+	if err := p.serve(ctx, "down"); err != nil {
+		return err
+	}
+	if err := down(); err != nil {
+		return err
+	}
+	for _, op := range []string{"unlink", "local"} {
+		if err := p.issue(ctx, op); err != nil {
+			return err
+		}
+		p.linked = true
+		if err := down(); err != nil {
+			return err
+		}
+		if op == "unlink" {
+			if err := p.runner(ctx, "tokens-disconnect"); err != nil {
+				return err
+			}
+		} else {
+			p.stage = "revoke"
+			for range 2 {
+				if out, err := docker(ctx, 5*time.Second, nil, nil, "exec", p.id, binaryPath, "revoke"); err != nil || out != "" {
+					return errMismatch
+				}
+			}
+		}
+		p.linked = false
+		if err := down(); err != nil {
+			return err
+		}
+		if _, err := p.stop(ctx, false); err != nil {
+			return err
+		}
+		if err := p.serve(ctx, "down"); err != nil {
+			return err
+		}
+		if err := down(); err != nil {
+			return err
+		}
+		if err := p.runner(ctx, "tokens-revoked"); err != nil {
+			return err
+		}
+	}
+	_, err := p.stop(ctx, false)
+	return err
 }

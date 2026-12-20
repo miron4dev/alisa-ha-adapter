@@ -53,11 +53,12 @@ type credentialState struct {
 
 // Client is bound to one configuration revision and safe for concurrent use.
 type Client struct {
-	origin   string
-	token    config.Secret
-	http     *http.Client // Fresh TLS connection per REST call (no idle leak or silent GET retry).
-	registry *device.Registry
-	stream   *stream
+	origin          string
+	token           config.Secret
+	http            *http.Client // Fresh TLS connection per REST call (no idle leak or silent GET retry).
+	registry        *device.Registry
+	stream          *stream
+	actionTransport func(*actionGuard, *http.Request) http.RoundTripper
 
 	// Both transports share one immutable credential. Closing done marks a
 	// permanent authentication failure and interrupts an active subscription.
@@ -130,7 +131,8 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 	}
 	return &Client{
 		origin: origin, token: ha.Token, http: client, registry: registry,
-		stream: &stream{thermostats: thermostats}, rejected: &credentialState{done: make(chan struct{})},
+		actionTransport: func(g *actionGuard, r *http.Request) http.RoundTripper { return g.transport(transport, r) },
+		stream:          &stream{thermostats: thermostats}, rejected: &credentialState{done: make(chan struct{})},
 	}, nil
 }
 
@@ -154,7 +156,7 @@ func statusError(method string, code int) error {
 // requestJSON uses the caller's bounded context. Once a complete response
 // has arrived, decode it even if cancellation races with EOF or decoding.
 // The caller decides whether that evidence can authorize success.
-func (c *Client) requestJSON(ctx context.Context, method, path string, body io.Reader, dst any, guard *writeGuard) error {
+func (c *Client) requestJSON(ctx context.Context, method, path string, body io.Reader, dst any, guard *actionGuard) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -174,15 +176,25 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body io.R
 		req.Header.Set("Content-Type", "application/json")
 		// A service body must never be rewindable, even on a stale connection.
 		req.GetBody = nil
+	}
+	if guard != nil {
 		client = &http.Client{
-			Transport:     guard.transport(c.http.Transport.(*http.Transport), req),
+			Transport:     c.actionTransport(guard, req),
 			CheckRedirect: c.http.CheckRedirect,
 		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if guard != nil {
+			if failure := authorizationFailure(err); failure != nil {
+				return failure
+			}
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, ErrDenied) {
+			return ErrDenied
 		}
 		if errors.Is(err, ErrUnauthorized) {
 			return ErrUnauthorized
@@ -208,7 +220,7 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body io.R
 	if resp.StatusCode == http.StatusUnauthorized {
 		c.reject()
 	}
-	if guard != nil {
+	if method == http.MethodPost {
 		// Only explicit auth, permission or endpoint refusals prove HA
 		// rejected the call before applying it. Redirects and 5xx are uncertain.
 		switch resp.StatusCode {

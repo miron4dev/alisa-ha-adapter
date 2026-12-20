@@ -27,18 +27,19 @@ type grantStore interface {
 // own short lock so stopping browser admission never waits for disk I/O.
 type Service struct {
 	pairing  *Pairing
+	skillID  string
 	secret   [32]byte
 	store    grantStore
 	mu       sync.Mutex
 	stopped  bool
-	requests map[*Identity]context.CancelFunc
+	requests map[*Identity]context.CancelCauseFunc
 	changed  chan struct{}
 }
 
 // NewService uses the same installation binding and clock as browser consent.
-func NewService(p *Pairing, secret config.Secret, store grantStore) *Service {
-	return &Service{pairing: p, secret: sha256.Sum256([]byte(secret)), store: store,
-		requests: make(map[*Identity]context.CancelFunc), changed: make(chan struct{}, 1)}
+func NewService(p *Pairing, y config.Yandex, store grantStore) *Service {
+	return &Service{pairing: p, skillID: y.SkillID, secret: sha256.Sum256([]byte(y.OAuthClientSecret)), store: store,
+		requests: make(map[*Identity]context.CancelCauseFunc), changed: make(chan struct{}, 1)}
 }
 
 func (*Service) String() string { return "[redacted]" }
@@ -56,6 +57,22 @@ var errUnchanged = errors.New("no grant change")
 func (s *Service) transact(ctx context.Context, change func(*storage.GrantTransaction, int64) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.transactLocked(ctx, change)
+}
+
+// OpenPairing orders private admission with expiry and revocation. An overdue
+// grant must finish its durable invalidation before a fresh window can exist.
+func (s *Service) OpenPairing(ctx context.Context) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.transactLocked(ctx, func(*storage.GrantTransaction, int64) error { return errUnchanged })
+	if err != nil || ctx.Err() != nil {
+		return ""
+	}
+	return s.pairing.Open()
+}
+
+func (s *Service) transactLocked(ctx context.Context, change func(*storage.GrantTransaction, int64) error) error {
 	if s.stopped {
 		return storage.ErrInvalid
 	}
@@ -71,7 +88,7 @@ func (s *Service) transact(ctx context.Context, change func(*storage.GrantTransa
 		return nil
 	}
 	if err != nil {
-		s.stopLocked()
+		s.stopLocked(storage.ErrInvalid)
 	}
 	select {
 	case s.changed <- struct{}{}:
@@ -80,25 +97,37 @@ func (s *Service) transact(ctx context.Context, change func(*storage.GrantTransa
 	return err
 }
 
-func (s *Service) cancelRequests() {
+func (s *Service) cancelRequests(cause error) {
 	for _, cancel := range s.requests {
-		cancel()
+		cancel(cause)
 	}
 	clear(s.requests)
 }
 
-func (s *Service) stopLocked() {
+func (s *Service) stopLocked(cause error) {
 	s.stopped = true
-	s.cancelRequests()
+	s.cancelRequests(cause)
 	s.pairing.Stop()
 }
 
 func (s *Service) invalidate(d *storage.GrantTransaction) {
-	s.cancelRequests()
+	s.cancelRequests(ErrDenied)
 	s.pairing.mu.Lock()
 	s.pairing.clearLocked()
 	s.pairing.mu.Unlock()
 	d.Grant = nil
+}
+
+// RevokeLocal also discards pending pairing when there is no durable link.
+func (s *Service) RevokeLocal(ctx context.Context) error {
+	return s.transact(ctx, func(tx *storage.GrantTransaction, _ int64) error {
+		linked := tx.Grant != nil
+		s.invalidate(tx)
+		if !linked {
+			return errUnchanged
+		}
+		return nil
+	})
 }
 
 // Revoke ends only the expected generation. A late completion from an old
@@ -119,7 +148,7 @@ func (s *Service) Run(ctx context.Context) error {
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.stopLocked()
+		s.stopLocked(context.Canceled)
 	}()
 	for {
 		var expires int64
@@ -167,7 +196,7 @@ func (s *Service) exchange(ctx context.Context, v url.Values) (tokens, error) {
 			if !ok {
 				return errUnchanged
 			}
-			s.cancelRequests()
+			s.cancelRequests(ErrDenied)
 			g = &storage.Grant{Binding: a.Binding, Generation: a.Generation, ConsumedCode: a.Digest}
 			d.Grant = g
 		} else {

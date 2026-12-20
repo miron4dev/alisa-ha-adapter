@@ -288,16 +288,18 @@ func (h *harness) queryRoomTemp(entity string) (string, bool) {
 	return string(raw), true
 }
 
+func allowWrite(_ context.Context, check func() error) error { return check() }
+
 func (h *harness) act(devID string, req thermostat.Request) homeassistant.ActionResult {
 	h.t.Helper()
 	ctx, cancel := homeassistant.WithBudget(h.t.Context())
 	defer cancel()
-	return h.client.ExecuteThermostatAction(ctx, devID, req)
+	return h.client.ExecuteThermostatAction(ctx, allowWrite, devID, req)
 }
 
 func (h *harness) actCtx(ctx context.Context, devID string, req thermostat.Request) homeassistant.ActionResult {
 	h.t.Helper()
-	return h.client.ExecuteThermostatAction(ctx, devID, req)
+	return h.client.ExecuteThermostatAction(ctx, allowWrite, devID, req)
 }
 
 func (h *harness) setPostConfirm(entity, state string, target any, extraAttrs map[string]any) {

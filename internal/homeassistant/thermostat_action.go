@@ -114,10 +114,18 @@ func (c *Client) ThermostatApproval(deviceID string) (thermostat.Approval, bool)
 
 // ExecuteThermostatAction validates, plans, executes and confirms one
 // authorized thermostat action within the shared 1.5s HA budget.
-func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, req thermostat.Request) ActionResult {
+func (c *Client) ExecuteThermostatAction(ctx context.Context, authorize Authorize, deviceID string, req thermostat.Request) (result ActionResult) {
 	ctx, cancel := WithBudget(ctx)
 	defer cancel()
 
+	// A terminal store failure or revocation also cancels the caller.
+	// net/http may report that cancellation before the writer returns.
+	defer func() {
+		if failure := authorizationFailure(context.Cause(ctx)); failure != nil && errors.Is(result.Err, context.Canceled) {
+			result.Err = failure
+			result.Code = actionErrorCode(failure)
+		}
+	}()
 	// 1. Static validation before locks or HA calls.
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
@@ -135,6 +143,9 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 	}
 
 	ts := c.stream.thermostats[entity]
+	if authorize == nil {
+		return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(ErrDenied), Approval: ts.currentApproval(), Err: ErrDenied}
+	}
 	if err := ctx.Err(); err != nil {
 		return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Approval: ts.currentApproval(), Err: err}
 	}
@@ -152,7 +163,7 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 	defer func() { <-ts.execLock }()
 
 	// 3. Plan (with optional targeted pre-read when ambiguous or revoked).
-	basis, plan, mode, err := c.planThermostatAction(ctx, d, entity, ts, req)
+	basis, plan, mode, err := c.planThermostatAction(ctx, authorize, d, entity, ts, req)
 	if err != nil {
 		return ActionResult{
 			Outcome:  OutcomeNotSent,
@@ -164,20 +175,21 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 	if plan.NoOp() {
 		// Recheck currency, eligibility and approved limits atomically with
 		// snapshot publication before returning no-op DONE.
-		c.stream.dispatch.RLock()
-		ts.mu.Lock()
-		stillValid := c.Current(basis.Snapshot, entity) &&
-			!ts.eligibilityRevoked && !ts.gridBlocked && !ts.corruptApproval &&
-			ts.verifiedLocked(basis) && plan.TargetAllowed(ts.approved)
-		appr := ts.approved
-		ctxErr := ctx.Err()
-		ts.mu.Unlock()
-		c.stream.dispatch.RUnlock()
-		if ctxErr != nil {
-			return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(ctxErr), Approval: appr, Err: ctxErr}
-		}
-		if !stillValid {
-			return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Approval: appr, Err: thermostat.ErrUnavailable}
+		var appr thermostat.Approval
+		err := authorize.check(ctx, func() error {
+			c.stream.dispatch.RLock()
+			defer c.stream.dispatch.RUnlock()
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			appr = ts.approved
+			if !c.Current(basis.Snapshot, entity) || ts.eligibilityRevoked || ts.gridBlocked || ts.corruptApproval ||
+				!ts.verifiedLocked(basis) || !plan.TargetAllowed(ts.approved) {
+				return thermostat.ErrUnavailable
+			}
+			return ctx.Err()
+		})
+		if err != nil {
+			return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(err), Approval: ts.currentApproval(), Err: err}
 		}
 		return ActionResult{Outcome: OutcomeDone, Target: plan.Target, Approval: appr}
 	}
@@ -210,7 +222,7 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 		return nil
 	}
 
-	postRes, postErr := c.setTemperature(ctx, deviceID, plan, basis.Snapshot, preWire)
+	postRes, postErr := c.setTemperature(ctx, deviceID, plan, basis.Snapshot, authorize, preWire)
 	if postErr != nil {
 		outcome := OutcomeUncertain
 		switch {
@@ -223,7 +235,7 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 	}
 
 	// 5. Confirm via POST evidence, WS event, or at most one bounded GET.
-	outcome, src, confirmErr := c.confirmThermostatWrite(ctx, entity, ts, basis, plan, mode, postRes.Changed, w)
+	outcome, src, confirmErr := c.confirmThermostatWrite(ctx, authorize, entity, ts, basis, plan, mode, postRes.Changed, w)
 	return c.finishThermostatWrite(ctx, entity, ts, basis, w, outcome, src, confirmErr)
 }
 
@@ -261,7 +273,7 @@ func (ts *thermostatState) verifiedLocked(basis thermostatBasis) bool {
 	return ts.verifiedGen == basis.generation && ts.unitRev == basis.unitRev
 }
 
-func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, entity string, ts *thermostatState, req thermostat.Request) (thermostatBasis, thermostat.Plan, string, error) {
+func (c *Client) planThermostatAction(ctx context.Context, authorize Authorize, d *device.Device, entity string, ts *thermostatState, req thermostat.Request) (thermostatBasis, thermostat.Plan, string, error) {
 	c.stream.dispatch.RLock()
 	live := c.live()
 	ts.mu.Lock()
@@ -317,7 +329,7 @@ func (c *Client) planThermostatAction(ctx context.Context, d *device.Device, ent
 	if err := ctx.Err(); err != nil {
 		return thermostatBasis{}, thermostat.Plan{}, "", err
 	}
-	readEntity, err := c.readState(ctx, entity)
+	readEntity, err := c.readState(ctx, entity, &actionGuard{client: c, authorize: authorize})
 
 	// Validate the read and update eligibility as one operation relative to
 	// incoming stream events and unit changes.
@@ -446,7 +458,7 @@ func (c *Client) validateWriteLocked(entity string, ts *thermostatState, basis t
 	return nil
 }
 
-func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *climate.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
+func (c *Client) confirmThermostatWrite(ctx context.Context, authorize Authorize, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *climate.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
 	checkLive := func() (ws wsReport, err error) {
 		c.stream.dispatch.RLock()
 		defer c.stream.dispatch.RUnlock()
@@ -490,7 +502,7 @@ func (c *Client) confirmThermostatWrite(ctx context.Context, entity string, ts *
 	}
 	readDone := make(chan readResult, 1)
 	go func() {
-		e, rerr := c.readState(readCtx, entity)
+		e, rerr := c.readState(readCtx, entity, &actionGuard{client: c, authorize: authorize})
 		readDone <- readResult{entity: e, err: rerr}
 	}()
 

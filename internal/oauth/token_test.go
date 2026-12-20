@@ -47,7 +47,7 @@ func openService(t *testing.T, c *config.Config, p *Pairing) *Service {
 	store, err := storage.Open(c)
 	mustOK(t, err)
 	t.Cleanup(store.Close)
-	return NewService(p, testSecret, store)
+	return NewService(p, config.Yandex{SkillID: "test", OAuthClientSecret: testSecret}, store)
 }
 
 func restart(t *testing.T, s *Service, c *config.Config) *Service {
@@ -68,7 +68,7 @@ func snapshot(t *testing.T, s *Service) storage.Snapshot {
 
 func authorizeCode(t *testing.T, s *Service, extra string) string {
 	t.Helper()
-	pin := s.pairing.Open()
+	pin := s.OpenPairing(t.Context())
 	cookie, csrf := getForm(t, s.pairing, query+extra, 200)
 	w := post(s.pairing, cookie, "csrf="+csrf+"&code="+pin)
 	loc, err := url.Parse(w.Header().Get("Location"))
@@ -215,6 +215,8 @@ func TestBearerRejectsQueryAccessToken(t *testing.T) {
 		want   int
 	}{
 		{"/v1.0/user/devices?access_token=other", "Bearer " + first.Access, 400},
+		{"/v1.0/user/devices?ACCESS_TOKEN=other", "Bearer " + first.Access, 400},
+		{"/v1.0/user/devices?foo=1&%66oo=2", "Bearer " + first.Access, 400},
 		{"/v1.0/user/devices?%61ccess_token=other", "Bearer " + first.Access, 400},
 		{"/v1.0/user/devices?access_token=" + first.Access, "Bearer " + first.Access, 400},
 		{"/v1.0/user/devices?access_token=" + first.Access, "", 400},

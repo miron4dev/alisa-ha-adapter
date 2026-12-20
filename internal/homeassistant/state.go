@@ -56,7 +56,7 @@ func (c *Client) TemperatureUnit(ctx context.Context) (string, error) {
 func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {
 	ctx, cancel := WithBudget(ctx)
 	defer cancel()
-	e, err := c.readState(ctx, id)
+	e, err := c.readState(ctx, id, nil)
 	if err != nil {
 		return climate.Entity{}, err
 	}
@@ -68,12 +68,12 @@ func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {
 
 // readState preserves validated bounds from both preliminary and confirming
 // GETs even on cancellation. The caller owns the budget and success decision.
-func (c *Client) readState(ctx context.Context, id string) (climate.Entity, error) {
+func (c *Client) readState(ctx context.Context, id string, guard *actionGuard) (climate.Entity, error) {
 	if len(c.registry.Dependents(id)) == 0 {
 		return climate.Entity{}, ErrDenied
 	}
 	var s state
-	if err := c.requestJSON(ctx, http.MethodGet, "/api/states/"+id, nil, &s, nil); err != nil {
+	if err := c.requestJSON(ctx, http.MethodGet, "/api/states/"+id, nil, &s, guard); err != nil {
 		return climate.Entity{}, err
 	}
 	if !s.valid() || s.EntityID != id {

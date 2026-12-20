@@ -136,9 +136,10 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 		check(r)
 	}
 	for _, credentials := range [][]string{{"Bearer a", "Bearer b"}, {"Bearer a, Basic b"}, {"Bearer a Bearer b"}} {
-		r := request("GET", discovery, "")
-		r.Header["Authorization"] = credentials
-		check(r)
+		for _, r := range []*http.Request{request("GET", discovery, ""), request("POST", "/v1.0/user/unlink", "")} {
+			r.Header["Authorization"] = credentials
+			check(r)
+		}
 	}
 	for _, body := range []string{"", "{", "{}", "null", validQuery + "{}", validQuery + "x",
 		`{"devices":[]}`, `{"devices":[{}]}`, `{"Devices":[{"id":"a"}]}`,
@@ -157,6 +158,9 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 		r := request("POST", query, validQuery)
 		r.Header["Content-Type"] = types
 		check(r)
+	}
+	for _, suffix := range []string{"?foo=bar", "?", "?foo=1&%66oo=2", "?ACCESS_TOKEN=other", "?access_token=other"} {
+		check(request("POST", "/v1.0/user/unlink"+suffix, ""))
 	}
 	check(request("POST", "/oauth/token", strings.Repeat("a", 65537)))
 	check(request("HEAD", "/v1.0", strings.Repeat("a", 65537)))
