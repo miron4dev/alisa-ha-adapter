@@ -59,20 +59,22 @@ type Grant struct {
 	Spent          []Digest `json:"spent,omitempty"`
 }
 
-// GrantTransaction exposes a private copy of current credentials. Spent
-// digests are read-only and stay outside Grant.Spent during the callback.
+// GrantTransaction exposes a private copy of current credentials and the
+// active link's persisted discovery descriptor fingerprint. Spent digests are
+// read-only and stay outside Grant.Spent during the callback.
 type GrantTransaction struct {
-	Grant   *Grant
-	history []Digest
+	Grant      *Grant
+	Descriptor Digest
+	history    []Digest
 }
 
-func newGrantTransaction(g *Grant) GrantTransaction {
+func newGrantTransaction(g *Grant, descriptor Digest) GrantTransaction {
 	if g == nil {
 		return GrantTransaction{}
 	}
 	current := *g
 	current.Spent = nil
-	return GrantTransaction{Grant: &current, history: g.Spent}
+	return GrantTransaction{Grant: &current, Descriptor: descriptor, history: g.Spent}
 }
 
 // Full reports whether rotation would exceed the family limit.

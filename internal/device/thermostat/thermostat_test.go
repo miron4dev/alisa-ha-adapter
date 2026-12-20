@@ -417,3 +417,71 @@ func TestWriteForPreciseTarget(t *testing.T) {
 		t.Errorf("precise write = %+v, %v", w, ok)
 	}
 }
+
+func TestQuery(t *testing.T) {
+	heat := fixture(t, "heat")
+	cool := fixture(t, "heat")
+	cool.State = "cool"
+	cool.Attributes = map[string]json.RawMessage{
+		"temperature":         json.RawMessage("19.50"),
+		"current_temperature": json.RawMessage("23.4"),
+		"supported_features":  json.RawMessage("385"),
+		"hvac_modes":          json.RawMessage(`["off","cool"]`),
+	}
+	negZero := with(heat, "temperature", "-0.0")
+	stale := heat
+	stale.Current = false
+	unverifiedUnit := heat
+	unverifiedUnit.Unit = ""
+	fahrenheit := heat
+	fahrenheit.Unit = "°F"
+	unknownMode := heat
+	unknownMode.State = "unknown"
+	emptyState := heat
+	emptyState.State = ""
+	missingTarget := with(heat, "temperature", "null")
+	delete(missingTarget.Attributes, "temperature")
+	missingFeatures := with(heat, "supported_features", "null")
+	delete(missingFeatures.Attributes, "supported_features")
+
+	cases := []struct {
+		name string
+		s    Snapshot
+		want json.Number
+		err  error
+	}{
+		{"heat canonical", heat, "21", nil},
+		{"cool canonical", cool, "19.5", nil},
+		{"negative zero", negZero, "0", nil},
+		{"explicit matching unit", with(heat, "temperature_unit", `"°C"`), "21", nil},
+		{"stale snapshot", stale, "", ErrUnavailable},
+		{"unavailable", fixture(t, "unavailable"), "", ErrUnavailable},
+		{"unknown state", unknownMode, "", ErrUnavailable},
+		{"empty state", emptyState, "", ErrUnavailable},
+		{"unverified HA unit", unverifiedUnit, "", ErrUnavailable},
+		{"fahrenheit HA unit", fahrenheit, "", ErrMetadata},
+		{"conflicting entity unit", with(heat, "temperature_unit", `"°F"`), "", ErrMetadata},
+		{"off with null target", fixture(t, "off"), "", ErrOff},
+		{"off with numeric target", with(fixture(t, "off"), "temperature", "21"), "", ErrOff},
+		{"range-only while off quarantined", with(fixture(t, "off"), "supported_features", "386"), "", ErrMode},
+		{"no target feature quarantined", with(heat, "supported_features", "2"), "", ErrMode},
+		{"missing supported_features quarantined", missingFeatures, "", ErrMetadata},
+		{"unsupported hvac_modes quarantined", with(heat, "hvac_modes", `["off","auto"]`), "", ErrMode},
+		{"active mode absent from hvac_modes quarantined", with(heat, "hvac_modes", `["off","cool"]`), "", ErrMetadata},
+		{"heat_cool dual target", fixture(t, "heat_cool"), "", ErrMode},
+		{"range_only auto mode", fixture(t, "range_only"), "", ErrMode},
+		{"heat with dual target attr", with(heat, "target_temp_low", "18"), "", ErrMode},
+		{"null target never uses current_temperature", with(heat, "temperature", "null"), "", ErrUnconfirmed},
+		{"missing target never uses current_temperature", missingTarget, "", ErrUnconfirmed},
+		{"string target rejected", with(heat, "temperature", `"21"`), "", ErrUnconfirmed},
+		{"overwide target rejected", with(heat, "temperature", "20.12345678901234567"), "", ErrUnconfirmed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Query(tc.s)
+			if !errors.Is(err, tc.err) || got != tc.want {
+				t.Errorf("Query() = (%q, %v), want (%q, %v)", got, err, tc.want, tc.err)
+			}
+		})
+	}
+}

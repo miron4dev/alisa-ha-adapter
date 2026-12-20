@@ -13,6 +13,7 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
 )
@@ -22,11 +23,18 @@ type adapter struct {
 	ha       *homeassistant.Client
 	store    *storage.Store
 	identity storage.Digest
+	grants   *oauth.Service
 	public   *yandex.Server
 	log      *slog.Logger
 	status   atomic.Pointer[observation]
-	savedMu  sync.Mutex
-	saved    map[string]thermostat.Approval
+
+	savedMu sync.Mutex
+	saved   map[string]thermostat.Approval
+
+	descriptorMu      sync.Mutex
+	discoveryMu       sync.Mutex
+	signaledDiscovery storage.Digest
+	onDiscoveryChange func(storage.Digest)
 }
 
 // The installation digest has fixed width. The validated origin and client
@@ -57,12 +65,14 @@ func (a *adapter) restore(ctx context.Context, c *config.Config) error {
 	if err := a.ha.RestoreApprovals(restored); err != nil {
 		return err
 	}
-	return a.persistLimits(ctx)
+	_, _, err = a.syncLimits(ctx)
+	return err
 }
 
-// Rebuild from the approved ranges, never from unverified HA attributes.
-// This also discards removed bindings and explicitly revised limits.
-func (a *adapter) persistLimits(ctx context.Context) error {
+// syncLimits persists approved ranges from the live thermostat layer and
+// returns an isolated copy of the saved approvals. It also discards removed
+// bindings and explicitly revised limits.
+func (a *adapter) syncLimits(ctx context.Context) (map[string]thermostat.Approval, bool, error) {
 	a.savedMu.Lock()
 	defer a.savedMu.Unlock()
 	next := make(map[string]thermostat.Approval)
@@ -72,20 +82,76 @@ func (a *adapter) persistLimits(ctx context.Context) error {
 		}
 	}
 	if maps.Equal(next, a.saved) {
-		return nil
+		return maps.Clone(a.saved), false, nil
 	}
 	if err := a.store.Update(ctx, func(data *storage.Data) error {
 		data.Approvals = next
 		return nil
 	}); err != nil {
-		return err
+		return nil, false, err
 	}
 	a.saved = next
+	return maps.Clone(a.saved), true, nil
+}
+
+// persistLimits commits narrowed approvals and signals visible descriptor
+// changes to delivery when linked.
+func (a *adapter) persistLimits(ctx context.Context) error {
+	approvals, changed, err := a.syncLimits(ctx)
+	if err != nil {
+		return err
+	}
+	if changed && ctx.Err() == nil {
+		a.checkDiscoveryChange(ctx, approvals)
+	}
 	return nil
+}
+
+func (a *adapter) savedApprovals() map[string]thermostat.Approval {
+	a.savedMu.Lock()
+	defer a.savedMu.Unlock()
+	return maps.Clone(a.saved)
 }
 
 func (a *adapter) savedApproval(id string) thermostat.Approval {
 	a.savedMu.Lock()
 	defer a.savedMu.Unlock()
 	return a.saved[id]
+}
+
+// checkDiscoveryChange compares the current compiled discovery fingerprint
+// against the persisted per-link baseline and signals delivery once per
+// distinct visible change.
+func (a *adapter) checkDiscoveryChange(ctx context.Context, approvals map[string]thermostat.Approval) {
+	v, err := a.store.Read(ctx)
+	if err != nil || v.Data.Grant == nil || v.Data.Grant.RefreshExpires <= time.Now().Unix() || v.Data.Notifications.Descriptor == (storage.Digest{}) {
+		a.discoveryMu.Lock()
+		a.signaledDiscovery = storage.Digest{}
+		a.discoveryMu.Unlock()
+		return
+	}
+	fp, err := a.reg.DiscoveryFingerprint(thermostat.Ranges(a.reg, approvals))
+	if err != nil {
+		return
+	}
+	if fp == v.Data.Notifications.Descriptor {
+		a.discoveryMu.Lock()
+		a.signaledDiscovery = storage.Digest{}
+		a.discoveryMu.Unlock()
+		return
+	}
+	a.discoveryMu.Lock()
+	if fp == a.signaledDiscovery {
+		a.discoveryMu.Unlock()
+		return
+	}
+	a.signaledDiscovery = fp
+	cb := a.onDiscoveryChange
+	a.discoveryMu.Unlock()
+	if a.log != nil {
+		a.log.Info("discovery_changed")
+	}
+	if cb != nil {
+		cb(fp)
+	}
 }

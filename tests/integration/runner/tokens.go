@@ -160,16 +160,29 @@ func bearerCheckRequest(client *http.Client, query string, wantStatus int, authH
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
-	_, err = io.ReadAll(io.LimitReader(res.Body, 4096))
-	if err != nil || res.StatusCode != wantStatus || res.Header.Get("Cache-Control") != "no-store" ||
+	body, err := io.ReadAll(io.LimitReader(res.Body, 5001))
+	if err != nil || len(body) > 5000 || res.StatusCode != wantStatus || res.Header.Get("Cache-Control") != "no-store" ||
 		res.Header.Get("X-Content-Type-Options") != "nosniff" || res.Header.Get("Location") != "" {
 		return errAssertion
 	}
 	if wantStatus == 401 && res.Header.Get("WWW-Authenticate") != "Bearer" {
 		return errAssertion
 	}
-	if wantStatus == 404 && res.Header.Get("WWW-Authenticate") != "" {
-		return errAssertion
+	if wantStatus == 200 {
+		if res.Header.Get("WWW-Authenticate") != "" || res.Header.Get("Content-Type") != "application/json" {
+			return errAssertion
+		}
+		var disc struct {
+			RequestID string `json:"request_id"`
+			Payload   struct {
+				UserID  string `json:"user_id"`
+				Devices []any  `json:"devices"`
+			} `json:"payload"`
+		}
+		if jsonv2.Unmarshal(body, &disc, jsonv2.RejectUnknownMembers(true)) != nil ||
+			disc.RequestID != "mir38-bearer-probe" || disc.Payload.UserID != "owner" || len(disc.Payload.Devices) == 0 {
+			return errAssertion
+		}
 	}
 	return nil
 }
@@ -191,7 +204,7 @@ func bearerQueryChecks(client *http.Client, access string) error {
 	if err := bearerCheckRequest(client, "?code=noncredential", 401, "Bearer invalid"); err != nil {
 		return err
 	}
-	return bearerCheck(client, access, 404)
+	return bearerCheck(client, access, 200)
 }
 
 func approveCode(client *http.Client, withPKCE bool) (string, error) {
@@ -302,7 +315,7 @@ func tokenScenario(step string) error {
 		if err := bearerCheck(client, g1.Access, 401); err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g2.Access, 404); err != nil {
+		if err := bearerCheck(client, g2.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("g2", g2)
@@ -311,7 +324,7 @@ func tokenScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g2.Access, 404); err != nil {
+		if err := bearerCheck(client, g2.Access, 200); err != nil {
 			return err
 		}
 		code, err := approveCode(client, true)
@@ -331,7 +344,7 @@ func tokenScenario(step string) error {
 		if err := bearerCheck(client, g2.Access, 401); err != nil {
 			return err
 		}
-		if err := bearerCheck(client, issued.Access, 404); err != nil {
+		if err := bearerCheck(client, issued.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("g3", savedGrant{Code: code, Access: issued.Access, Refresh: issued.Refresh})
@@ -360,7 +373,7 @@ func tokenScenario(step string) error {
 		if err := bearerCheck(client, g4.Access, 401); err != nil {
 			return err
 		}
-		if err := bearerCheck(client, rotated.Access, 404); err != nil {
+		if err := bearerCheck(client, rotated.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("active", savedGrant{Code: g4.Code, Access: rotated.Access, Refresh: rotated.Refresh})
@@ -415,7 +428,7 @@ func replayAfterRestart(client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	if err := bearerCheck(client, current.Access, 404); err != nil {
+	if err := bearerCheck(client, current.Access, 200); err != nil {
 		return err
 	}
 	const prefix = "grant_type=refresh_token&refresh_token="
@@ -426,7 +439,7 @@ func replayAfterRestart(client *http.Client) error {
 	if _, failure := tokenPost(client, "grant_type=authorization_code&redirect_uri="+url.QueryEscape(redirect)+"&code="+old.Code, "form"); failure != "invalid_grant" {
 		return errAssertion
 	}
-	if err := bearerCheck(client, current.Access, 404); err != nil {
+	if err := bearerCheck(client, current.Access, 200); err != nil {
 		return err
 	}
 	type result struct {

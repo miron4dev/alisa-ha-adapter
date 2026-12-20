@@ -102,10 +102,13 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
 	pairing := oauth.NewPairing(c.Yandex.OAuthClientID, a.identity)
 	grants := oauth.NewService(pairing, c.Yandex, a.store)
+	a.grants = grants
 	mux := http.NewServeMux()
 	mux.HandleFunc("/oauth/authorize", pairing.Authorize)
 	mux.HandleFunc("/oauth/token", grants.Token)
 	mux.HandleFunc("POST /v1.0/user/unlink", grants.Unlink)
+	mux.HandleFunc("GET /v1.0/user/devices", grants.User(a.discovery))
+	mux.HandleFunc("POST /v1.0/user/devices/query", grants.User(a.query))
 	mux.HandleFunc("/v1.0/user/", grants.User(func(w http.ResponseWriter, r *http.Request, _ oauth.Identity) {
 		http.NotFound(w, r)
 	}))
@@ -113,6 +116,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	control := controlServer(a.health, grants.OpenPairing, grants.RevokeLocal)
 	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
+	a.checkDiscoveryChange(worker, a.savedApprovals())
 	// Collect both Serve loops (including the certificate reloader), both
 	// HTTP drains, grant expiry and the HA monitor under one deadline.
 	done := make(chan runFault, 6)

@@ -77,6 +77,8 @@ func (c *Client) VerifySubscriptionUnit(ctx context.Context, generation int64) (
 		return unit, thermostat.ErrUnavailable
 	}
 	c.stream.unitApplied = check
+	c.stream.unitGen = generation
+	c.stream.unit = unit
 	for entity, ts := range c.stream.thermostats {
 		ts.mu.Lock()
 		if unit != device.Temperature.Unit().HA {

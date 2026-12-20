@@ -58,7 +58,7 @@ func replayScenario(step string) error {
 		if failure != "" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, rot.Access, 404); err != nil {
+		if err := bearerCheck(client, rot.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("gA2", savedGrant{Code: gA.Code, Access: rot.Access, Refresh: rot.Refresh})
@@ -74,7 +74,7 @@ func replayScenario(step string) error {
 		if failure != "" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, rot.Access, 404); err != nil {
+		if err := bearerCheck(client, rot.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("gA3", savedGrant{Code: gA2.Code, Access: rot.Access, Refresh: rot.Refresh})
@@ -87,7 +87,7 @@ func replayScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gA3.Access, 404); err != nil {
+		if err := bearerCheck(client, gA3.Access, 200); err != nil {
 			return err
 		}
 		if _, failure := tokenPost(client, refreshExchangeBody(gA.Refresh), "basic"); failure != "invalid_grant" {
@@ -112,7 +112,7 @@ func replayScenario(step string) error {
 		if failure != "" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, rot.Access, 404); err != nil {
+		if err := bearerCheck(client, rot.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("gB2", savedGrant{Code: gB.Code, Access: rot.Access, Refresh: rot.Refresh})
@@ -139,7 +139,7 @@ func replayScenario(step string) error {
 		if _, failure := tokenPost(client, codeExchangeBody(string(unredeemed), true), "basic"); failure != "invalid_grant" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, gB2.Access, 404); err != nil {
+		if err := bearerCheck(client, gB2.Access, 200); err != nil {
 			return err
 		}
 		// Consumed code replayed past its 60s lifetime must still revoke the active family.
@@ -158,7 +158,7 @@ func replayScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gC.Access, 404); err != nil {
+		if err := bearerCheck(client, gC.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("gC", gC)
@@ -170,14 +170,14 @@ func replayScenario(step string) error {
 		if _, failure := tokenPost(client, refreshExchangeBody(randomToken()), "basic"); failure != "invalid_grant" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, gC.Access, 404); err != nil {
+		if err := bearerCheck(client, gC.Access, 200); err != nil {
 			return err
 		}
 		rot, failure := tokenPost(client, refreshExchangeBody(gC.Refresh), "basic")
 		if failure != "" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, rot.Access, 404); err != nil {
+		if err := bearerCheck(client, rot.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("gC2", savedGrant{Code: gC.Code, Access: rot.Access, Refresh: rot.Refresh})
@@ -190,7 +190,7 @@ func replayScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gC2.Access, 404); err != nil {
+		if err := bearerCheck(client, gC2.Access, 200); err != nil {
 			return err
 		}
 		if _, failure := tokenPost(client, refreshExchangeBody(string(oldest)), "basic"); failure != "invalid_grant" {
@@ -208,7 +208,7 @@ func replayScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gD.Access, 404); err != nil {
+		if err := bearerCheck(client, gD.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("gD", gD)
@@ -217,14 +217,14 @@ func replayScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gD.Access, 404); err != nil {
+		if err := bearerCheck(client, gD.Access, 200); err != nil {
 			return err
 		}
 		// Unknown token at capacity must not revoke the family.
 		if _, failure := tokenPost(client, refreshExchangeBody(randomToken()), "basic"); failure != "invalid_grant" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, gD.Access, 404); err != nil {
+		if err := bearerCheck(client, gD.Access, 200); err != nil {
 			return err
 		}
 		// Valid rotation at 4,096 must return invalid_grant and durably revoke the family.
@@ -275,7 +275,7 @@ func replayScenario(step string) error {
 		if err := bearerCheck(client, gE.Access, 401); err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gF.Access, 404); err != nil {
+		if err := bearerCheck(client, gF.Access, 200); err != nil {
 			return err
 		}
 		rot, failure := tokenPost(client, refreshExchangeBody(gF.Refresh), "form")
@@ -323,7 +323,7 @@ func replayScenario(step string) error {
 		if err := bearerCheck(client, gG.Access, 401); err != nil {
 			return err
 		}
-		if err := bearerCheck(client, gH.Access, 404); err != nil {
+		if err := bearerCheck(client, gH.Access, 200); err != nil {
 			return err
 		}
 		if _, failure := tokenPost(client, refreshExchangeBody(gH.Refresh), "basic"); failure != "" {
@@ -347,7 +347,7 @@ func restoreScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g.Access, 404); err != nil {
+		if err := bearerCheck(client, g.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("r1", g)
@@ -356,7 +356,7 @@ func restoreScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		return bearerCheck(client, g.Access, 404)
+		return bearerCheck(client, g.Access, 200)
 	case "unlink1":
 		g, err := loadGrant("r1")
 		if err != nil {
@@ -392,7 +392,7 @@ func restoreScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g.Access, 404); err != nil {
+		if err := bearerCheck(client, g.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("r2", g)
@@ -401,7 +401,7 @@ func restoreScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		return bearerCheck(client, g.Access, 404)
+		return bearerCheck(client, g.Access, 200)
 	case "rotate2":
 		g, err := loadGrant("r2")
 		if err != nil {
@@ -414,7 +414,7 @@ func restoreScenario(step string) error {
 		if err := bearerCheck(client, g.Access, 401); err != nil {
 			return err
 		}
-		if err := bearerCheck(client, rot.Access, 404); err != nil {
+		if err := bearerCheck(client, rot.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("r3", savedGrant{Code: g.Code, Access: rot.Access, Refresh: rot.Refresh})
@@ -446,7 +446,7 @@ func restoreScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g.Access, 404); err != nil {
+		if err := bearerCheck(client, g.Access, 200); err != nil {
 			return err
 		}
 		if _, failure := tokenPost(client, refreshExchangeBody(g.Refresh), "basic"); failure != "" {
@@ -470,7 +470,7 @@ func identityScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g.Access, 404); err != nil {
+		if err := bearerCheck(client, g.Access, 200); err != nil {
 			return err
 		}
 		return saveGrant("id-cur", g)
@@ -479,7 +479,7 @@ func identityScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g.Access, 404); err != nil {
+		if err := bearerCheck(client, g.Access, 200); err != nil {
 			return err
 		}
 		// Old client secret must fail without revoking the preserved link.
@@ -493,7 +493,7 @@ func identityScenario(step string) error {
 		if failure != "" {
 			return errAssertion
 		}
-		if err := bearerCheck(client, rot.Access, 404); err != nil {
+		if err := bearerCheck(client, rot.Access, 200); err != nil {
 			return err
 		}
 		g.Access, g.Refresh = rot.Access, rot.Refresh
@@ -536,7 +536,7 @@ func identityScenario(step string) error {
 		if err != nil {
 			return err
 		}
-		if err := bearerCheck(client, g.Access, 404); err != nil {
+		if err := bearerCheck(client, g.Access, 200); err != nil {
 			return err
 		}
 		if _, failure := tokenPost(client, refreshExchangeBody(g.Refresh), "basic"); failure != "" {

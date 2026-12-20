@@ -621,3 +621,69 @@ func TestNeedsTemperatureUnit(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoveryFingerprint(t *testing.T) {
+	base := load(t, "household")
+	r1 := mustCompile(t, base)
+	body1, fp1, err := r1.DiscoveryWithFingerprint("req-1", approved(r1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, fp2, err := r1.DiscoveryWithFingerprint("req-2-different", approved(r1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(body1, body2) {
+		t.Fatal("different request IDs produced identical discovery body")
+	}
+	if fp1 != fp2 {
+		t.Fatal("request ID changed discovery fingerprint")
+	}
+	fpOnly, err := r1.DiscoveryFingerprint(approved(r1))
+	if err != nil || fpOnly != fp1 {
+		t.Fatalf("DiscoveryFingerprint = %x (%v), want %x", fpOnly, err, fp1)
+	}
+
+	// Internal HA binding replacement keeps visible discovery fingerprint unchanged.
+	replaced := load(t, "household")
+	replaced[0].Entity = "climate.replacement"
+	replaced[1].Properties["co2_level"] = config.Reading{Primary: sel("sensor.replacement_co2", "")}
+	rReplaced := mustCompile(t, replaced)
+	fpReplaced, err := rReplaced.DiscoveryFingerprint(approved(rReplaced))
+	if err != nil || fpReplaced != fp1 {
+		t.Fatalf("entity replacement changed discovery fingerprint: %v", err)
+	}
+
+	// Visible changes (name, room, range, removed property/device, order) change the fingerprint.
+	narrowed := func(id string) (Range, bool) {
+		if id == "living-heat" {
+			return Range{"17", "23", "0.5"}, true
+		}
+		return Range{}, false
+	}
+	if fpNarrow, err := r1.DiscoveryFingerprint(narrowed); err != nil || fpNarrow == fp1 {
+		t.Fatalf("narrowed range kept fingerprint: %v", err)
+	}
+	renamed := load(t, "household")
+	renamed[0].Name = "Radiator"
+	rRenamed := mustCompile(t, renamed)
+	if fpRenamed, err := rRenamed.DiscoveryFingerprint(approved(rRenamed)); err != nil || fpRenamed == fp1 {
+		t.Fatalf("rename kept fingerprint: %v", err)
+	}
+	reordered := []config.Device{base[1], base[0]}
+	rReordered := mustCompile(t, reordered)
+	if fpReordered, err := rReordered.DiscoveryFingerprint(approved(rReordered)); err != nil || fpReordered == fp1 {
+		t.Fatalf("reordering devices kept fingerprint: %v", err)
+	}
+
+	// Unvalidated thermostat range fails with ErrNoDescriptor.
+	if _, err := r1.DiscoveryFingerprint(nil); !errors.Is(err, ErrNoDescriptor) {
+		t.Fatalf("nil ranges: got %v, want ErrNoDescriptor", err)
+	}
+	if _, _, err := r1.DiscoveryWithFingerprint("id", nil); !errors.Is(err, ErrNoDescriptor) {
+		t.Fatalf("DiscoveryWithFingerprint nil ranges: got %v, want ErrNoDescriptor", err)
+	}
+	if _, _, err := r1.DiscoveryWithFingerprint(strings.Repeat("x", MaxResponse), approved(r1)); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("oversized DiscoveryWithFingerprint: got %v, want ErrTooLarge", err)
+	}
+}

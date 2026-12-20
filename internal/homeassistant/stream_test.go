@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
@@ -288,4 +289,88 @@ func TestStreamEventBeforeResult(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || seen != 1 {
 		t.Fatalf("err=%v seen=%d", err, seen)
 	}
+}
+
+func TestLiveSnapshotUnitLifecycle(t *testing.T) {
+	unitCh := make(chan string, 2)
+	unitCh <- "°C"
+	unitCh <- "°F"
+	sim := simulator.New("ha-token", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/config" {
+			t.Errorf("unexpected REST path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprintf(w, `{"unit_system":{"temperature":%q}}`, <-unitCh)
+	}))
+	drop1 := make(chan struct{})
+	sim.Reset([]simulator.Session{
+		{Frames: []simulator.Frame{simulator.ThermostatSnapshot(heater, 21)}, Close: drop1},
+		{Frames: []simulator.Frame{simulator.ThermostatSnapshot(heater, 22)}},
+	})
+	server := httptest.NewTLSServer(sim)
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { sim.Reset(nil) })
+
+	reg, err := device.Compile([]config.Device{
+		{ID: "heater", Type: config.Thermostat, Name: "Heater", Room: "Room", Entity: heater, Min: "16", Max: "24"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ha := config.HomeAssistant{URL: server.URL, Token: "ha-token", Roots: x509.NewCertPool()}
+	ha.Roots.AddCert(server.Certificate())
+	c, err := New(ha, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap, unit := c.LiveSnapshot(); snap.Generation() != 0 || unit != "" {
+		t.Fatalf("disconnected LiveSnapshot = (%d, %q), want (0, empty)", snap.Generation(), unit)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	updates := make(chan StreamUpdate, 4)
+	done := make(chan error, 1)
+	timing := streamTiming{time.Second, time.Second, time.Second, func(time.Duration) time.Duration { return 10 * time.Millisecond }}
+	go func() {
+		done <- c.runStream(ctx, func(u StreamUpdate) { updates <- u }, timing)
+	}()
+
+	u1 := <-updates
+	if u1.Snapshot.Generation() != 1 {
+		t.Fatalf("expected gen 1, got %d", u1.Snapshot.Generation())
+	}
+	// Before VerifySubscriptionUnit, LiveSnapshot reports gen 1 with empty unit.
+	if snap, unit := c.LiveSnapshot(); snap.Generation() != 1 || unit != "" {
+		t.Fatalf("before verify: LiveSnapshot = (%d, %q), want (1, empty)", snap.Generation(), unit)
+	}
+	if unit, err := c.VerifySubscriptionUnit(ctx, 1); err != nil || unit != "°C" {
+		t.Fatalf("VerifySubscriptionUnit(1) = (%q, %v)", unit, err)
+	}
+	if snap, unit := c.LiveSnapshot(); snap.Generation() != 1 || unit != "°C" {
+		t.Fatalf("after verify: LiveSnapshot = (%d, %q), want (1, °C)", snap.Generation(), unit)
+	}
+
+	// Disconnect clears both snapshot and verified unit; reconnect must not inherit gen 1's unit.
+	close(drop1)
+	uLoss := <-updates
+	if uLoss.Snapshot.Generation() != 0 {
+		t.Fatalf("expected disconnect update, got gen %d", uLoss.Snapshot.Generation())
+	}
+	u2 := <-updates
+	if u2.Snapshot.Generation() != 2 {
+		t.Fatalf("expected gen 2, got %d", u2.Snapshot.Generation())
+	}
+	if snap, unit := c.LiveSnapshot(); snap.Generation() != 2 || unit != "" {
+		t.Fatalf("gen 2 before verify: LiveSnapshot = (%d, %q), want (2, empty)", snap.Generation(), unit)
+	}
+	if unit, err := c.VerifySubscriptionUnit(ctx, 2); err != nil || unit != "°F" {
+		t.Fatalf("VerifySubscriptionUnit(2) = (%q, %v)", unit, err)
+	}
+	if snap, unit := c.LiveSnapshot(); snap.Generation() != 2 || unit != "°F" {
+		t.Fatalf("gen 2 after verify: LiveSnapshot = (%d, %q), want (2, °F)", snap.Generation(), unit)
+	}
+	cancel()
+	<-done
 }
