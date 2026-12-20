@@ -53,8 +53,14 @@ func mediaType(r *http.Request, want string) bool {
 		return false
 	}
 	name, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || name != want {
+		return false
+	}
+	if len(params) == 0 {
+		return true
+	}
 	charset, ok := params["charset"]
-	return err == nil && name == want && (!ok || strings.EqualFold(charset, "utf-8"))
+	return len(params) == 1 && ok && strings.EqualFold(charset, "utf-8")
 }
 
 type device struct {

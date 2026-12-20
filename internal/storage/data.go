@@ -43,6 +43,9 @@ type Data struct {
 	Notifications Notifications                  `json:"notifications"`
 }
 
+// MaxSpent is the per-family refresh replay limit. Never evict older entries.
+const MaxSpent = 4096
+
 // Grant stores the active link's binding and credential digests.
 // Only credential digests survive a restart.
 type Grant struct {
@@ -54,6 +57,44 @@ type Grant struct {
 	RefreshExpires int64    `json:"refresh_expires"`
 	ConsumedCode   Digest   `json:"consumed_code"`
 	Spent          []Digest `json:"spent,omitempty"`
+}
+
+// GrantTransaction exposes a private copy of current credentials. Spent
+// digests are read-only and stay outside Grant.Spent during the callback.
+type GrantTransaction struct {
+	Grant   *Grant
+	history []Digest
+}
+
+func newGrantTransaction(g *Grant) GrantTransaction {
+	if g == nil {
+		return GrantTransaction{}
+	}
+	current := *g
+	current.Spent = nil
+	return GrantTransaction{Grant: &current, history: g.Spent}
+}
+
+// Full reports whether rotation would exceed the family limit.
+func (tx GrantTransaction) Full() bool { return len(tx.history) >= MaxSpent }
+
+// Spent checks every digest regardless of the position of a match.
+func (tx GrantTransaction) Spent(candidate Digest) bool {
+	match := 0
+	for _, d := range tx.history {
+		match |= subtle.ConstantTimeCompare(d[:], candidate[:])
+	}
+	return match == 1
+}
+
+// A rotation preserves the code binding and retires both current credentials.
+// Grant.valid also rejects collisions with earlier spent refresh digests.
+func (g *Grant) rotates(old *Grant) bool {
+	reused := subtle.ConstantTimeCompare(g.Access[:], old.Access[:]) |
+		subtle.ConstantTimeCompare(g.Access[:], old.Refresh[:]) |
+		subtle.ConstantTimeCompare(g.Refresh[:], old.Access[:]) |
+		subtle.ConstantTimeCompare(g.Refresh[:], old.Refresh[:])
+	return reused == 0 && subtle.ConstantTimeCompare(g.ConsumedCode[:], old.ConsumedCode[:]) == 1
 }
 
 // A credential from the previous family cannot acquire a new role or
@@ -179,7 +220,7 @@ func (d Data) valid() bool {
 func (g *Grant) valid() bool {
 	zero := Digest{}
 	if g.Binding == zero || g.Generation == zero || g.Access == zero || g.Refresh == zero ||
-		g.ConsumedCode == zero || g.AccessExpires <= 0 || g.RefreshExpires <= 0 || len(g.Spent) > 4096 {
+		g.ConsumedCode == zero || g.AccessExpires <= 0 || g.RefreshExpires <= 0 || len(g.Spent) > MaxSpent {
 		return false
 	}
 	// Credentials within the same grant generation must occupy distinct roles.

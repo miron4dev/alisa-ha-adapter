@@ -14,6 +14,7 @@ volumes:
   state:
   installation:
   roots:
+  tokens:
   control:
   ha-keys:
   ha-rest-keys:
@@ -79,6 +80,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=4m
     volumes:
       - tools:/tools
+      - tokens:/tokens
       - offline:/offline
       - config:/config
       - secrets:/secrets
@@ -101,6 +103,7 @@ services:
       - tools:/tools:ro
       - roots:/roots:ro
       - control:/control:ro
+      - tokens:/tokens
 
   ha-rest:
     <<: *mock

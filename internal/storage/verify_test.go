@@ -209,7 +209,7 @@ func TestReplacementRaces(t *testing.T) {
 					must(t, f.Sync())
 					return os.WriteFile(path, []byte("existing"), 0o600)
 				}
-				if s.replace(s.state, []byte("new"), true) == nil {
+				if s.replace(s.state, []byte("new"), true, false) == nil {
 					t.Fatal("overwrote racing creator")
 				}
 				data, err := os.ReadFile(path)

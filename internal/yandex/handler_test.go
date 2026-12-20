@@ -153,7 +153,7 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 		`{"payload":{"devices":[{"id":"test","capabilities":[` + capability + "," + capability + `]}]}}`} {
 		check(request("POST", action, body))
 	}
-	for _, types := range [][]string{nil, {"text/plain"}, {"application/json", "application/json"}, {"application/json;charset=ascii"}} {
+	for _, types := range [][]string{nil, {"text/plain"}, {"application/json", "application/json"}, {"application/json;charset=ascii"}, {"application/json; foo=bar"}} {
 		r := request("POST", query, validQuery)
 		r.Header["Content-Type"] = types
 		check(r)
@@ -199,7 +199,7 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			check(r)
 		}
-		for _, ct := range []string{"", "application/json", "text/plain"} {
+		for _, ct := range []string{"", "application/json", "text/plain", "application/x-www-form-urlencoded; foo=bar"} {
 			r := request("POST", path, "code=synthetic")
 			if ct == "" {
 				r.Header.Del("Content-Type")
@@ -355,5 +355,21 @@ func TestLogFingerprints(t *testing.T) {
 			t.Error("fingerprints must correlate only within a server and for the same ID")
 		}
 		seen[key] = true
+	}
+}
+
+func TestTokenRejectionJSON(t *testing.T) {
+	h := rejectHandler(t)
+	for i := range 21 {
+		r := request("POST", "/oauth/token?code=synthetic", "code=synthetic")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		status, body := 400, `{"error":"invalid_request"}`
+		if i == 20 {
+			status, body = 429, `{"error":"temporarily_unavailable"}`
+		}
+		if w.Code != status || w.Body.String() != body || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Pragma") != "no-cache" {
+			t.Fatal("unprotected token rejection")
+		}
 	}
 }

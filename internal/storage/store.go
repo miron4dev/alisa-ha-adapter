@@ -136,6 +136,45 @@ func (s *Store) Read(ctx context.Context) (Snapshot, error) {
 // commit. A replacement needs a new generation and fresh credentials.
 // Enqueue work for a replacement link in a subsequent transaction.
 func (s *Store) Update(ctx context.Context, change func(*Data) error) error {
+	return s.update(ctx, func(v *Snapshot) error {
+		*v = cloneSnapshot(*v)
+		return change(&v.Data)
+	})
+}
+
+// UpdateGrant runs a grant-only transaction without copying replay history,
+// action records or notification queues for rejected credentials. Returning
+// an error leaves the pair untouched. A same-generation rotation records
+// the previous refresh digest before the new credentials become visible.
+func (s *Store) UpdateGrant(ctx context.Context, change func(*GrantTransaction) error) error {
+	return s.update(ctx, func(v *Snapshot) error {
+		old := v.Data.Grant
+		tx := newGrantTransaction(old)
+		if err := change(&tx); err != nil {
+			return err
+		}
+		next := tx.Grant
+		if next != nil {
+			if len(next.Spent) != 0 {
+				return ErrData
+			}
+			if old != nil && next.Generation == old.Generation {
+				if len(old.Spent) >= MaxSpent || !next.rotates(old) {
+					return ErrData
+				}
+				next.Spent = make([]Digest, len(old.Spent)+1)
+				copy(next.Spent, old.Spent)
+				next.Spent[len(old.Spent)] = old.Refresh
+			}
+		}
+		v.Data.Grant = next
+		return nil
+	})
+}
+
+// The internal callback receives a shallow snapshot. Copy any reference
+// fields before exposing them to a caller or mutating them in place.
+func (s *Store) update(ctx context.Context, change func(*Snapshot) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -145,14 +184,12 @@ func (s *Store) Update(ctx context.Context, change func(*Data) error) error {
 	defer s.work.Done()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, err := s.checkLive()
+	v, err := s.liveSnapshot()
 	if err != nil {
 		return err
 	}
-	// Isolate the original credentials even if change edits the grant or
-	// overwrites its spent-token slice in place.
-	old := cloneGrant(v.Data.Grant)
-	if err := change(&v.Data); err != nil {
+	old := v.Data.Grant
+	if err := change(&v); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -274,6 +311,15 @@ func (s *Store) verifyDisk() error {
 // file metadata against the pinned commit, then returns an independent copy of
 // the cached snapshot without re-reading or re-parsing state.json.
 func (s *Store) checkLive() (Snapshot, error) {
+	v, err := s.liveSnapshot()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return cloneSnapshot(v), nil
+}
+
+// liveSnapshot returns a read-only view under the writer lock.
+func (s *Store) liveSnapshot() (Snapshot, error) {
 	if err := s.failure(); err != nil {
 		return Snapshot{}, err
 	}
@@ -296,7 +342,7 @@ func (s *Store) checkLive() (Snapshot, error) {
 		!info.ModTime().Equal(s.stateInfo.ModTime()) {
 		return Snapshot{}, s.fail(ErrInvalid)
 	}
-	return cloneSnapshot(s.cached), nil
+	return s.cached, nil
 }
 
 func (s *Store) commit(ctx context.Context, v Snapshot, initial, revokeFirst bool) error {
@@ -332,10 +378,10 @@ func (s *Store) commit(ctx context.Context, v Snapshot, initial, revokeFirst boo
 			return s.fail(errCommit)
 		}
 	}
-	if err = s.replace(s.state, data, initial); err != nil {
+	if err = s.replace(s.state, data, initial, false); err != nil {
 		return s.fail(err)
 	}
-	if err = s.replace(s.installation, raw, initial); err != nil {
+	if err = s.replace(s.installation, raw, initial, false); err != nil {
 		return s.fail(err)
 	}
 	info, err := s.state.root.Lstat(s.state.name)

@@ -1,4 +1,4 @@
-// Package oauth manages the adapter's transient browser authorization flow.
+// Package oauth manages browser authorization and durable household credentials.
 package oauth
 
 import (
@@ -44,6 +44,14 @@ type window struct {
 type Authorization struct {
 	Digest, Binding, Generation [32]byte
 }
+
+func (Authorization) String() string { return "[redacted]" }
+
+// GoString hides authorization digests in diagnostics.
+func (Authorization) GoString() string { return "[redacted]" }
+
+// LogValue hides authorization digests in structured logs.
+func (Authorization) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type pendingCode struct {
 	authorization Authorization

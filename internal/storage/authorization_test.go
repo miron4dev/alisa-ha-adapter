@@ -325,3 +325,56 @@ func TestQueuedAndAcceptedMappingsAreIndependent(t *testing.T) {
 		t.Fatal("queue and accepted readings were not reconciled independently in one commit")
 	}
 }
+
+func TestReplayDigestByteBound(t *testing.T) {
+	g := Grant{Spent: make([]Digest, MaxSpent)}
+	if len(g.ConsumedCode)+len(g.Spent)*len(g.Spent[0]) != 131104 {
+		t.Fatal("unexpected replay digest budget")
+	}
+}
+
+func TestGrantTransactionHistory(t *testing.T) {
+	c := dirs(t)
+	must(t, Init(c))
+	s := openStore(t, c)
+	data := linked()
+	data.Grant.Spent = []Digest{{20}}
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
+	before := read(t, s)
+	abort := errors.New("reject")
+	err := s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+		if tx.Grant.Spent != nil || !tx.Spent(Digest{20}) {
+			t.Fatal("history is missing or mutable")
+		}
+		if testing.AllocsPerRun(100, func() {
+			if tx.Spent(Digest{21}) {
+				t.Fatal("false match")
+			}
+		}) != 0 {
+			t.Fatal("unknown token allocated replay records")
+		}
+		tx.Grant.Refresh = Digest{22}
+		return abort
+	})
+	if !errors.Is(err, abort) || !reflect.DeepEqual(before, read(t, s)) {
+		t.Fatal("aborted lookup changed grant")
+	}
+	for _, change := range []func(*GrantTransaction){
+		func(tx *GrantTransaction) { tx.Grant.Spent = []Digest{{30}} },
+		func(tx *GrantTransaction) { tx.Grant.Access = Digest{30} },
+	} {
+		err = s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error { change(tx); return nil })
+		if !errors.Is(err, ErrData) {
+			t.Fatal("invalid rotation accepted")
+		}
+	}
+	must(t, s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+		tx.Grant.Access, tx.Grant.Refresh = Digest{31}, Digest{32}
+		return nil
+	}))
+	data.Grant.Spent = append(data.Grant.Spent, data.Grant.Refresh)
+	data.Grant.Access, data.Grant.Refresh = Digest{31}, Digest{32}
+	if !reflect.DeepEqual(read(t, s).Data, data) {
+		t.Fatal("rotation lost evidence or linked work")
+	}
+}
