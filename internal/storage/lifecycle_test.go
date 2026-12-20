@@ -352,10 +352,9 @@ func TestLifecycleFlushFailure(t *testing.T) {
 				if err == nil {
 					t.Fatalf("%s accepted failed flush %d", phase, at)
 				}
-				// Every flush from phase 1 staging through phase 2 installation staging
-				// (revoke/replay/replace/unlink 1..5) and after discarding installation.json
-				// (recovery 1..4) must block startup until offline recovery.
-				mustBlock := (phase != "recovery" && at >= 1 && at <= 5) || (phase == "recovery" && at <= 4)
+				// Even a failed directory sync after publishing the clean
+				// record must prevent restart after a grant change.
+				mustBlock := phase != "recovery" || at <= 4
 				if mustBlock {
 					for range 2 {
 						if _, err := Open(c); !errors.Is(err, ErrInvalid) {

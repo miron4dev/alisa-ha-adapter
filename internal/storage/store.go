@@ -382,10 +382,19 @@ func (s *Store) commit(ctx context.Context, v Snapshot, initial, revokeFirst boo
 		return s.fail(err)
 	}
 	if err = s.replace(s.installation, raw, initial, false); err != nil {
+		if revokeFirst {
+			// Rename may already have published "clean" when the final
+			// directory sync fails. Restore the revoking marker while we
+			// still hold both locks. Failure is terminal either way.
+			_ = s.mark(markerRevoking)
+		}
 		return s.fail(err)
 	}
 	info, err := s.state.root.Lstat(s.state.name)
 	if err != nil || info.Mode() != 0o600 || !owned(info) || info.Size() != int64(len(data)) {
+		if revokeFirst {
+			_ = s.mark(markerRevoking)
+		}
 		return s.fail(ErrInvalid)
 	}
 	s.current = next
