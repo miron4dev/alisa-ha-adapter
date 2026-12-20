@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
@@ -42,6 +43,13 @@ func (s *Service) admit(ctx context.Context, id *Identity, cancel context.Cancel
 // User protects each user route with a generation-scoped cancellation hook.
 func (s *Service) User(next func(http.ResponseWriter, *http.Request, Identity)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || q.Has("access_token") {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
 		scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		if ok && strings.EqualFold(scheme, "Bearer") && len(value) == 43 && len(r.Header.Values("Authorization")) == 1 {
 			ctx, cancel := context.WithCancel(r.Context())

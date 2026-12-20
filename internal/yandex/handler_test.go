@@ -153,7 +153,7 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 		`{"payload":{"devices":[{"id":"test","capabilities":[` + capability + "," + capability + `]}]}}`} {
 		check(request("POST", action, body))
 	}
-	for _, types := range [][]string{nil, {"text/plain"}, {"application/json", "application/json"}, {"application/json;charset=ascii"}} {
+	for _, types := range [][]string{nil, {"text/plain"}, {"application/json", "application/json"}, {"application/json;charset=ascii"}, {"application/json; foo=bar"}} {
 		r := request("POST", query, validQuery)
 		r.Header["Content-Type"] = types
 		check(r)
@@ -199,7 +199,7 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			check(r)
 		}
-		for _, ct := range []string{"", "application/json", "text/plain"} {
+		for _, ct := range []string{"", "application/json", "text/plain", "application/x-www-form-urlencoded; foo=bar"} {
 			r := request("POST", path, "code=synthetic")
 			if ct == "" {
 				r.Header.Del("Content-Type")

@@ -378,10 +378,10 @@ func (s *Store) commit(ctx context.Context, v Snapshot, initial, revokeFirst boo
 			return s.fail(errCommit)
 		}
 	}
-	if err = s.replace(s.state, data, initial); err != nil {
+	if err = s.replace(s.state, data, initial, false); err != nil {
 		return s.fail(err)
 	}
-	if err = s.replace(s.installation, raw, initial); err != nil {
+	if err = s.replace(s.installation, raw, initial, false); err != nil {
 		return s.fail(err)
 	}
 	info, err := s.state.root.Lstat(s.state.name)

@@ -10,7 +10,7 @@ func (s *Store) mark(marker string) error {
 	if err != nil || len(raw) > maxRecordBytes {
 		return s.fail(errCommit)
 	}
-	if err := s.replace(s.installation, raw, false); err != nil {
+	if err := s.replace(s.installation, raw, false, marker == markerRevoking); err != nil {
 		return s.fail(err)
 	}
 	s.current = next

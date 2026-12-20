@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/json/v2"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 type tokens struct {
@@ -37,8 +39,23 @@ func (s *Service) authenticate(r *http.Request) bool {
 	return id == s.pairing.clientID && secret != "" && equal(sha256.Sum256([]byte(secret)), s.secret)
 }
 
+func formMediaType(r *http.Request) bool {
+	if len(r.Header.Values("Content-Type")) != 1 {
+		return false
+	}
+	name, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || name != "application/x-www-form-urlencoded" {
+		return false
+	}
+	if len(params) == 0 {
+		return true
+	}
+	charset, ok := params["charset"]
+	return len(params) == 1 && ok && strings.EqualFold(charset, "utf-8")
+}
+
 func (s *Service) validate(r *http.Request) string {
-	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.ForceQuery || r.ParseForm() != nil || r.PostForm == nil {
+	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.ForceQuery || !formMediaType(r) || r.ParseForm() != nil || r.PostForm == nil {
 		return "invalid_request"
 	}
 	v := r.PostForm
@@ -63,9 +80,6 @@ func (s *Service) validate(r *http.Request) string {
 	case "authorization_code":
 		if v.Get("code") == "" || v.Get("redirect_uri") == "" || v.Has("refresh_token") {
 			return "invalid_request"
-		}
-		if v.Get("redirect_uri") != redirectURI {
-			return "invalid_grant"
 		}
 	case "refresh_token":
 		if v.Get("refresh_token") == "" || v.Has("code") || v.Has("redirect_uri") || v.Has("code_verifier") {

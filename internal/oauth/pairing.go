@@ -45,6 +45,14 @@ type Authorization struct {
 	Digest, Binding, Generation [32]byte
 }
 
+func (Authorization) String() string { return "[redacted]" }
+
+// GoString hides authorization digests in diagnostics.
+func (Authorization) GoString() string { return "[redacted]" }
+
+// LogValue hides authorization digests in structured logs.
+func (Authorization) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 type pendingCode struct {
 	authorization Authorization
 	challenge     string

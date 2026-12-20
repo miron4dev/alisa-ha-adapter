@@ -136,7 +136,7 @@ func (d directory) read(limit int64) ([]byte, os.FileInfo, error) {
 	return data, opened, nil
 }
 
-func (s *Store) stage(d directory, data []byte) (*os.File, error) {
+func (s *Store) stage(d directory, data []byte, failClosed bool) (*os.File, error) {
 	if !d.protected() {
 		return nil, errDirectory
 	}
@@ -160,7 +160,13 @@ func (s *Store) stage(d directory, data []byte) (*os.File, error) {
 	}
 	if err != nil || !d.protected() || staged.Mode() != 0o600 || !owned(staged) {
 		_ = f.Close()
-		_ = d.root.Remove(tmp)
+		if failClosed {
+			// Preserve the staging file during Phase 1 revocation so any
+			// subsequent start fails closed until offline recovery completes.
+			_ = s.syncFile(d.lock)
+		} else {
+			_ = d.root.Remove(tmp)
+		}
 		return nil, errCommit
 	}
 	return f, nil
@@ -168,8 +174,8 @@ func (s *Store) stage(d directory, data []byte) (*os.File, error) {
 
 // Publish a fully flushed file on the same filesystem. During init, link
 // instead of renaming so even a racing creator cannot be overwritten.
-func (s *Store) replace(d directory, data []byte, initial bool) error {
-	f, err := s.stage(d, data)
+func (s *Store) replace(d directory, data []byte, initial, failClosed bool) error {
+	f, err := s.stage(d, data, failClosed)
 	if err != nil {
 		return err
 	}
@@ -182,12 +188,18 @@ func (s *Store) replace(d directory, data []byte, initial bool) error {
 	} else {
 		err = d.root.Rename(tmp, d.name)
 	}
-	if initial || err != nil {
+	if initial || (err != nil && !failClosed) {
 		if removeErr := d.root.Remove(tmp); removeErr != nil {
 			return errCommit
 		}
 	}
-	if err != nil || s.syncFile(d.lock) != nil {
+	if err != nil {
+		if failClosed {
+			_ = s.syncFile(d.lock)
+		}
+		return errCommit
+	}
+	if s.syncFile(d.lock) != nil {
 		return errCommit
 	}
 	return nil

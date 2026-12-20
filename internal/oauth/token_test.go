@@ -158,13 +158,19 @@ func TestTokenValidation(t *testing.T) {
 		func(r *http.Request) { r.Header.Add("Authorization", r.Header.Get("Authorization")) },
 		func(r *http.Request) { r.URL.RawQuery = "code=x" },
 		func(r *http.Request) { r.Method = "GET" },
+		func(r *http.Request) { r.Header.Del("Content-Type") },
+		func(r *http.Request) { r.Header.Set("Content-Type", "application/json") },
+		func(r *http.Request) { r.Header.Set("Content-Type", "application/x-www-form-urlencoded; foo=bar") },
+		func(r *http.Request) { r.Header.Add("Content-Type", "application/x-www-form-urlencoded") },
 	} {
 		result(t, tokenRequest(s, valid, true, modify), 400, "invalid_request")
 	}
 	for _, suffix := range []string{"", "&client_id=test&client_secret=wrong", strings.Replace(formClient, "test", "other", 1)} {
 		result(t, tokenRequest(s, valid+suffix, false, nil), 400, "invalid_client")
 	}
-	first := exchangeOK(t, s, valid)
+	first := result(t, tokenRequest(s, valid, true, func(r *http.Request) {
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	}), 200, "")
 	refresh := refreshBody(first.Refresh)
 	for _, suffix := range []string{"&code_verifier=", "&code_verifier=" + verifier, "&redirect_uri=" + callback, "&code=x"} {
 		result(t, tokenRequest(s, refresh+suffix, true, nil), 400, "invalid_request")
@@ -181,9 +187,53 @@ func TestTokenValidation(t *testing.T) {
 	expired := codeBody(authorizeCode(t, s, ""))
 	*now = now.Add(time.Minute)
 	rejected(t, s, expired)
-	for _, v := range []any{s, first, Identity{}} {
+	for _, v := range []any{s, first, Identity{}, Authorization{}} {
 		if fmt.Sprint(v) != "[redacted]" || fmt.Sprintf("%#v", v) != "[redacted]" || slog.AnyValue(v).Resolve().String() != "[redacted]" {
 			t.Fatal("unredacted value")
+		}
+	}
+}
+
+func TestConsumedCodeReplayWrongRedirectRevokesFamily(t *testing.T) {
+	s, c, _ := service(t)
+	code := authorizeCode(t, s, "")
+	first := exchangeOK(t, s, codeBody(code))
+	body := "grant_type=authorization_code&redirect_uri=" + callback + "/&code=" + code
+	rejected(t, s, body)
+	bearer(t, s, first.Access, 401)
+	if snapshot(t, restart(t, s, c)).Data.Grant != nil {
+		t.Fatal("consumed code replay with wrong redirect did not revoke family")
+	}
+}
+
+func TestBearerRejectsQueryAccessToken(t *testing.T) {
+	s, _, _ := service(t)
+	first := exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
+	for _, tc := range []struct {
+		target string
+		auth   string
+		want   int
+	}{
+		{"/v1.0/user/devices?access_token=other", "Bearer " + first.Access, 400},
+		{"/v1.0/user/devices?%61ccess_token=other", "Bearer " + first.Access, 400},
+		{"/v1.0/user/devices?access_token=" + first.Access, "Bearer " + first.Access, 400},
+		{"/v1.0/user/devices?access_token=" + first.Access, "", 400},
+		{"/v1.0/user/devices?%zz", "Bearer " + first.Access, 400},
+		{"/v1.0/user/devices?code=noncredential", "Bearer invalid", 401},
+	} {
+		r := httptest.NewRequest("GET", tc.target, nil)
+		if tc.auth != "" {
+			r.Header.Set("Authorization", tc.auth)
+		}
+		w := httptest.NewRecorder()
+		s.User(func(http.ResponseWriter, *http.Request, Identity) {
+			t.Fatalf("unexpectedly admitted %s", tc.target)
+		})(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.target, w.Code, tc.want)
+		}
+		if tc.want == 401 && w.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("%s: missing Bearer challenge", tc.target)
 		}
 	}
 }

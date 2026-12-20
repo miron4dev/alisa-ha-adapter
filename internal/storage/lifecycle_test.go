@@ -297,7 +297,7 @@ func TestUnsafeRevocation(t *testing.T) {
 }
 
 func TestLifecycleFlushFailure(t *testing.T) {
-	for _, phase := range []string{"revoke", "replace", "unlink", "recovery"} {
+	for _, phase := range []string{"revoke", "replay", "replace", "unlink", "recovery"} {
 		t.Run(phase, func(t *testing.T) {
 			flushes := 6 // phase 1 (2 flushes) + phase 2 commit (4 flushes)
 			if phase == "recovery" {
@@ -326,6 +326,11 @@ func TestLifecycleFlushFailure(t *testing.T) {
 				switch phase {
 				case "revoke":
 					err = s.Revoke(t.Context(), Digest{2})
+				case "replay":
+					err = s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+						tx.Grant = nil
+						return nil
+					})
 				case "replace":
 					err = s.Update(t.Context(), func(d *Data) error {
 						d.Grant = &Grant{
@@ -347,9 +352,10 @@ func TestLifecycleFlushFailure(t *testing.T) {
 				if err == nil {
 					t.Fatalf("%s accepted failed flush %d", phase, at)
 				}
-				// Every intermediate flush after phase 1 rename (revoke/replace/unlink 2..5)
-				// and after discarding installation.json (recovery 1..4) must block startup.
-				mustBlock := (phase != "recovery" && at >= 2 && at <= 5) || (phase == "recovery" && at <= 4)
+				// Every flush from phase 1 staging through phase 2 installation staging
+				// (revoke/replay/replace/unlink 1..5) and after discarding installation.json
+				// (recovery 1..4) must block startup until offline recovery.
+				mustBlock := (phase != "recovery" && at >= 1 && at <= 5) || (phase == "recovery" && at <= 4)
 				if mustBlock {
 					for range 2 {
 						if _, err := Open(c); !errors.Is(err, ErrInvalid) {
@@ -362,4 +368,46 @@ func TestLifecycleFlushFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPhase1RenameFailureFailsClosed(t *testing.T) {
+	c := dirs(t)
+	must(t, Init(c))
+	s := openStore(t, c)
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = linked(); return nil }))
+
+	// Force Phase 1 Rename(".installation.json.tmp", "installation.json") to fail
+	// with EISDIR by replacing installation.json with a directory after stage sync.
+	instPath := filepath.Join(c.InstallationDir, "installation.json")
+	backup, err := os.ReadFile(instPath)
+	must(t, err)
+	staged := false
+	s.syncFile = func(f *os.File) error {
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		if !staged && filepath.Base(f.Name()) == s.installation.temporary() {
+			staged = true
+			must(t, os.Remove(instPath))
+			must(t, os.Mkdir(instPath, 0o700))
+		}
+		return nil
+	}
+	if err := s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+		tx.Grant = nil
+		return nil
+	}); err == nil {
+		t.Fatal("accepted failed phase 1 rename")
+	}
+	s.Close()
+
+	// Restore the original clean installation.json; the preserved .tmp file must
+	// still block startup until offline recovery runs.
+	must(t, os.Remove(instPath))
+	must(t, os.WriteFile(instPath, backup, 0o600))
+	if _, err := Open(c); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("restarted after failed phase 1 rename: %v", err)
+	}
+	must(t, Recover(c))
+	must(t, openStore(t, c).Shutdown(t.Context()))
 }
