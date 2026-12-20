@@ -43,7 +43,7 @@ type yandexHarness struct {
 	unit      atomic.Value
 	pubClient *http.Client
 	pubAddr   string
-	access    string
+	refresh   string
 	logs      *safeBuffer
 	signals   chan storage.Digest
 	cancel    context.CancelFunc
@@ -111,23 +111,23 @@ func randomAccessToken() string {
 	return base64.RawURLEncoding.EncodeToString(raw[:])
 }
 
-func seedGrant(t *testing.T, store *storage.Store, c *config.Config, access string) storage.Digest {
+func seedGrant(t *testing.T, store *storage.Store, c *config.Config, access string) string {
 	t.Helper()
 	v, err := store.Read(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().Unix()
-	var gen, refresh, code storage.Digest
+	var gen, code storage.Digest
 	_, _ = rand.Read(gen[:])
-	_, _ = rand.Read(refresh[:])
+	refresh := randomAccessToken()
 	_, _ = rand.Read(code[:])
 	g := &storage.Grant{
 		Binding:        binding(c, v.InstallationID),
 		Generation:     gen,
 		Access:         sha256.Sum256([]byte(access)),
 		AccessExpires:  now + 3600,
-		Refresh:        refresh,
+		Refresh:        sha256.Sum256([]byte(refresh)),
 		RefreshExpires: now + 86400,
 		ConsumedCode:   code,
 	}
@@ -137,7 +137,7 @@ func seedGrant(t *testing.T, store *storage.Store, c *config.Config, access stri
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return gen
+	return refresh
 }
 
 func newYandexHarness(t *testing.T, devices []config.Device, stateDir, instDir string, initStorage bool, linkAccess string, haUnit string) *yandexHarness {
@@ -217,8 +217,7 @@ func newYandexHarness(t *testing.T, devices []config.Device, stateDir, instDir s
 		t.Fatal(err)
 	}
 	if linkAccess != "" {
-		seedGrant(t, store, c, linkAccess)
-		h.access = linkAccess
+		h.refresh = seedGrant(t, store, c, linkAccess)
 	}
 
 	h.a = &adapter{
@@ -346,7 +345,7 @@ func (h *yandexHarness) waitSnapshotGen(want int64) {
 	h.t.Fatalf("snapshot gen = %d (unit %q), want %d", snap.Generation(), unit, want)
 }
 
-func (h *yandexHarness) do(method, path, body, reqID, token string) (int, http.Header, []byte) {
+func (h *yandexHarness) request(method, path, body, reqID, token string) *http.Request {
 	h.t.Helper()
 	req, err := http.NewRequestWithContext(h.t.Context(), method, "https://"+h.pubAddr+path, strings.NewReader(body))
 	if err != nil {
@@ -361,7 +360,12 @@ func (h *yandexHarness) do(method, path, body, reqID, token string) (int, http.H
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := h.pubClient.Do(req)
+	return req
+}
+
+func (h *yandexHarness) do(method, path, body, reqID, token string) (int, http.Header, []byte) {
+	h.t.Helper()
+	resp, err := h.pubClient.Do(h.request(method, path, body, reqID, token))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -1174,6 +1178,82 @@ func TestRestartPreservesLinkNarrowedRangeAndSignalsVisibleEdits(t *testing.T) {
 		t.Fatalf("phase 5 widened discovery: %d %s", code, body)
 	}
 	stop5()
+}
+
+func TestDiscoveryFinalAuthorization(t *testing.T) {
+	for _, change := range []string{"unchanged", "unlink", "refresh"} {
+		t.Run(change, func(t *testing.T) {
+			access := randomAccessToken()
+			h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, access, "°C")
+			h.ha.Reset([]simulator.Session{newLiveSess(householdFrame()).Session()})
+			h.waitReady()
+
+			var pending *http.Request
+			switch change {
+			case "unlink":
+				pending = h.request("POST", "/v1.0/user/unlink", "", "unlink", access)
+			case "refresh":
+				pending = h.request("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+h.refresh, "", "")
+				pending.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				pending.SetBasicAuth(h.cfg.Yandex.OAuthClientID, string(h.cfg.Yandex.OAuthClientSecret))
+			}
+
+			// The first descriptor commit proves discovery passed RecordDescriptor.
+			// Hold its next lock until the competing HTTP request has completed.
+			h.a.discoveryMu.Lock()
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				defer h.a.discoveryMu.Unlock()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				tick := time.NewTicker(time.Millisecond)
+				defer tick.Stop()
+				for range tick.C {
+					v, err := h.a.store.Read(ctx)
+					if err != nil {
+						t.Errorf("waiting for discovery baseline: %v", err)
+						return
+					}
+					if v.Data.Notifications.Descriptor != (storage.Digest{}) {
+						break
+					}
+				}
+				if pending == nil {
+					return
+				}
+				resp, err := h.pubClient.Do(pending)
+				if err != nil {
+					t.Errorf("concurrent %s: %v", change, err)
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("concurrent %s returned %d", change, resp.StatusCode)
+				}
+			})
+			status, hdr, body := h.do("GET", "/v1.0/user/devices", "", "discovery", access)
+			wg.Wait()
+			v, err := h.a.store.Read(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if change == "unchanged" {
+				if status != http.StatusOK || !json.Valid(body) || v.Data.Grant == nil {
+					t.Fatalf("authorized discovery returned %d with %d bytes", status, len(body))
+				}
+				return
+			}
+			if change == "unlink" && (v.Data.Grant != nil || v.Data.Notifications.Descriptor != (storage.Digest{})) {
+				t.Fatal("unlink retained the grant or descriptor")
+			}
+			if change == "refresh" && (v.Data.Grant == nil || v.Data.Grant.Access == sha256.Sum256([]byte(access)) || v.Data.Notifications.Descriptor == (storage.Digest{})) {
+				t.Fatal("refresh did not rotate access and preserve the descriptor")
+			}
+			if status != http.StatusUnauthorized || hdr.Get("WWW-Authenticate") != "Bearer" || len(body) != 0 {
+				t.Fatalf("discovery after %s returned %d with %d bytes, want empty 401 with Bearer challenge", change, status, len(body))
+			}
+		})
+	}
 }
 
 func TestDiscoveryAndQueryRevocationAndConcurrency(t *testing.T) {

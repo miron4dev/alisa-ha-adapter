@@ -85,6 +85,8 @@ The public user routes require a valid access token and a request ID. The servic
 
 ### Revocation and final authorization
 
+Discovery and query recheck the original bearer immediately before writing a successful response. Discovery does this after committing the descriptor baseline and checking for changes. A refresh can rotate the bearer without canceling the request. If refresh or unlink wins before the final check, the adapter returns an empty 401 with a Bearer challenge.
+
 At startup, the adapter binds the grant to the installation ID, normalized HA origin including effective port, skill ID and OAuth client ID. A change discards the old grant and work before either listener opens or the HA stream starts. Rotating secrets preserves the binding.
 
 `oauth.Service.Dispatch` checks the live pair, generation and binding under the same locks as grant changes. Writes and cached replies also require the original, unexpired access digest. Pass the current exposure and operation checks as the handoff function. Run this check after each wait and on every attempt. The function must only check in-memory state and record handoff. It cannot call the store or perform network I/O.

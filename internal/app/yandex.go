@@ -54,7 +54,13 @@ func (a *adapter) authorizeUser(ctx context.Context, id oauth.Identity) error {
 	return a.grants.Dispatch(ctx, id, func() error { return nil })
 }
 
-func writeJSON(w http.ResponseWriter, body []byte) {
+// Recheck the original bearer after all waits, including descriptor updates.
+// Refresh can invalidate it without canceling the request context.
+func (a *adapter) writeAuthorizedJSON(ctx context.Context, w http.ResponseWriter, id oauth.Identity, body []byte) {
+	if err := a.authorizeUser(ctx, id); err != nil {
+		writeAuthError(ctx, w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body) //nolint:gosec // JSON-encoded API response with Content-Type: application/json and X-Content-Type-Options: nosniff.
 }
@@ -132,7 +138,7 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 	// Re-check against the latest saved approvals in case HA narrowed while
 	// this response established or updated the baseline.
 	a.checkDiscoveryChange(context.WithoutCancel(r.Context()), a.savedApprovals())
-	writeJSON(w, body)
+	a.writeAuthorizedJSON(r.Context(), w, id, body)
 }
 
 // query serves POST /v1.0/user/devices/query from one immutable live snapshot,
@@ -174,11 +180,7 @@ func (a *adapter) query(w http.ResponseWriter, r *http.Request, id oauth.Identit
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if err := a.authorizeUser(r.Context(), id); err != nil {
-		writeAuthError(r.Context(), w, err)
-		return
-	}
-	writeJSON(w, body)
+	a.writeAuthorizedJSON(r.Context(), w, id, body)
 }
 
 func (a *adapter) mapQueryDevice(id string, live *climate.Snapshot) queryDevice {
