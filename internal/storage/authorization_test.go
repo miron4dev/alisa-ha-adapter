@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"reflect"
@@ -330,6 +331,103 @@ func TestReplayDigestByteBound(t *testing.T) {
 	g := Grant{Spent: make([]Digest, MaxSpent)}
 	if len(g.ConsumedCode)+len(g.Spent)*len(g.Spent[0]) != 131104 {
 		t.Fatal("unexpected replay digest budget")
+	}
+}
+
+func makeSpent(n int) []Digest {
+	out := make([]Digest, n)
+	for i := range out {
+		out[i][0] = 0x80
+		binary.BigEndian.PutUint64(out[i][24:], uint64(i+1))
+	}
+	return out
+}
+
+func TestReplayCapacityAndCleanup(t *testing.T) {
+	for _, end := range []string{"unlink", "revoke", "replace"} {
+		t.Run(end, func(t *testing.T) {
+			c := dirs(t)
+			must(t, Init(c))
+			s := openStore(t, c)
+			data := linked()
+			data.Grant.Spent = makeSpent(MaxSpent - 1)
+			must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
+			firstRefresh := data.Grant.Refresh
+			must(t, s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+				if tx.Full() {
+					t.Fatal("4095 spent digests reported full")
+				}
+				tx.Grant.Access, tx.Grant.Refresh = Digest{31}, Digest{32}
+				return nil
+			}))
+			must(t, s.Shutdown(t.Context()))
+			s = openStore(t, c)
+			atCap := read(t, s)
+			if len(atCap.Data.Grant.Spent) != MaxSpent || atCap.Data.Grant.Spent[0] != data.Grant.Spent[0] || atCap.Data.Grant.Spent[MaxSpent-1] != firstRefresh {
+				t.Fatal("replay set corrupted at 4096 boundary")
+			}
+			before := pair(t, c)
+			// Over-capacity direct update and over-capacity rotation must both fail without mutating files.
+			if err := s.Update(t.Context(), func(d *Data) error {
+				d.Grant.Spent = append(d.Grant.Spent, Digest{99})
+				return nil
+			}); !errors.Is(err, ErrData) {
+				t.Fatalf("4097 spent digests returned %v, want ErrData", err)
+			}
+			if err := s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+				if !tx.Full() || !tx.Spent(data.Grant.Spent[0]) || !tx.Spent(firstRefresh) {
+					t.Fatal("full replay history not observable")
+				}
+				tx.Grant.Access, tx.Grant.Refresh = Digest{33}, Digest{34}
+				return nil
+			}); !errors.Is(err, ErrData) {
+				t.Fatalf("rotation at capacity returned %v, want ErrData", err)
+			}
+			unknown := Digest{0x7f}
+			abort := errors.New("unknown")
+			if err := s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+				if testing.AllocsPerRun(50, func() {
+					if tx.Spent(unknown) {
+						t.Fatal("false match at capacity")
+					}
+				}) != 0 {
+					t.Fatal("unknown token lookup allocated at full replay capacity")
+				}
+				return abort
+			}); !errors.Is(err, abort) {
+				t.Fatalf("aborted lookup returned %v", err)
+			}
+			if pair(t, c) != before {
+				t.Fatal("rejected capacity/unknown lookups changed files")
+			}
+			switch end {
+			case "unlink":
+				must(t, s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error { tx.Grant = nil; return nil }))
+			case "revoke":
+				must(t, s.Revoke(t.Context(), atCap.Data.Grant.Generation))
+			case "replace":
+				must(t, s.UpdateGrant(t.Context(), func(tx *GrantTransaction) error {
+					tx.Grant = &Grant{
+						Binding: atCap.Data.Grant.Binding, Generation: Digest{41},
+						Access: Digest{42}, Refresh: Digest{43}, ConsumedCode: Digest{44},
+						AccessExpires: 400, RefreshExpires: 600,
+					}
+					return nil
+				}))
+			}
+			must(t, s.Shutdown(t.Context()))
+			after := read(t, openStore(t, c))
+			if after.Revision != atCap.Revision+1 || len(after.Data.Requests) != 0 || !reflect.DeepEqual(after.Data.Notifications, Notifications{}) {
+				t.Fatal("link-scoped work survived cleanup")
+			}
+			if end == "replace" {
+				if after.Data.Grant == nil || after.Data.Grant.Generation != (Digest{41}) || len(after.Data.Grant.Spent) != 0 {
+					t.Fatal("replacement retained previous replay history")
+				}
+			} else if after.Data.Grant != nil {
+				t.Fatal("revoked grant survived restart")
+			}
+		})
 	}
 }
 

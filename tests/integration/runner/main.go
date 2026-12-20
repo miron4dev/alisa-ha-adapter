@@ -185,6 +185,12 @@ func run(action string) error {
 	if action == "fixtures" {
 		return fixtures()
 	}
+	if rest, ok := strings.CutPrefix(action, "store-"); ok {
+		return offlineStore(rest)
+	}
+	if action == "wait-simulator" {
+		return waitSimulator()
+	}
 	if action == "prepare" {
 		// UDP connect checks routing without sending packets.
 		conn, err := net.Dial("udp4", "192.0.2.1:443")

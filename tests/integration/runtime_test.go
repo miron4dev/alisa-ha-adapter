@@ -42,6 +42,12 @@ func (p *project) offline(ctx context.Context, input []byte, script string) erro
 	return err
 }
 
+func (p *project) offlineStore(ctx context.Context, action string) error {
+	p.stage = "store-" + action
+	_, err := p.compose(ctx, 20*time.Second, nil, "run", "--rm", "-T", "--no-deps", "--user", "10001:10001", "fixtures", "/tools/runner", "store-"+action)
+	return err
+}
+
 func (p *project) serve(ctx context.Context, file string) error {
 	p.stage = "start-" + file
 	env := p.env
@@ -152,6 +158,20 @@ func (p *project) logs(ctx context.Context) (string, error) {
 	return docker(ctx, 10*time.Second, nil, nil, "logs", p.id)
 }
 
+var forbiddenLogTokens = []string{
+	"__Host-alisa-pairing",
+	"redirect_uri",
+	"code_verifier",
+	"client_secret",
+	"refresh_token",
+	"access_token",
+	"csrf=",
+	"code=",
+	"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+	"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+	"unlink-42",
+}
+
 func (p *project) stop(ctx context.Context, crash bool) (string, error) {
 	p.stage = "stop"
 	action, code := "stop", "0"
@@ -169,6 +189,11 @@ func (p *project) stop(ctx context.Context, crash bool) (string, error) {
 	logs, err := p.logs(ctx)
 	if err != nil || !strings.Contains(logs, `"msg":"started"`) || !crash && !strings.Contains(logs, `"msg":"stopping","terminal_failure":false`) {
 		return "", errMismatch
+	}
+	for _, needle := range forbiddenLogTokens {
+		if strings.Contains(logs, needle) {
+			return "", errMismatch
+		}
 	}
 	return logs, nil
 }

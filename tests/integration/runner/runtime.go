@@ -131,6 +131,12 @@ func (m mock) runtime(action string) error {
 		return program()
 	case "tokens":
 		return tokenScenario(name)
+	case "replay":
+		return replayScenario(name)
+	case "restore":
+		return restoreScenario(name)
+	case "identity":
+		return identityScenario(name)
 	case "pairing":
 		return pairing(name)
 	case "public":

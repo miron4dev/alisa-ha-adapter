@@ -26,7 +26,7 @@ make mutate
 make image-check
 
 # 5. Isolated Docker Compose black-box scenarios
-make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens
+make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity
 
 # 6. Integration harness self-test (requires ADAPTER_IMAGE_ID from image-check)
 make integration-selftest
