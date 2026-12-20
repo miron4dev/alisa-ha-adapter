@@ -210,6 +210,11 @@ func checkRevocation(client *http.Client, step string) error {
 		return err
 	}
 	if step == "disconnect" {
+		for _, suffix := range []string{"?foo=bar", "?", "?foo=1&%66oo=2", "?ACCESS_TOKEN=other", "?access_token=other"} {
+			if err := request("/v1.0/user/unlink"+suffix, 400); err != nil {
+				return err
+			}
+		}
 		return request("/v1.0/user/unlink", 200)
 	}
 	if err := request("/v1.0/user/unlink", 401); err != nil {

@@ -80,8 +80,15 @@ func TestDispatchBarrier(t *testing.T) {
 	mustOK(t, <-revoked)
 	close(finish)
 	mustOK(t, <-done)
-	if <-queued == nil || s.WithCallback(t.Context(), id.Binding, id.Generation, nil) == nil {
-		t.Fatal("old work admitted")
+	if !errors.Is(<-queued, ErrDenied) {
+		t.Fatal("queued work admitted")
+	}
+	err := s.WithCallback(t.Context(), id.Binding, id.Generation, func(context.Context, Identity) error {
+		t.Fatal("old callback admitted")
+		return nil
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatal("unexpected callback decision")
 	}
 }
 
@@ -100,10 +107,17 @@ func TestCallbackResult(t *testing.T) {
 	var old Identity
 	mustOK(t, s.WithCallback(t.Context(), id.Binding, id.Generation, func(ctx context.Context, cb Identity) error {
 		old = cb
+		s.skillID = ""
+		empty := response()
+		empty.Request.URL.Path = "/api/v1/skills//callback/state"
+		mustOK(t, s.CallbackResult(ctx, cb, &empty, []byte(unknown)))
+		s.skillID = "test"
 		for _, mutate := range []func(*http.Response){
 			func(r *http.Response) { r.StatusCode = 401 },
 			func(r *http.Response) { r.TLS = nil },
 			func(r *http.Response) { r.TLS.VerifiedChains = nil },
+			func(r *http.Response) { r.TLS.VerifiedChains[0] = nil },
+			func(r *http.Response) { r.Request.Host = "other.example" },
 			func(r *http.Response) { r.Request.URL.Host = "other.example" },
 			func(r *http.Response) { r.Request.URL.Path = "/api/v1/skills/other/callback/state" },
 		} {
@@ -127,5 +141,14 @@ func TestCallbackResult(t *testing.T) {
 	}))
 	if snapshot(t, restart(t, s, c)).Data.Grant != nil {
 		t.Fatal("verified UNKNOWN_USER did not revoke")
+	}
+}
+
+func TestNilCallbackDenied(t *testing.T) {
+	s, _, _ := service(t)
+	active := exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
+	id := bearer(t, s, active.Access, 204)
+	if !errors.Is(s.WithCallback(t.Context(), id.Binding, id.Generation, nil), ErrDenied) {
+		t.Fatal("nil callback admitted")
 	}
 }

@@ -110,7 +110,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 		http.NotFound(w, r)
 	}))
 	a.public = yandex.NewServer(c, mux, a.log)
-	control := controlServer(a.health, pairing.Open, grants.RevokeLocal)
+	control := controlServer(a.health, grants.OpenPairing, grants.RevokeLocal)
 	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	// Collect both Serve loops (including the certificate reloader), both

@@ -32,13 +32,24 @@ func (Identity) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 func (s *Service) authenticateBearer(w http.ResponseWriter, r *http.Request, accept func(*storage.GrantTransaction) error) bool {
 	if r.URL.RawQuery != "" {
 		q, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil || q.Has("access_token") {
+		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return false
 		}
+		for key, values := range q {
+			if len(values) != 1 || strings.EqualFold(key, "access_token") {
+				w.WriteHeader(http.StatusBadRequest)
+				return false
+			}
+		}
+	}
+	auth := r.Header.Values("Authorization")
+	if len(auth) > 1 || len(auth) == 1 && (strings.Contains(auth[0], ",") || len(strings.Fields(auth[0])) > 2) {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
 	}
 	scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if ok && strings.EqualFold(scheme, "Bearer") && len(value) == 43 && len(r.Header.Values("Authorization")) == 1 {
+	if ok && strings.EqualFold(scheme, "Bearer") && len(value) == 43 {
 		access := sha256.Sum256([]byte(value))
 		allowed := false
 		err := s.transact(r.Context(), func(tx *storage.GrantTransaction, now int64) error {
@@ -72,8 +83,8 @@ func (s *Service) release(id *Identity) {
 // User protects each user route with a generation-scoped cancellation hook.
 func (s *Service) User(next func(http.ResponseWriter, *http.Request, Identity)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithCancel(r.Context())
-		defer cancel()
+		ctx, cancel := context.WithCancelCause(r.Context())
+		defer cancel(nil)
 		id := new(Identity)
 		if s.authenticateBearer(w, r, func(tx *storage.GrantTransaction) error {
 			g := tx.Grant
@@ -90,15 +101,23 @@ func (s *Service) User(next func(http.ResponseWriter, *http.Request, Identity)) 
 // Unlink acknowledges only a committed revocation. The public envelope
 // has already validated the method, request ID and empty body.
 func (s *Service) Unlink(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" || r.URL.ForceQuery {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := json.Marshal(struct {
+		RequestID string `json:"request_id"`
+	}{r.Header.Get("X-Request-Id")})
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	if !s.authenticateBearer(w, r, func(tx *storage.GrantTransaction) error {
 		s.invalidate(tx)
 		return nil
 	}) {
 		return
 	}
-	body, _ := json.Marshal(struct {
-		RequestID string `json:"request_id"`
-	}{r.Header.Get("X-Request-Id")})
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body)
 }

@@ -61,7 +61,7 @@ func TestControl(t *testing.T) {
 			pins <- value
 		}
 		close(pins)
-		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func() string { return <-pins }, func(context.Context) error {
+		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func(context.Context) string { return <-pins }, func(context.Context) error {
 			if ready {
 				return nil
 			}

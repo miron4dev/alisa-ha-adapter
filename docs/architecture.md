@@ -79,7 +79,7 @@ The browser receives an independent CSRF token and a host-only cookie. The trans
 
 ### Token families and bearer admission
 
-The [OAuth service](adr/0005-oauth-token-families.md) serializes exchange, refresh, replay detection, grant expiry and bearer admission. The store verifies the live pair under its writer lock and exposes the current grant without copying the replay history or queued work. Rotation records the old refresh digest with its successor. A replacement or revocation cancels requests and clears the old generation’s work through the two-phase storage protocol.
+The [OAuth service](adr/0005-oauth-token-families.md) serializes exchange, refresh, replay detection, grant expiry and bearer admission. Private `POST /link` uses `Service.OpenPairing` under the same service lock. A delayed expiry timer cannot clear a new window opened after the previous grant expired. The store verifies the live pair under its writer lock and exposes the current grant without copying the replay history or queued work. Rotation records the old refresh digest with its successor. A replacement or revocation cancels requests and clears the old generation’s work through the two-phase storage protocol.
 
 The public user routes require a valid access token and a request ID. The service removes the bearer header before passing a verified identity and cancellable context to the handler. Device responses remain pending. Authenticated `POST /v1.0/user/unlink` checks the bearer and revokes in one transaction. Its success body contains only `request_id`. The private `POST /revoke` also cancels pairing when already unlinked. Both acknowledge only after the [two-phase commit](adr/0003-storage-revoking-marker-and-ha-transport.md) completes.
 
@@ -89,7 +89,11 @@ At startup, the adapter binds the grant to the installation ID, normalized HA or
 
 `oauth.Service.Dispatch` checks the live pair, generation and binding under the same locks as grant changes. Writes and cached replies also require the original, unexpired access digest. Pass the current exposure and operation checks as the handoff function. Run this check after each wait and on every attempt. The function must only check in-memory state and record handoff. It cannot call the store or perform network I/O.
 
-For a thermostat POST the order is `execLock → OAuth service → store writer → stream.dispatch.RLock → ts.mu`. The first HTTP write after TLS checks the current plan and limits and marks handoff before releasing the dispatch and grant locks. No socket I/O holds those locks. A revoked request can finish a previous handoff but cannot initiate another.
+Every thermostat action request (preliminary GET, POST and confirming GET) checks the original bearer inside the dial hook and again at the first HTTP write after TLS. For a thermostat POST the order is `execLock → OAuth service → store writer → stream.dispatch.RLock → ts.mu`. The POST also checks the current plan and limits and marks handoff before releasing the dispatch and grant locks. No socket I/O holds those locks. A revoked request can finish a previous handoff but cannot initiate another. A blocked confirming GET leaves an already dispatched POST uncertain.
+
+The action caller binds `Authorize` directly to `grants.Dispatch(ctx, id, check)` with the admitted request context. Check `ActionResult.Err` for `oauth.ErrDenied` or `storage.ErrInvalid` before using a device result or caching a response. These errors survive transport wrapping and grant cancellation. A no-op uses the same decision and retains the current approval on denial.
+
+Initial issuance and same-generation rotation use ordinary paired commits. A failed final directory flush stops the run and withholds the token response. If both renamed files survive as a consistent clean pair, startup accepts that revision, including the spent refresh digest on rotation. Invalidation and generation replacement use the separate two-phase recovery rule.
 
 Callback workers use `WithCallback` to register a cancellable context and `Dispatch` on each attempt. A refresh preserves the callback generation. Only a verified HTTP 400 from the configured skill endpoint with a valid `UNKNOWN_USER` error can revoke that generation. Late responses leave replacement grants intact. The callback sender and action cache are still pending.
 

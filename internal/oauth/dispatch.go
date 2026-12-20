@@ -31,7 +31,7 @@ func (s *Service) Dispatch(ctx context.Context, id Identity, handoff func() erro
 		return errUnchanged
 	})
 	if err != nil {
-		return err
+		return storage.ErrInvalid
 	}
 	return decision
 }
@@ -39,8 +39,11 @@ func (s *Service) Dispatch(ctx context.Context, id Identity, handoff func() erro
 // WithCallback tracks a delivery through cancellation, including retry waits.
 // The worker runs outside the locks and must use Dispatch for each attempt.
 func (s *Service) WithCallback(ctx context.Context, binding, generation storage.Digest, work func(context.Context, Identity) error) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if work == nil {
+		return ErrDenied
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	id := &Identity{Binding: binding, Generation: generation, callback: true}
 	if err := s.Dispatch(ctx, *id, func() error {
 		s.requests[id] = cancel
@@ -56,9 +59,9 @@ func (s *Service) WithCallback(ctx context.Context, binding, generation storage.
 // transport. Only the verified endpoint for this skill may end the family.
 // A late response is scoped to the generation that actually sent the request.
 func (s *Service) CallbackResult(ctx context.Context, id Identity, res *http.Response, body []byte) error {
-	if !id.callback || id.Binding != s.pairing.binding || res == nil || res.StatusCode != http.StatusBadRequest ||
-		res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || res.TLS.ServerName != "dialogs.yandex.net" ||
-		res.Request == nil || res.Request.Method != http.MethodPost || res.Request.URL == nil {
+	if s.skillID == "" || !id.callback || id.Binding != s.pairing.binding || res == nil || res.StatusCode != http.StatusBadRequest ||
+		res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || len(res.TLS.VerifiedChains[0]) == 0 || res.TLS.ServerName != "dialogs.yandex.net" ||
+		res.Request == nil || (res.Request.Host != "" && res.Request.Host != "dialogs.yandex.net") || res.Request.Method != http.MethodPost || res.Request.URL == nil {
 		return nil
 	}
 	base := "https://dialogs.yandex.net/api/v1/skills/" + s.skillID + "/callback/"

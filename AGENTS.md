@@ -33,8 +33,8 @@ Always verify changes against the authoritative specs and ADRs before editing:
 | Area | Invariant | Authoritative Source |
 | --- | --- | --- |
 | **Security & Trust Boundaries** | Closed entity/service allowlist; zero HTTP redirects (`http.ErrUseLastResponse`); separate HA CA pool vs public system roots; distinct credentials; zero secret/token/PII leaks in errors, logs, or health JSON; no test-only bypass routes | [docs/specification.md](docs/specification.md), [ADR-0001](docs/adr/0001-terminate-tls-in-adapter.md) |
-| **Thermostat Safety** | Exact decimal grid arithmetic; monotonic limit narrowing across restarts (never widened automatically); at most one `POST` per action (no blind retries); bounded `G0`/`G` readback within shared 1.5s budget; lock order `execLock -> stream.dispatch -> ts.mu` | [ADR-0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [docs/architecture.md](docs/architecture.md) |
-| **HA Transport** | `DisableKeepAlives: true` on HA REST calls (prevents stdlog idle leaks and silent confirming-GET retries on reset); recheck `(subGen, controlRev, preWire)` and mark `handedOff` inside `serviceConn.Write` after TLS negotiation while releasing `stream.dispatch.RLock()` before socket I/O; ignore unknown compact WS metadata keys | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md) |
+| **Thermostat Safety** | Exact decimal grid arithmetic; monotonic limit narrowing across restarts (never widened automatically); at most one `POST` per action (no blind retries); bounded `G0`/`G` readback within shared 1.5s budget; lock order `execLock -> OAuth service -> store writer -> stream.dispatch -> ts.mu` | [ADR-0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [docs/architecture.md](docs/architecture.md) |
+| **HA Transport** | `DisableKeepAlives: true` on HA REST calls (prevents stdlog idle leaks and silent confirming-GET retries on reset); recheck the original bearer before dialing and at the first HTTP write for each action GET and POST, recheck `(subGen, controlRev, preWire)` for the POST and mark `handedOff` inside `serviceConn.Write` after TLS negotiation while releasing `stream.dispatch.RLock()` before socket I/O; ignore unknown compact WS metadata keys | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md) |
 | **Storage Integrity** | Paired `state.json` + `installation.json` in separate `0700` dirs (`flock`); ordinary idle crashes restart cleanly from `"clean"`; interrupted revocations, unlinks, or grant replacements (`"revoking"`), torn commits, leftover `.tmp` files, and state-only rollbacks fail closed (`ErrInvalid`) until offline `recover` | [ADR-0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [docs/specification.md](docs/specification.md#installation-record-and-startup) |
 | **Public HTTP** | HTTP/1.1 over TLS 1.2+; 64 KiB max body; strict `encoding/json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` per-peer limits; sanitized panic recovery; HMAC-hashed `X-Request-Id` in logs | [docs/specification.md](docs/specification.md#resource-limits) |
 
@@ -63,7 +63,36 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 - **Deterministic Tests:** Avoid `time.Sleep` synchronization in tests. Use `tests/simulator.Controlled` (`HoldNext`, `LiveSession.Push`) and deterministic channels. Test concurrency with `-race`.
 - **Coverage Floors:** `scripts/check-coverage.sh` enforces 90% on `config`/`climate`/`oauth`/`yandex`, 85% on `cmd`/`device`/`thermostat`/`homeassistant`/`storage`, and 80% default on all other packages.
 
-## 6. Pre-PR Checklist
+## 6. Build and Independent Review Workflow
+
+Use this workflow for changes to authorization, concurrency, persistence or other safety invariants. Scale the evidence to the affected paths. Keep the issue, exact base revision and proposed head available for reproduction.
+
+### Build
+
+1. Read the acceptance criteria, [specification](docs/specification.md), [acceptance tests](docs/acceptance.md) and relevant ADRs. Separate mandatory behavior, deliberate policy and optional hardening. Resolve conflicts before changing an invariant.
+2. Trace the real entry points across packages. Make a short table in the work notes with one row per observable effect. Include indirect reads, dialing and TLS, writes, no-ops, cached replies, retries, persistence and late completions where applicable.
+
+   | Requirement and entry point | Wait or state change | Last check and effect | Expected failure | Regression evidence |
+   | --- | --- | --- | --- | --- |
+   | Authenticate before HA access, thermostat action | Access rotates while queued on `execLock` | Recheck before dialing for a preliminary GET or POST | Deny before any connection | Count dials, GETs and POSTs separately and compare approvals |
+   | Final dispatch, thermostat POST | Storage fails after TLS | Recheck at first HTTP write | Preserve storage failure even when it cancels the caller | Assert error identity, zero POSTs and `OutcomeNotSent` |
+
+3. Identify which changes cancel contexts and which only change the state an authorization check reads. Mark the exact handoff, the locks held there and the point where they are released before socket I/O. Trace each subsequent attempt independently.
+4. Reproduce each defect with a failing test. Use controlled time and deterministic barriers to exercise both orderings of consequential races. Include a successful control. Check the caller-visible result and the resulting in-memory and durable state. Include production middleware and the real cross-package binding. If a caller is pending, exercise its documented binding and say what remains untested. Pair isolated tests with a normal-path test. Keep test helpers from translating errors, replacing the request context or granting extra access.
+5. For durable transitions, distinguish issuance, rotation, replacement, expiry, unlink and local revoke. Inject failures around the affected renames and flushes on disposable storage, including persistent failures. Check acknowledgment, terminal behavior and two restart attempts against the policy for that transition.
+6. Run the gates below. For critical checks, disable one guard at a time in a disposable copy or Go overlay and verify the corresponding test fails for the intended reason. Record any excluded mutation targets or untested paths.
+
+### Independent review
+
+Give a fresh reviewer the issue, base and proposed head. Keep the first pass independent of the author’s conclusions. Use this prompt with the actual revisions.
+
+> Review `[BASE]..[HEAD]` read-only against [ISSUE], the specification and ADRs. Start at the production entry points and try to disprove each acceptance claim. Look for effects before the final guard, changes while waiting, differences between test and production bindings, loss of error identity and inconsistent recovery. Use disposable probes and negative controls. Check normative wording in the original source. Compare with the base to establish origin.
+>
+> For each finding, give the requirement, reachable path or missing caller, preconditions, smallest deterministic reproduction, expected and observed behavior, impact and negative control. Rank by demonstrated impact. Separate exposed defects, component gaps, intentional policy, optional hardening and unresolved assumptions. Identify any invariant a proposed fix might weaken and state what you could not verify.
+
+Reproduce each finding before accepting it. Add regressions for confirmed defects, rerun affected tests and repository gates, then have the reviewer recheck the corrected head. State which revision was reviewed, remaining risks and any unavailable independent review. Keep deployment and publication within the user’s authorization.
+
+## 7. Pre-PR Checklist
 
 - [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
 - [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.

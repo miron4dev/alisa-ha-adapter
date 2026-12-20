@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
@@ -41,7 +43,7 @@ func TestRevoke(t *testing.T) {
 		if w := unlink(s, active.Access); w.Code != 401 {
 			t.Fatal("unlink replay succeeded")
 		}
-		pin := s.pairing.Open()
+		pin := s.OpenPairing(t.Context())
 		cookie, csrf := getForm(t, s.pairing, query, 200)
 		before := snapshot(t, s).Revision
 		mustOK(t, s.RevokeLocal(t.Context()))
@@ -97,7 +99,7 @@ func (p pausedCommit) UpdateGrant(ctx context.Context, change func(*storage.Gran
 func TestRevokeDuringDrain(t *testing.T) {
 	s, c, _ := service(t)
 	active := exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
-	pin := s.pairing.Open()
+	pin := s.OpenPairing(t.Context())
 	cookie, csrf := getForm(t, s.pairing, query, 200)
 	p := pausedCommit{s.store, make(chan struct{}), make(chan struct{})}
 	s.store = p
@@ -126,4 +128,72 @@ func TestRevokeDuringDrain(t *testing.T) {
 	s = restart(t, s, c)
 	bearer(t, s, active.Access, 401)
 	rejected(t, s, refreshBody(active.Refresh))
+}
+
+func TestMalformedUnlinkPreservesLink(t *testing.T) {
+	s, _, _ := service(t)
+	active := exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
+	before := snapshot(t, s).Revision
+	for _, suffix := range []string{"?foo=bar", "?", "?foo=1&%66oo=2", "?ACCESS_TOKEN=other", "?access_token=other", "duplicate", "combined", "invalidID"} {
+		path := "/v1.0/user/unlink"
+		if strings.HasPrefix(suffix, "?") {
+			path += suffix
+		}
+		r := httptest.NewRequest("POST", path, nil)
+		r.Header.Set("Authorization", "Bearer "+active.Access)
+		r.Header.Set("X-Request-Id", "sample")
+		switch suffix {
+		case "duplicate":
+			r.Header.Add("Authorization", r.Header.Get("Authorization"))
+		case "combined":
+			r.Header.Set("Authorization", r.Header.Get("Authorization")+", Bearer other")
+		case "invalidID":
+			r.Header.Set("X-Request-Id", "\xff")
+		}
+		w := httptest.NewRecorder()
+		s.Unlink(w, r)
+		if w.Code != 400 || w.Body.Len() != 0 || snapshot(t, s).Revision != before {
+			t.Errorf("%s: status=%d, revision=%d", suffix, w.Code, snapshot(t, s).Revision)
+		}
+	}
+	bearer(t, s, active.Access, 204)
+}
+
+func TestPairingAtGrantExpiry(t *testing.T) {
+	for _, offset := range []time.Duration{-time.Second, 0, time.Second} {
+		t.Run(offset.String(), func(t *testing.T) {
+			s, _, now := service(t)
+			first := exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
+			deadline := time.Unix(snapshot(t, s).Data.Grant.RefreshExpires, 0)
+			*now = deadline.Add(offset)
+			pending := codeBody(authorizeCode(t, s, ""))
+			if linked := snapshot(t, s).Data.Grant != nil; linked != (offset < 0) {
+				t.Error("wrong generation when window opened")
+			}
+			if w := unlink(s, opaque()); w.Code != 401 {
+				t.Fatal("invalid bearer accepted")
+			}
+			if offset < 0 {
+				*now = deadline
+				rejected(t, s, pending)
+				if snapshot(t, s).Data.Grant != nil {
+					t.Fatal("expiry retained old grant")
+				}
+				return
+			}
+			next := exchangeOK(t, s, pending)
+			rejected(t, s, refreshBody(first.Refresh))
+			bearer(t, s, next.Access, 204)
+		})
+	}
+}
+
+func TestPairingWaitsForDurableExpiry(t *testing.T) {
+	s, _, now := service(t)
+	exchangeOK(t, s, codeBody(authorizeCode(t, s, "")))
+	*now = time.Unix(snapshot(t, s).Data.Grant.RefreshExpires, 0)
+	s.store = failedCommit{s.store}
+	if s.OpenPairing(t.Context()) != "" || s.pairing.Open() != "" {
+		t.Fatal("window opened after failed expiry")
+	}
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
@@ -200,7 +201,8 @@ func TestServiceBindings(t *testing.T) {
 
 func allowWrite(_ context.Context, check func() error) error { return check() }
 
-func TestAuthorizationAfterTLS(t *testing.T) {
+func actionGrant(t *testing.T, change string) (*oauth.Service, *http.Request, func()) {
+	t.Helper()
 	cfg := &config.Config{StateDir: t.TempDir(), InstallationDir: t.TempDir()}
 	for _, dir := range []string{cfg.StateDir, cfg.InstallationDir} {
 		if err := os.Chmod(dir, 0700); err != nil {
@@ -214,45 +216,236 @@ func TestAuthorizationAfterTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(store.Close)
+	cfg.Yandex.OAuthClientSecret = "synthetic"
+	refresh := strings.Repeat("y", 43)
 	access := strings.Repeat("x", 43)
 	binding := storage.Digest{1}
 	if err := store.Update(t.Context(), func(d *storage.Data) error {
 		d.Grant = &storage.Grant{Binding: binding, Generation: storage.Digest{2}, Access: sha256.Sum256([]byte(access)),
-			Refresh: storage.Digest{3}, ConsumedCode: storage.Digest{4},
-			AccessExpires: time.Now().Unix() + 100, RefreshExpires: time.Now().Unix() + 200}
+			Refresh: sha256.Sum256([]byte(refresh)), ConsumedCode: storage.Digest{4},
+			AccessExpires: time.Now().Unix() + 1, RefreshExpires: time.Now().Unix() + 200}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	grants := oauth.NewService(oauth.NewPairing("test", binding), cfg.Yandex, store)
-	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unauthorized POST reached HA") })
-	plan, basis := planned(t, c)
 	r := httptest.NewRequest("POST", "/v1.0/user/devices/action", nil)
 	r.Header.Set("Authorization", "Bearer "+access)
-	var denied atomic.Bool
-	grants.User(func(_ http.ResponseWriter, r *http.Request, id oauth.Identity) {
-		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+	return grants, r, func() {
+		switch change {
+		case "rotate":
+			req := httptest.NewRequest("POST", "/oauth/token", strings.NewReader("grant_type=refresh_token&refresh_token="+refresh))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.SetBasicAuth("test", "synthetic")
+			w := httptest.NewRecorder()
+			grants.Token(w, req)
+			if w.Code != 200 {
+				t.Errorf("rotation failed with %d", w.Code)
+			}
+		case "expire":
+			// Advance virtual time only while the action is waiting on execLock.
+			<-time.After(time.Second)
+		case "expireAtTLS":
+			// A real socket prevents virtual time advancing. Move the deadline instead.
+			if err := store.Update(t.Context(), func(d *storage.Data) error {
+				d.Grant.AccessExpires = time.Now().Unix()
+				return nil
+			}); err != nil {
+				t.Error(err)
+			}
+		case "store":
+			if err := os.Rename(cfg.StateDir+"/state.json", cfg.StateDir+"/held"); err != nil {
+				t.Error(err)
+			}
+		case "revoke":
 			if err := grants.RevokeLocal(t.Context()); err != nil {
 				t.Error(err)
 			}
-		}}
-		// Isolate final authorization from the independent cancellation path.
-		ctx := httptrace.WithClientTrace(t.Context(), trace)
-		authorize := func(ctx context.Context, check func() error) error {
-			err := grants.Dispatch(ctx, id, check)
-			if errors.Is(err, oauth.ErrDenied) {
-				denied.Store(true)
-				return ErrDenied
-			}
-			return err
 		}
-		res, err := c.setTemperature(ctx, "heater", plan, basis, authorize, nil)
-		if !errors.Is(err, ErrDenied) || res.handedOff || r.Context().Err() == nil {
-			t.Fatal("revocation missed the wire boundary")
+	}
+}
+
+func TestActionAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		stage, change string
+		want          error
+	}{
+		{"queuedPreRead", "rotate", oauth.ErrDenied},
+		{"queuedPreRead", "expire", oauth.ErrDenied},
+		{"queuedWrite", "rotate", oauth.ErrDenied},
+		{"queuedWrite", "expire", oauth.ErrDenied},
+		{"beforeDial", "rotate", oauth.ErrDenied},
+		{"preReadTLS", "rotate", oauth.ErrDenied},
+		{"preReadTLS", "store", storage.ErrInvalid},
+		{"queuedWrite", "store", storage.ErrInvalid},
+		{"queuedWrite", "revoke", oauth.ErrDenied},
+		{"writeTLS", "rotate", oauth.ErrDenied},
+		{"writeTLS", "expireAtTLS", oauth.ErrDenied},
+		{"writeTLS", "store", storage.ErrInvalid},
+		{"writeTLS", "revoke", oauth.ErrDenied},
+		{"noop", "rotate", oauth.ErrDenied},
+		{"noop", "expire", oauth.ErrDenied},
+		{"noop", "store", storage.ErrInvalid},
+	} {
+		t.Run(tc.stage+"/"+tc.change, func(t *testing.T) {
+			var dials, gets, posts atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					gets.Add(1)
+				} else {
+					posts.Add(1)
+				}
+				io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":19,"max_temp":20,"min_temp":17,"target_temp_step":0.5,"supported_features":1,"hvac_modes":["heat"]}}`)
+			})
+			synctest.Test(t, func(t *testing.T) {
+				grants, req, change := actionGrant(t, tc.change)
+				plan, basis := planned(t, c)
+				ts := c.stream.thermostats[heater]
+				ts.verifiedGen = basis.generation
+				ts.approved = plan.Approval
+				ts.targetAmbiguous = tc.stage == "preReadTLS"
+				ts.execLock = make(chan struct{}, 1)
+				ran := false
+				grants.User(func(_ http.ResponseWriter, r *http.Request, id oauth.Identity) {
+					ran = true
+					afterTLS := strings.HasSuffix(tc.stage, "TLS")
+					var connections atomic.Int32
+					trace := &httptrace.ClientTrace{
+						GetConn: func(string) {
+							if tc.stage == "beforeDial" {
+								change()
+							}
+						},
+						ConnectStart: func(string, string) { dials.Add(1) },
+						GotConn: func(httptrace.GotConnInfo) {
+							if connections.Add(1) == 1 && afterTLS {
+								change()
+							}
+						},
+					}
+					ctx := httptrace.WithClientTrace(r.Context(), trace)
+					authorize := func(ctx context.Context, check func() error) error { return grants.Dispatch(ctx, id, check) }
+					action := thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20")}
+					if tc.stage == "noop" {
+						action.Value = []byte("19")
+					}
+					// Hold the previous action at retirement until the next is queued.
+					ts.execLock <- struct{}{}
+					done := make(chan ActionResult, 1)
+					go func() { done <- c.ExecuteThermostatAction(ctx, authorize, "heater", action) }()
+					synctest.Wait()
+					if !afterTLS && tc.stage != "beforeDial" {
+						change()
+					}
+					if tc.stage == "queuedPreRead" {
+						ts.targetAmbiguous = true
+					}
+					<-ts.execLock
+					out := <-done
+					var wantDials int32
+					if afterTLS {
+						wantDials = 1
+					}
+					if dials.Load() != wantDials || connections.Load() != wantDials || gets.Load() != 0 || posts.Load() != 0 {
+						t.Errorf("dials=%d TLS=%d GET=%d POST=%d", dials.Load(), connections.Load(), gets.Load(), posts.Load())
+					}
+					if out.Outcome != OutcomeNotSent || !errors.Is(out.Err, tc.want) || out.Code != "INTERNAL_ERROR" || out.Approval != plan.Approval || ts.currentApproval() != plan.Approval {
+						t.Errorf("outcome=%v error=%v code=%s approval=%v", out.Outcome, out.Err, out.Code, out.Approval)
+					}
+				})(httptest.NewRecorder(), req)
+				if !ran {
+					t.Fatal("request was never admitted")
+				}
+			})
+		})
+	}
+}
+
+func TestMissingAuthorization(t *testing.T) {
+	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unauthorized HA request") })
+	plan, basis := planned(t, c)
+	ts := c.stream.thermostats[heater]
+	ts.approved = plan.Approval
+	result := c.ExecuteThermostatAction(t.Context(), nil, "heater", thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20")})
+	if !errors.Is(result.Err, ErrDenied) || result.Code != "INTERNAL_ERROR" || result.Approval != plan.Approval || result.Outcome != OutcomeNotSent {
+		t.Fatalf("missing authorization: %+v", result)
+	}
+	if r, err := c.setTemperature(t.Context(), "heater", plan, basis, nil, nil); !errors.Is(err, ErrDenied) || r.handedOff {
+		t.Fatalf("invalid handoff: %v", err)
+	}
+}
+
+func TestConfirmationAuthorization(t *testing.T) {
+	for _, stage := range []string{"active", "beforeDial", "afterTLS"} {
+		t.Run(stage, func(t *testing.T) {
+			var gets, posts atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+					io.WriteString(w, "[]")
+					return
+				}
+				gets.Add(1)
+				io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20}}`)
+			})
+			synctest.Test(t, func(t *testing.T) {
+				grants, req, rotate := actionGrant(t, "rotate")
+				plan, basis := planned(t, c)
+				ts := c.stream.thermostats[heater]
+				ts.verifiedGen = basis.generation
+				ts.approved = plan.Approval
+				var connections atomic.Int32
+				trace := &httptrace.ClientTrace{
+					GotFirstResponseByte: func() {
+						if stage == "beforeDial" {
+							rotate()
+						}
+					},
+					GotConn: func(httptrace.GotConnInfo) {
+						if connections.Add(1) == 2 && stage == "afterTLS" {
+							rotate()
+						}
+					},
+				}
+				grants.User(func(_ http.ResponseWriter, r *http.Request, id oauth.Identity) {
+					ctx := httptrace.WithClientTrace(r.Context(), trace)
+					authorize := func(ctx context.Context, check func() error) error { return grants.Dispatch(ctx, id, check) }
+					result := c.ExecuteThermostatAction(ctx, authorize, "heater", thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20")})
+					if stage == "active" {
+						if result.Outcome != OutcomeDone || result.Err != nil || result.Target != "20" {
+							t.Errorf("valid confirmation: %+v", result)
+						}
+						return
+					}
+					if result.Outcome != OutcomeUncertain || !errors.Is(result.Err, oauth.ErrDenied) || !ts.targetAmbiguous {
+						t.Errorf("unexpected confirmation: %+v", result)
+					}
+				})(httptest.NewRecorder(), req)
+				var wantGets int32
+				if stage == "active" {
+					wantGets = 1
+				}
+				wantConnections := int32(2)
+				if stage == "beforeDial" {
+					wantConnections = 1
+				}
+				if connections.Load() != wantConnections || gets.Load() != wantGets || posts.Load() != 1 {
+					t.Errorf("connections=%d GET=%d POST=%d", connections.Load(), gets.Load(), posts.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestAuthorizeFailsClosed(t *testing.T) {
+	for _, authorize := range []Authorize{
+		func(context.Context, func() error) error { return nil },
+		func(context.Context, func() error) error { return errors.New("untrusted detail") },
+		func(_ context.Context, check func() error) error { _ = check(); return errors.New("untrusted detail") },
+	} {
+		if err := authorize.check(t.Context(), func() error { return nil }); !errors.Is(err, ErrDenied) || err.Error() != ErrDenied.Error() {
+			t.Fatalf("expected sanitized denial, got %v", err)
 		}
-	})(httptest.NewRecorder(), r)
-	if !denied.Load() {
-		t.Fatal("missing final authorization")
 	}
 }

@@ -47,7 +47,7 @@ func TestLateUpdateBeforeFinalization(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, ts, basis, w := pendingWrite(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })
 			changed := &climate.Entity{State: "heat", Attributes: fields{"temperature": json.RawMessage(w.target)}}
-			outcome, src, err := c.confirmThermostatWrite(t.Context(), heater, ts, basis, w.plan, w.mode, changed, w)
+			outcome, src, err := c.confirmThermostatWrite(t.Context(), allowWrite, heater, ts, basis, w.plan, w.mode, changed, w)
 			if outcome != OutcomeDone || src != confirmREST || err != nil {
 				t.Fatalf("expected provisional REST confirmation, got %v %v %v", outcome, src, err)
 			}
@@ -74,6 +74,8 @@ type readbackTransport struct {
 	onEOF func()
 }
 
+func (rt readbackTransport) transport(*actionGuard, *http.Request) http.RoundTripper { return rt }
+
 func (rt readbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	body := readbackReader(func(p []byte) (int, error) {
 		n := copy(p, rt.body)
@@ -97,10 +99,10 @@ func TestCanceledPreReadRetainsLimits(t *testing.T) {
 	ts.targetAmbiguous = true
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c.http.Transport = readbackTransport{
+	c.actionTransport = readbackTransport{
 		body:  `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":20,"max_temp":20}}`,
 		onEOF: cancel,
-	}
+	}.transport
 	// A canceled pre-read may narrow the range but cannot authorize a no-op.
 	got := c.ExecuteThermostatAction(ctx, allowWrite, "heater", thermostat.Request{
 		Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("20"),
@@ -136,8 +138,8 @@ func TestCanceledConfirmationRetainsLimits(t *testing.T) {
 			ctx, cancel := WithBudget(t.Context())
 			defer cancel()
 			match := heaterUpdate(t, c, `{"temperature":20.5}`)
-			transport := c.http.Transport
-			c.http.Transport = readbackTransport{
+			transport := c.actionTransport
+			c.actionTransport = readbackTransport{
 				body: `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":19,"max_temp":20}}`,
 				onEOF: func() {
 					if tc.cancelParent {
@@ -146,8 +148,8 @@ func TestCanceledConfirmationRetainsLimits(t *testing.T) {
 						c.stream.publish(match)
 					}
 				},
-			}
-			outcome, src, err := c.confirmThermostatWrite(ctx, heater, ts, basis, w.plan, w.mode, nil, w)
+			}.transport
+			outcome, src, err := c.confirmThermostatWrite(ctx, allowWrite, heater, ts, basis, w.plan, w.mode, nil, w)
 			result := c.finishThermostatWrite(ctx, heater, ts, basis, w, outcome, src, err)
 			if result.Outcome != OutcomeUncertain || result.Approval.Range.Max != "20" || ts.currentApproval().Range.Max != "20" {
 				t.Fatalf("lost completed readback: %+v", result)
@@ -155,7 +157,7 @@ func TestCanceledConfirmationRetainsLimits(t *testing.T) {
 			if tc.cancelParent && !errors.Is(result.Err, context.Canceled) {
 				t.Fatalf("lost parent cancellation: %v", result.Err)
 			}
-			c.http.Transport = transport
+			c.actionTransport = transport
 			next := c.ExecuteThermostatAction(t.Context(), allowWrite, "heater", thermostat.Request{
 				Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("22"),
 			})

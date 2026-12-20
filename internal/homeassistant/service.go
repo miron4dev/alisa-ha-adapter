@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"sync"
@@ -12,11 +13,45 @@ import (
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
+	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
 
 // Authorize orders a single in-memory handoff with grant changes. The
 // caller binds it to the request's original bearer through oauth.Service.Dispatch.
 type Authorize func(context.Context, func() error) error
+
+// Keep only known authorization failures. Neither a wrapped transport
+// error nor an arbitrary cancellation cause is safe to return to a caller.
+func authorizationFailure(err error) error {
+	switch {
+	case errors.Is(err, storage.ErrInvalid):
+		return storage.ErrInvalid
+	case errors.Is(err, oauth.ErrDenied):
+		return oauth.ErrDenied
+	default:
+		return nil
+	}
+}
+
+func (authorize Authorize) check(ctx context.Context, check func() error) error {
+	if authorize == nil {
+		return ErrDenied
+	}
+	// Fail closed if an authorizer skips the check or discards its result.
+	decision := ErrDenied
+	err := authorize(ctx, func() error {
+		decision = check()
+		return decision
+	})
+	if failure := authorizationFailure(err); failure != nil {
+		return failure
+	}
+	if err != nil && decision == nil {
+		return ErrDenied
+	}
+	return decision
+}
 
 // ServiceResult carries only the requested entity's reported change.
 // Changed is nil when HA accepted the call without reporting this entity.
@@ -36,7 +71,7 @@ type ServiceResult struct {
 // It never retries or reads back. Only ExecuteThermostatAction calls it.
 func (c *Client) setTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, authorize Authorize, preWire func() error) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
-	if err != nil {
+	if err != nil || authorize == nil {
 		return ServiceResult{}, ErrDenied
 	}
 	write, ok := plan.WriteFor(d)
@@ -48,13 +83,7 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 
-	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID, authorize: authorize, preWire: preWire}
-	// Fail fast before opening a TCP/TLS connection when already stale,
-	// canceled, or rejected.
-	if err := guard.check(ctx.Err); err != nil {
-		return ServiceResult{}, err
-	}
-
+	guard := &actionGuard{client: c, basis: basis, entity: write.EntityID, authorize: authorize, preWire: preWire}
 	// A completed POST can narrow the range even on cancellation. The action
 	// checks its shared deadline when finalizing the result.
 	ctx, cancel := WithBudget(ctx)
@@ -83,7 +112,7 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 	return result, nil
 }
 
-type writeGuard struct {
+type actionGuard struct {
 	client    *Client
 	basis     Snapshot
 	entity    string
@@ -93,62 +122,52 @@ type writeGuard struct {
 	rejected  bool
 }
 
-func (g *writeGuard) check(ctxErr func() error) error {
-	g.client.stream.dispatch.RLock()
-	defer g.client.stream.dispatch.RUnlock()
-	if err := ctxErr(); err != nil {
-		return err
-	}
-	if g.client.isRejected() {
-		return ErrUnauthorized
-	}
-	if !g.client.Current(g.basis, g.entity) {
-		return thermostat.ErrUnavailable
-	}
-	if g.preWire != nil {
-		return g.preWire()
-	}
-	return nil
-}
-
-func (g *writeGuard) beginWrite(ctxErr func() error) error {
-	g.client.stream.dispatch.RLock()
-	defer g.client.stream.dispatch.RUnlock()
-	if err := ctxErr(); err != nil {
-		return err
-	}
-	if g.client.isRejected() {
-		return ErrUnauthorized
-	}
-	if !g.client.Current(g.basis, g.entity) {
-		return thermostat.ErrUnavailable
-	}
-	if g.preWire != nil {
-		if err := g.preWire(); err != nil {
+// Run once before dialing and again at the first HTTP write. Only POST
+// depends on a planned snapshot. Reads validate the returned evidence
+// against the live stream, retaining even late bounds that narrow approval.
+func (g *actionGuard) check(ctx context.Context, handoff bool) error {
+	return g.authorize.check(ctx, func() error {
+		g.client.stream.dispatch.RLock()
+		defer g.client.stream.dispatch.RUnlock()
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-	}
-	// Cancellation can arrive while preWire waits for the thermostat lock.
-	if err := ctxErr(); err != nil {
-		return err
-	}
-	// Mark handoff immediately before releasing dispatch.RLock and writing
-	// request bytes to the TLS socket. Any failure before this line proves
-	// zero bytes reached HA (OutcomeNotSent), while releasing the lock keeps
-	// slow socket writes from blocking WebSocket snapshot publication.
-	g.handedOff.Store(true)
-	return nil
+		if g.client.isRejected() {
+			return ErrUnauthorized
+		}
+		if g.entity != "" && !g.client.Current(g.basis, g.entity) {
+			return thermostat.ErrUnavailable
+		}
+		if g.preWire != nil {
+			if err := g.preWire(); err != nil {
+				return err
+			}
+		}
+		// Cancellation can arrive while preWire waits for the thermostat lock.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if handoff {
+			g.handedOff.Store(true)
+		}
+		return nil
+	})
 }
 
-// Each POST uses a fresh connection. Wrap the verified TLS connection so
+// Each action request uses a fresh connection. Wrap the verified TLS connection so
 // dialing, TLS negotiation, socket writes, and response reads never hold
 // stream.dispatch, while rechecking eligibility and tracking handoff at the
 // exact first HTTP write boundary.
-func (g *writeGuard) transport(base *http.Transport, req *http.Request) *http.Transport {
+func (g *actionGuard) transport(base *http.Transport, req *http.Request) *http.Transport {
 	t := base.Clone()
 	t.TLSClientConfig.ServerName = req.URL.Hostname()
 	requestCtx := req.Context()
 	t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// net/http detaches the dial context from request cancellation.
+		// Check the original request after waiting for a connection slot.
+		if err := g.check(requestCtx, false); err != nil {
+			return nil, err
+		}
 		raw, err := t.DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -165,11 +184,7 @@ func (g *writeGuard) transport(base *http.Transport, req *http.Request) *http.Tr
 			}
 		}
 		return &serviceConn{Conn: conn, begin: func() error {
-			err := g.authorize(requestCtx, func() error { return g.beginWrite(requestCtx.Err) })
-			if !g.handedOff.Load() && err == nil {
-				return ErrDenied
-			}
-			return err
+			return g.check(requestCtx, true)
 		}}, nil
 	}
 	return t

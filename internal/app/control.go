@@ -174,7 +174,7 @@ func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
 	return conn, nil
 }
 
-func controlServer(health func(context.Context) report, openWindow func() string, revoke func(context.Context) error) *http.Server {
+func controlServer(health func(context.Context) report, openWindow func(context.Context) string, revoke func(context.Context) error) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /revoke", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -195,7 +195,7 @@ func controlServer(health func(context.Context) report, openWindow func() string
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		pin := openWindow()
+		pin := openWindow(r.Context())
 		if pin == "" {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
