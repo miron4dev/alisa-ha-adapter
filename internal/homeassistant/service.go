@@ -14,6 +14,10 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 )
 
+// Authorize orders a single in-memory handoff with grant changes. The
+// caller binds it to the request's original bearer through oauth.Service.Dispatch.
+type Authorize func(context.Context, func() error) error
+
 // ServiceResult carries only the requested entity's reported change.
 // Changed is nil when HA accepted the call without reporting this entity.
 // The caller must confirm the target separately and never treat this result
@@ -30,7 +34,7 @@ type ServiceResult struct {
 // before the first HTTP write on the TLS socket (after dialing and TLS
 // negotiation) without holding stream.dispatch across network I/O.
 // It never retries or reads back. Only ExecuteThermostatAction calls it.
-func (c *Client) setTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, preWire func() error) (ServiceResult, error) {
+func (c *Client) setTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, authorize Authorize, preWire func() error) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
 		return ServiceResult{}, ErrDenied
@@ -44,7 +48,7 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 
-	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID, preWire: preWire}
+	guard := &writeGuard{client: c, basis: basis, entity: write.EntityID, authorize: authorize, preWire: preWire}
 	// Fail fast before opening a TCP/TLS connection when already stale,
 	// canceled, or rejected.
 	if err := guard.check(ctx.Err); err != nil {
@@ -83,6 +87,7 @@ type writeGuard struct {
 	client    *Client
 	basis     Snapshot
 	entity    string
+	authorize Authorize
 	preWire   func() error
 	handedOff atomic.Bool
 	rejected  bool
@@ -159,16 +164,21 @@ func (g *writeGuard) transport(base *http.Transport, req *http.Request) *http.Tr
 				return nil, err
 			}
 		}
-		return &serviceConn{Conn: conn, guard: g, ctxErr: requestCtx.Err}, nil
+		return &serviceConn{Conn: conn, begin: func() error {
+			err := g.authorize(requestCtx, func() error { return g.beginWrite(requestCtx.Err) })
+			if !g.handedOff.Load() && err == nil {
+				return ErrDenied
+			}
+			return err
+		}}, nil
 	}
 	return t
 }
 
 type serviceConn struct {
 	net.Conn
-	mu     sync.Mutex
-	guard  *writeGuard
-	ctxErr func() error
+	mu    sync.Mutex
+	begin func() error
 }
 
 func (conn *serviceConn) Write(data []byte) (int, error) {
@@ -177,13 +187,12 @@ func (conn *serviceConn) Write(data []byte) (int, error) {
 	}
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	g := conn.guard
-	if g == nil {
+	if conn.begin == nil {
 		return conn.Conn.Write(data)
 	}
-	if err := g.beginWrite(conn.ctxErr); err != nil {
+	if err := conn.begin(); err != nil {
 		return 0, err
 	}
-	conn.guard = nil
+	conn.begin = nil
 	return conn.Conn.Write(data)
 }

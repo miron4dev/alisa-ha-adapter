@@ -184,6 +184,9 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body io.R
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, ErrDenied) {
+			return ErrDenied
+		}
 		if errors.Is(err, ErrUnauthorized) {
 			return ErrUnauthorized
 		}

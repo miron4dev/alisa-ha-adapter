@@ -114,10 +114,13 @@ func (c *Client) ThermostatApproval(deviceID string) (thermostat.Approval, bool)
 
 // ExecuteThermostatAction validates, plans, executes and confirms one
 // authorized thermostat action within the shared 1.5s HA budget.
-func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, req thermostat.Request) ActionResult {
+func (c *Client) ExecuteThermostatAction(ctx context.Context, authorize Authorize, deviceID string, req thermostat.Request) ActionResult {
 	ctx, cancel := WithBudget(ctx)
 	defer cancel()
 
+	if authorize == nil {
+		return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Err: ErrDenied}
+	}
 	// 1. Static validation before locks or HA calls.
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil {
@@ -164,20 +167,21 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 	if plan.NoOp() {
 		// Recheck currency, eligibility and approved limits atomically with
 		// snapshot publication before returning no-op DONE.
-		c.stream.dispatch.RLock()
-		ts.mu.Lock()
-		stillValid := c.Current(basis.Snapshot, entity) &&
-			!ts.eligibilityRevoked && !ts.gridBlocked && !ts.corruptApproval &&
-			ts.verifiedLocked(basis) && plan.TargetAllowed(ts.approved)
-		appr := ts.approved
-		ctxErr := ctx.Err()
-		ts.mu.Unlock()
-		c.stream.dispatch.RUnlock()
-		if ctxErr != nil {
-			return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(ctxErr), Approval: appr, Err: ctxErr}
-		}
-		if !stillValid {
-			return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", Approval: appr, Err: thermostat.ErrUnavailable}
+		var appr thermostat.Approval
+		err := authorize(ctx, func() error {
+			c.stream.dispatch.RLock()
+			defer c.stream.dispatch.RUnlock()
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			appr = ts.approved
+			if !c.Current(basis.Snapshot, entity) || ts.eligibilityRevoked || ts.gridBlocked || ts.corruptApproval ||
+				!ts.verifiedLocked(basis) || !plan.TargetAllowed(ts.approved) {
+				return thermostat.ErrUnavailable
+			}
+			return ctx.Err()
+		})
+		if err != nil {
+			return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(err), Approval: appr, Err: err}
 		}
 		return ActionResult{Outcome: OutcomeDone, Target: plan.Target, Approval: appr}
 	}
@@ -210,7 +214,7 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, deviceID string, r
 		return nil
 	}
 
-	postRes, postErr := c.setTemperature(ctx, deviceID, plan, basis.Snapshot, preWire)
+	postRes, postErr := c.setTemperature(ctx, deviceID, plan, basis.Snapshot, authorize, preWire)
 	if postErr != nil {
 		outcome := OutcomeUncertain
 		switch {

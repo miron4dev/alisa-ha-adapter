@@ -102,7 +102,7 @@ func TestCanceledPreReadRetainsLimits(t *testing.T) {
 		onEOF: cancel,
 	}
 	// A canceled pre-read may narrow the range but cannot authorize a no-op.
-	got := c.ExecuteThermostatAction(ctx, "heater", thermostat.Request{
+	got := c.ExecuteThermostatAction(ctx, allowWrite, "heater", thermostat.Request{
 		Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("20"),
 	})
 	if got.Outcome != OutcomeNotSent || !errors.Is(got.Err, context.Canceled) ||
@@ -156,7 +156,7 @@ func TestCanceledConfirmationRetainsLimits(t *testing.T) {
 				t.Fatalf("lost parent cancellation: %v", result.Err)
 			}
 			c.http.Transport = transport
-			next := c.ExecuteThermostatAction(t.Context(), "heater", thermostat.Request{
+			next := c.ExecuteThermostatAction(t.Context(), allowWrite, "heater", thermostat.Request{
 				Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("22"),
 			})
 			if next.Outcome != OutcomeDone || next.Target != "20" || next.Approval.Range.Max != "20" {

@@ -101,15 +101,16 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	go logs.run(logCtx, stdout, logged)
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
 	pairing := oauth.NewPairing(c.Yandex.OAuthClientID, a.identity)
-	grants := oauth.NewService(pairing, c.Yandex.OAuthClientSecret, a.store)
+	grants := oauth.NewService(pairing, c.Yandex, a.store)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/oauth/authorize", pairing.Authorize)
 	mux.HandleFunc("/oauth/token", grants.Token)
+	mux.HandleFunc("POST /v1.0/user/unlink", grants.Unlink)
 	mux.HandleFunc("/v1.0/user/", grants.User(func(w http.ResponseWriter, r *http.Request, _ oauth.Identity) {
 		http.NotFound(w, r)
 	}))
 	a.public = yandex.NewServer(c, mux, a.log)
-	control := controlServer(a.health, pairing.Open)
+	control := controlServer(a.health, pairing.Open, grants.RevokeLocal)
 	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	// Collect both Serve loops (including the certificate reloader), both

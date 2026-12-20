@@ -47,7 +47,7 @@ func openService(t *testing.T, c *config.Config, p *Pairing) *Service {
 	store, err := storage.Open(c)
 	mustOK(t, err)
 	t.Cleanup(store.Close)
-	return NewService(p, testSecret, store)
+	return NewService(p, config.Yandex{SkillID: "test", OAuthClientSecret: testSecret}, store)
 }
 
 func restart(t *testing.T, s *Service, c *config.Config) *Service {

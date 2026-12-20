@@ -174,8 +174,20 @@ func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
 	return conn, nil
 }
 
-func controlServer(health func(context.Context) report, openWindow func() string) *http.Server {
+func controlServer(health func(context.Context) report, openWindow func() string, revoke func(context.Context) error) *http.Server {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /revoke", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.ContentLength != 0 || r.URL.RawQuery != "" || r.URL.ForceQuery {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if err := revoke(r.Context()); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /link", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -232,6 +244,18 @@ func controlRequest(method, path string, limit int64) ([]byte, int, error) {
 		return nil, 0, errSocket
 	}
 	return body, resp.StatusCode, nil
+}
+
+// Revoke contacts only the owner-only Unix socket of the running adapter.
+func Revoke() error {
+	_, status, err := controlRequest(http.MethodPost, "/revoke", 0)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusNoContent {
+		return errors.New("revocation not confirmed; check storage and offline recovery procedure")
+	}
+	return nil
 }
 
 // Health uses only the local socket, without loading config or opening storage.

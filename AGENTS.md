@@ -13,7 +13,7 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 
 | Package | Responsibility | Status |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`) | Implemented |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) | Implemented |
 | `internal/config` | Strict YAML parsing, secret/TLS loading (`0600`/`0640` private checks), storage isolation | Implemented |
 | `internal/device` | Closed immutable device registry, Yandex discovery descriptors & 5,000-byte preflight | Implemented |
 | `internal/device/climate` | Pure room sensor mapping (`temperature`, `humidity`, `co2_level`), fallback priority & tracker | Implemented |
@@ -21,9 +21,9 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 | `internal/homeassistant` | Scoped HA HTTPS REST + `/api/websocket` compact stream + thermostat confirmation engine | Implemented |
 | `internal/storage` | Paired `state.json` + `installation.json` store, two-phase `"revoking"` marker, in-memory cache | Implemented |
 | `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes and OAuth request limits) |
-| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz` and `/link` (`os.Root`), graceful drain | Implemented |
-| `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection and bearer admission | Implemented |
-| Revocation / device handlers / callbacks | `revoke`, unlink, `/v1.0/user/*` handlers, Yandex Dialogs callbacks | **Pending (next milestone)** |
+| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), graceful drain | Implemented |
+| `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection, authenticated unlink and final dispatch authorization | Implemented |
+| Device handlers / callbacks | `/v1.0/user/devices*` handlers, Yandex Dialogs callbacks | **Pending (next milestone)** |
 | `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (9 focused scenarios; 33 release families B01–B33 gated for v1) |
 
 ## 3. Non-Negotiable Invariants

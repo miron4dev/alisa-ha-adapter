@@ -59,7 +59,7 @@ flowchart TD
 
 | Package | Responsibility | Key Design Choices |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`) | Sets `log.SetOutput(io.Discard)` at startup; embeds version/commit via ldflags + `debug.ReadBuildInfo()` |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) | Sets `log.SetOutput(io.Discard)` at startup; embeds version/commit via ldflags + `debug.ReadBuildInfo()` |
 | `internal/config` | Offline validation of YAML, secrets, TLS chains, and storage isolation | Rejects YAML aliases/tags/nulls/duplicates; `O_RDONLY\|O_NONBLOCK` + `fstat` (no TOCTOU); enforces `0600`/`0640` on secrets & TLS key; clears secret byte buffers; rejects CA-issued leaf missing intermediate |
 | `internal/device` | Closed immutable device registry & Yandex discovery preflight | Pure (no I/O); validates `config.ValidEntityID`; enforces 301-device and 5,000-byte response limits; computes per-device binding fingerprints excluding `name`/`room` |
 | `internal/device/climate` | Pure room climate sensor mapper & change tracker | Independent per-property priority fallback; exact pre/post-rounding bounds; allows `climate.*` `unknown` HVAC mode when measured attributes are numeric |
@@ -81,7 +81,17 @@ The browser receives an independent CSRF token and a host-only cookie. The trans
 
 The [OAuth service](adr/0005-oauth-token-families.md) serializes exchange, refresh, replay detection, grant expiry and bearer admission. The store verifies the live pair under its writer lock and exposes the current grant without copying the replay history or queued work. Rotation records the old refresh digest with its successor. A replacement or revocation cancels requests and clears the old generation’s work through the two-phase storage protocol.
 
-The public user routes require a valid access token and a request ID. The service removes the bearer header before passing a verified identity and cancellable context to the handler. Device responses and unlink remain pending. A valid bearer currently reaches the 404 fallback.
+The public user routes require a valid access token and a request ID. The service removes the bearer header before passing a verified identity and cancellable context to the handler. Device responses remain pending. Authenticated `POST /v1.0/user/unlink` checks the bearer and revokes in one transaction. Its success body contains only `request_id`. The private `POST /revoke` also cancels pairing when already unlinked. Both acknowledge only after the [two-phase commit](adr/0003-storage-revoking-marker-and-ha-transport.md) completes.
+
+### Revocation and final authorization
+
+At startup, the adapter binds the grant to the installation ID, normalized HA origin including effective port, skill ID and OAuth client ID. A change discards the old grant and work before either listener opens or the HA stream starts. Rotating secrets preserves the binding.
+
+`oauth.Service.Dispatch` checks the live pair, generation and binding under the same locks as grant changes. Writes and cached replies also require the original, unexpired access digest. Pass the current exposure and operation checks as the handoff function. Run this check after each wait and on every attempt. The function must only check in-memory state and record handoff. It cannot call the store or perform network I/O.
+
+For a thermostat POST the order is `execLock → OAuth service → store writer → stream.dispatch.RLock → ts.mu`. The first HTTP write after TLS checks the current plan and limits and marks handoff before releasing the dispatch and grant locks. No socket I/O holds those locks. A revoked request can finish a previous handoff but cannot initiate another.
+
+Callback workers use `WithCallback` to register a cancellable context and `Dispatch` on each attempt. A refresh preserves the callback generation. Only a verified HTTP 400 from the configured skill endpoint with a valid `UNKNOWN_USER` error can revoke that generation. Late responses leave replacement grants intact. The callback sender and action cache are still pending.
 
 ### Trust Boundaries and Credentials
 

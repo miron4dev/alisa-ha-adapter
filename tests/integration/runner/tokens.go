@@ -82,6 +82,9 @@ func tokenScenario(step string) error {
 	if step == "restart" {
 		return replayAfterRestart(client)
 	}
+	if step == "disconnect" || step == "revoked" {
+		return checkRevocation(client, step)
+	}
 	client.Jar, _ = cookiejar.New(nil)
 	pin, err := io.ReadAll(io.LimitReader(os.Stdin, 10))
 	if err != nil || len(pin) != 9 {
@@ -101,6 +104,16 @@ func tokenScenario(step string) error {
 	}
 	body := "grant_type=authorization_code&redirect_uri=" + url.QueryEscape(redirect) + "&code=" + code
 	proof := "&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	if step == "unlink" || step == "local" {
+		issued, failure := tokenPost(client, body+proof, "basic")
+		if failure != "" {
+			return errAssertion
+		}
+		if err := os.WriteFile("/tokens/access", []byte(issued.Access), 0600); err != nil {
+			return err
+		}
+		return os.WriteFile("/tokens/active", []byte(issued.Refresh), 0600)
+	}
 	invalid := body + proof
 	if step == "basic" {
 		invalid, body = body, body+proof
@@ -159,6 +172,54 @@ func replayAfterRestart(client *http.Client) error {
 		return errAssertion
 	}
 	if _, failure := tokenPost(client, prefix+a.tokens.Refresh, "form"); failure != "invalid_grant" {
+		return errAssertion
+	}
+	return nil
+}
+
+func checkRevocation(client *http.Client, step string) error {
+	access, err := os.ReadFile("/tokens/access")
+	if err != nil {
+		return err
+	}
+	request := func(path string, status int) error {
+		req, err := http.NewRequest("POST", "https://adapter:8443"+path, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+string(access))
+		req.Header.Set("X-Request-Id", "unlink-42")
+		res, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = res.Body.Close() }()
+		body, err := io.ReadAll(io.LimitReader(res.Body, 5001))
+		if err != nil || res.StatusCode != status {
+			return errAssertion
+		}
+		if status == 200 && (string(body) != `{"request_id":"unlink-42"}` || res.Header.Get("Cache-Control") != "no-store") {
+			return errAssertion
+		}
+		if status == 401 && res.Header.Get("WWW-Authenticate") != "Bearer" {
+			return errAssertion
+		}
+		return nil
+	}
+	if err := request("/revoke", 404); err != nil {
+		return err
+	}
+	if step == "disconnect" {
+		return request("/v1.0/user/unlink", 200)
+	}
+	if err := request("/v1.0/user/unlink", 401); err != nil {
+		return err
+	}
+	refresh, err := os.ReadFile("/tokens/active")
+	if err != nil {
+		return err
+	}
+	if _, failure := tokenPost(client, "grant_type=refresh_token&refresh_token="+string(refresh), "basic"); failure != "invalid_grant" {
 		return errAssertion
 	}
 	return nil

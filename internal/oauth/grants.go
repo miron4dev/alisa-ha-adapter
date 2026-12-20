@@ -27,6 +27,7 @@ type grantStore interface {
 // own short lock so stopping browser admission never waits for disk I/O.
 type Service struct {
 	pairing  *Pairing
+	skillID  string
 	secret   [32]byte
 	store    grantStore
 	mu       sync.Mutex
@@ -36,8 +37,8 @@ type Service struct {
 }
 
 // NewService uses the same installation binding and clock as browser consent.
-func NewService(p *Pairing, secret config.Secret, store grantStore) *Service {
-	return &Service{pairing: p, secret: sha256.Sum256([]byte(secret)), store: store,
+func NewService(p *Pairing, y config.Yandex, store grantStore) *Service {
+	return &Service{pairing: p, skillID: y.SkillID, secret: sha256.Sum256([]byte(y.OAuthClientSecret)), store: store,
 		requests: make(map[*Identity]context.CancelFunc), changed: make(chan struct{}, 1)}
 }
 
@@ -99,6 +100,18 @@ func (s *Service) invalidate(d *storage.GrantTransaction) {
 	s.pairing.clearLocked()
 	s.pairing.mu.Unlock()
 	d.Grant = nil
+}
+
+// RevokeLocal also discards pending pairing when there is no durable link.
+func (s *Service) RevokeLocal(ctx context.Context) error {
+	return s.transact(ctx, func(tx *storage.GrantTransaction, _ int64) error {
+		linked := tx.Grant != nil
+		s.invalidate(tx)
+		if !linked {
+			return errUnchanged
+		}
+		return nil
+	})
 }
 
 // Revoke ends only the expected generation. A late completion from an old
