@@ -54,7 +54,8 @@ All required checks run on pull requests and pushes to `main` ([CI](.github/work
 | [docs/runbook.md](docs/runbook.md) | Operators | Host directory permissions, provisioning, `/healthz` fault table, TLS rotation, backups, offline `recover` |
 | [docs/specification.md](docs/specification.md) | Engineers & reviewers | Authoritative v1 protocol, security, resource-limit, and persistence specification |
 | [docs/acceptance.md](docs/acceptance.md) | QA & engineers | 33 black-box acceptance scenarios (`B01`–`B33`), CI gates, and live household checklist |
-| [docs/adr/](docs/adr/) | Engineers | Architecture Decision Records ([0001](docs/adr/0001-terminate-tls-in-adapter.md), [0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [0004](docs/adr/0004-private-pairing.md), [0005](docs/adr/0005-oauth-token-families.md)) |
+| [docs/network.md](docs/network.md) | Operators & reviewers | Proposed DMZ, private HA Gateway, permitted traffic and staged rollout |
+| [docs/adr/](docs/adr/) | Engineers | Architecture Decision Records ([0001](docs/adr/0001-terminate-tls-in-adapter.md), [0002](docs/adr/0002-thermostat-write-confirmation-and-limits.md), [0003](docs/adr/0003-storage-revoking-marker-and-ha-transport.md), [0004](docs/adr/0004-private-pairing.md), [0005](docs/adr/0005-oauth-token-families.md), [0006](docs/adr/0006-isolate-the-adapter-and-ha-gateway.md)) |
 | [AGENTS.md](AGENTS.md) | Coding agents & engineers | Fast codebase map, non-negotiable invariants, commands, conventions, pre-PR checklist |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contributors | Local environment, testing pyramid, golden fixtures, PR standards |
 | [SECURITY.md](SECURITY.md) | Security & operators | Threat model, vulnerability reporting, credential incident response |

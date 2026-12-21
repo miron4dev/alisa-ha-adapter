@@ -22,6 +22,8 @@ V1 excludes separate account links, multiple homes per instance, thermostat powe
 
 ## 2. System boundary
 
+> The following boundary remains authoritative for v1. [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md) proposes a [segmented deployment](network.md) that would change HA credential ownership and final dispatch authorization. Gateway support remains outside this contract.
+
 ```mermaid
 flowchart TD
     User[Family speaker or app] --> Y[Yandex Smart Home]

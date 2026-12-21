@@ -1,5 +1,7 @@
 # Operator Runbook
 
+> These instructions configure the current direct HA client. For the proposed DMZ and private Gateway, review the [network rollout and rollback plan](network.md#rollout-and-recovery) and [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md). Do not place the current HA credential in the proposed DMZ or publish this image as a Gateway client.
+
 This runbook covers host setup, initialization, live checks, daily health monitoring, TLS rotation, upgrades, backups, and offline recovery for `alisa-ha-adapter`.
 
 ---
