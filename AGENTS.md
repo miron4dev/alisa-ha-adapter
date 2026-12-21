@@ -23,8 +23,9 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 | `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes and OAuth request limits) |
 | `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), authenticated discovery (`GET /v1.0/user/devices`) and ordered state queries (`POST /v1.0/user/devices/query`), graceful drain | Implemented |
 | `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection, authenticated unlink, descriptor baseline commits and final dispatch authorization | Implemented |
-| Actions / callbacks | `POST /v1.0/user/devices/action`, Yandex Dialogs state & discovery callbacks | **Pending (next milestone)** |
-| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (13 focused scenarios; 33 release families B01–B33 gated for v1) |
+| Actions | `POST /v1.0/user/devices/action`, durable deduplication and bounded thermostat confirmation | Implemented |
+| Callbacks | Yandex Dialogs state & discovery callbacks | **Pending (next milestone)** |
+| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (14 focused scenarios; 33 release families B01–B33 gated for v1) |
 
 ## 3. Non-Negotiable Invariants
 
@@ -49,7 +50,7 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 | `make fuzz FUZZTIME=5s` | Run all 5 fuzz targets (`config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
 | `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
 | `make image-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
-| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery` | Run all 13 currently implemented isolated Docker Compose black-box scenarios |
+| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions` | Run all 14 currently implemented isolated Docker Compose black-box scenarios |
 | `make integration-selftest` | Self-test integration harness negative controls, redaction, and cleanup (requires `ADAPTER_IMAGE_ID`) |
 | `go test ./internal/device -run TestGoldenDiscovery -update` | Regenerate discovery golden fixtures after intentional schema changes |
 | `make clean` | Remove build artifacts (`bin/`, `coverage.out`, legacy binary) |
@@ -96,6 +97,6 @@ Reproduce each finding before accepting it. Add regressions for confirmed defect
 
 - [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
 - [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.
-- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery`, and `make integration-selftest` pass.
+- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions`, and `make integration-selftest` pass.
 - [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
 - [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.

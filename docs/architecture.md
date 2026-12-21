@@ -105,9 +105,9 @@ Each device ID must occur once per action batch. A device can carry several dist
 
 Each record binds the request ID digest to the exact body digest and the combined fingerprints of the requested device IDs, including absent devices. Only hashed IDs and outcome codes are stored. Changed content or mapping returns 400. Each pending slot reserves the longest possible code, `DEVICE_UNREACHABLE`. The complete record omits the pending flag and fits in the same space. The serialized array is limited to 8 MiB and 1,024 entries. Full capacity returns 503 for new work. Expiration is measured from reservation, with expired slots reclaimed at admission and startup.
 
-Commands for distinct thermostats run concurrently. A room acquires its execution lock before it competes for one of eight HA slots. All results commit together. Static errors are reconstructed from the matching request, with at most one writable temperature capability per device. A pending batch without an owner returns an uncertain error for each write, even if some siblings succeeded. A fresh subscription supplies the new target snapshot after restart. A source change or removal replaces the entire affected record with its request digest, expiry and discard marker before serving, so a revert cannot revive a cached reply.
+Commands for distinct thermostats run concurrently. A room acquires its execution lock before it competes for one of eight HA slots. All results commit together. Unknown devices get a device-level result. Unsupported capabilities and invalid values get capability-level errors before any HA work. Replay reconstructs those errors from the matching request even when a pending batch survived restart. Each device has at most one writable temperature capability. A pending batch without an owner returns an uncertain error for each write, even if some siblings succeeded. A fresh subscription supplies the new target snapshot after restart. A source change or removal replaces the entire affected record with its request digest, expiry and discard marker before serving, so a revert cannot revive a cached reply.
 
-The adapter gives local approval and result commits a shared 500 ms window after HA work finishes. A client disconnect cannot discard a confirmed outcome. The result commit still requires the original bearer under the store writer lock. Revocation cancels access to the ledger. HA and response handoffs retain the original request cancellation.
+The public two-second deadline starts before body upload. Reservation, queueing and all HA calls share at most 1.5 seconds and stop 500 ms before that deadline. Local approval and result commits share up to 500 ms within the original deadline, leaving the remaining time for authorization and response encoding. A client disconnect cannot discard a confirmed outcome. The result commit still requires the original bearer under the store writer lock. Revocation cancels access to the ledger. HA and response handoffs retain the original request cancellation.
 
 Installation limits survive revocation. When a commit changes approvals, a failed write or flush of the staged state file leaves that file in place. Startup then requires offline recovery to prevent reuse of a wider range. A failed reservation or result commit with unchanged approvals keeps the ordinary paired-store recovery rules.
 
@@ -197,7 +197,7 @@ sequenceDiagram
     participant WS as HA WebSocket
 
     Y->>A: POST /v1.0/user/devices/action (within 2s / 1.5s HA budget)
-    Note over A: 1. Validate device, capability, value (no HA call on error)
+    Note over A: 1. Validate the batch, project reply size and reserve before HA work
     Note over A: 2. Acquire per-thermostat lock (DEVICE_BUSY on timeout)
 
     opt targetAmbiguous OR eligibilityRevoked

@@ -52,6 +52,7 @@ type command struct {
 }
 
 const uncertain storage.Outcome = "DEVICE_UNREACHABLE"
+const actionSaveWindow = 500 * time.Millisecond
 
 // The envelope excludes repeated targets. Only one capability per device
 // can depend on HA. Static errors are reconstructed from the verified batch.
@@ -77,10 +78,17 @@ func (a *adapter) prepareActions(reqID string, devices []yandex.ActionDevice) (a
 					*result = actionResult{"ERROR", "INVALID_ACTION"}
 					continue
 				}
-				*result = actionResult{"ERROR", string(uncertain)}
-				commands = append(commands, command{deviceID: item.ID, key: key, reply: result, req: thermostat.Request{
+				req := thermostat.Request{
 					Capability: c.Type, Instance: c.State.Instance, Value: c.State.Value, Relative: c.State.Relative,
-				}})
+				}
+				// Value errors are deterministic even if a sibling's POST
+				// was interrupted and the reservation is still pending.
+				if err := thermostat.ValidateRequest(req); err != nil {
+					*result = actionResult{"ERROR", thermostat.Code(err)}
+					continue
+				}
+				*result = actionResult{"ERROR", string(uncertain)}
+				commands = append(commands, command{deviceID: item.ID, key: key, reply: result, req: req})
 			}
 		}
 		reply.Payload.Devices = append(reply.Payload.Devices, out)
@@ -130,6 +138,13 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []command, record *storage.Request) error {
 	budget, cancel := homeassistant.WithBudget(ctx)
 	defer cancel()
+	// Upload, authentication and preflight consume the public deadline.
+	// Leave room for both local commits and the final bearer check.
+	if deadline, ok := ctx.Deadline(); ok {
+		var stop context.CancelFunc
+		budget, stop = context.WithDeadline(budget, deadline.Add(-actionSaveWindow))
+		defer stop()
+	}
 	release, err := a.acquireAction(budget, actionKey{id.Generation, record.ID})
 	if err != nil {
 		return context.Cause(budget)
@@ -174,7 +189,11 @@ func (a *adapter) completeReserved(ctx, budget context.Context, id oauth.Identit
 	// when the user disconnects or revokes the grant during readback.
 	// Share a bounded local save window with the result commit. HA
 	// operations and the response always use the original request.
-	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+	saveUntil := time.Now().Add(actionSaveWindow)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(saveUntil) {
+		saveUntil = deadline
+	}
+	saveCtx, stopSave := context.WithDeadline(context.WithoutCancel(ctx), saveUntil)
 	defer stopSave()
 	if err := a.persistLimits(saveCtx); err != nil {
 		return err

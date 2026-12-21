@@ -1,11 +1,13 @@
 package app
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
+	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
 
@@ -302,4 +305,54 @@ func TestInterruptBeforeDispatch(t *testing.T) {
 	if h.restCalls.Load() != before {
 		t.Fatal("unexpected HA request")
 	}
+}
+
+// A slow upload or authentication wait has already consumed part of the
+// public deadline. A stalled HA call must still leave time for a scoped reply.
+func TestActionRemainingDeadline(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	sent, _ := holdAction(t, h)
+	// Wait for the public middleware to start reading before withholding
+	// the upload. HA then stalls until the shared action deadline.
+	transport := h.pubClient.Transport.(*http.Transport)
+	transport.ExpectContinueTimeout = 2 * time.Second
+	started := make(chan time.Time, 1)
+	trace := &httptrace.ClientTrace{Got100Continue: func() {
+		started <- time.Now()
+		<-time.After(750 * time.Millisecond)
+	}}
+	req := h.request("POST", actionPath, delta, "slow", token)
+	req.Header.Set("Expect", "100-continue")
+	resp, err := h.pubClient.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || len(started) != 1 || time.Since(<-started) > 2*time.Second || resp.StatusCode != 200 || !strings.Contains(string(data), "DEVICE_UNREACHABLE") || len(sent) != 1 {
+		t.Fatalf("status %d result %s posts %d err %v", resp.StatusCode, data, len(sent), err)
+	}
+	if status, _, body := h.do("POST", actionPath, delta, "slow", token); status != 200 || string(body) != string(data) || len(sent) != 1 {
+		t.Fatal("uncertain write was not replayed safely")
+	}
+}
+
+func TestPendingInvalidValue(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	body := strings.Replace(delta, `"value":2`, `"value":null`, 1)
+	h.a.grants.User(func(_ http.ResponseWriter, r *http.Request, id oauth.Identity) {
+		_, _, record := h.a.prepareActions("invalid", yandex.DecodeActions([]byte(body)))
+		record.Payload = sha256.Sum256([]byte(body))
+		if err := h.a.reserveAction(r.Context(), id, &record); err != nil {
+			t.Fatal(err)
+		}
+	})(httptest.NewRecorder(), h.request("POST", actionPath, body, "invalid", token))
+	h.stop()
+	retryAfterRestart(t, h, token, "invalid", body, 200, "INVALID_VALUE")
 }
