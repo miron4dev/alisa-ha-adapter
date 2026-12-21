@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
@@ -56,8 +57,6 @@ func (a heating) readings() error {
 	temp := func(value any) simulator.Frame { return attribute(living, "current_temperature", value) }
 	hum := func(state string) simulator.Frame { return sensorState(humidity, state) }
 	carbon := func(state string) simulator.Frame { return sensorState(co2, state) }
-	// A later observable target change fences updates whose rounded reading
-	// stays identical. A query against the previous snapshot cannot pass.
 	type step struct {
 		frame simulator.Frame
 		want  roomValues
@@ -90,17 +89,27 @@ func (a heating) readings() error {
 		{carbon("unavailable"), roomValues{}}, {carbon("735"), roomValues{"", "", "735"}},
 		{temp(20.4), roomValues{"20.4", "", "735"}}, {hum("45"), primary},
 	}
+	// Keep the target fixed through both primary failures and recoveries.
+	// Only change it when the readings alone cannot prove the patch arrived.
+	previous, target := primary, 21
 	for i, s := range steps {
 		if err := pushFrame(s.frame); err != nil {
 			return err
 		}
-		target := 22 - i%2
-		if err := pushFrame(attribute(living, "temperature", target)); err != nil {
-			return err
+		if previous == s.want {
+			if target == 21 {
+				target = 22
+			} else {
+				target = 21
+			}
+			if err := pushFrame(attribute(living, "temperature", target)); err != nil {
+				return err
+			}
 		}
-		if err := a.room([]string{"22", "21"}[i%2], s.want); err != nil {
+		if err := a.room(strconv.Itoa(target), s.want); err != nil {
 			return readingFailure(i + 1)
 		}
+		previous = s.want
 	}
 	// Drop an incomplete event. The old generation must disappear before the
 	// second subscription and must not contribute any readings to its snapshot.
@@ -110,14 +119,22 @@ func (a heating) readings() error {
 	if err := a.room("", roomValues{}); err != nil {
 		return readingFailure(41)
 	}
-	if err := a.room("20", roomValues{"19.0", "50", "550"}); err != nil {
+	if err := a.room("20", roomValues{"19.0", "50", ""}); err != nil {
 		return readingFailure(42)
 	}
 	if err := pushFrame(temp(nil)); err != nil {
 		return err
 	}
-	if err := a.room("20", roomValues{"20.0", "50", "550"}); err != nil {
+	if err := a.room("20", roomValues{"20.0", "50", ""}); err != nil {
 		return readingFailure(43)
+	}
+	if err := pushFrame(simulator.CompactAddFrame(map[string]map[string]any{
+		co2: {"s": "735", "a": map[string]any{"unit_of_measurement": "ppm"}},
+	})); err != nil {
+		return err
+	}
+	if err := a.room("20", roomValues{"20.0", "50", "735"}); err != nil {
+		return readingFailure(44)
 	}
 	return a.verifyReads("/api/config", "/api/config")
 }

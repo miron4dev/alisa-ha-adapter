@@ -31,6 +31,10 @@ func (a heating) emptyReply(r routeCase, status int, headers http.Header) error 
 	for k, v := range headers {
 		req.Header[http.CanonicalHeaderKey(k)] = v
 	}
+	return a.expectEmpty(req, status)
+}
+
+func (a heating) expectEmpty(req *http.Request, status int) error {
 	res, err := a.client.Do(req)
 	if err != nil {
 		return err
@@ -92,9 +96,9 @@ func (a heating) requests() error {
 			}
 		}
 		for _, h := range []http.Header{
-			{"Authorization": {auth, auth}}, {"Authorization": {auth + "," + auth}},
+			{"Authorization": {auth, auth}}, {"Authorization": {auth + "," + auth}}, {"Authorization": {auth + " " + auth}},
 			{"X-Request-Id": nil}, {"X-Request-Id": {""}}, {"X-Request-Id": {"a", "b"}},
-			{"X-Request-Id": {"a,b"}}, {"X-Request-Id": {strings.Repeat("x", 129)}},
+			{"X-Request-Id": {"a,b"}}, {"X-Request-Id": {"bad\tid"}}, {"X-Request-Id": {strings.Repeat("x", 129)}},
 		} {
 			if err := a.emptyReply(r, 400, h); err != nil {
 				return err
@@ -111,13 +115,19 @@ func (a heating) requests() error {
 			}
 		}
 	}
+	for _, suffix := range []string{"?", "?foo=bar"} {
+		if err := a.emptyReply(routeCase{"POST", "/v1.0/user/unlink" + suffix, ""}, 400, nil); err != nil {
+			return err
+		}
+	}
 	if err := a.verifyJournal(); err != nil {
 		return errJournal
 	}
 	// Reuse the rejected request ID with a real write at exactly 64 KiB.
 	r := userRoutes()[1]
-	status, _, data, err := yandexReq(a.client, r.method, r.path, padded(r.body), "limit", a.Access)
-	if err != nil || status != 200 || string(data) != `{"request_id":"limit",`+batch(item(heatID, `"value":21`))[1:] {
+	limitID := strings.Repeat("x", 128)
+	status, _, data, err := yandexReq(a.client, r.method, r.path, padded(r.body), limitID, a.Access)
+	if err != nil || status != 200 || string(data) != `{"request_id":"`+limitID+`",`+batch(item(heatID, `"value":21`))[1:] {
 		return errAssertion
 	}
 	if err := a.accepted(living, "23", 0); err != nil {
@@ -133,28 +143,45 @@ func padded(body string) string { return body + strings.Repeat(" ", (64<<10)-len
 
 func (a heating) badEnvelopes(r routeCase) error {
 	for _, h := range []http.Header{
-		{"Content-Type": nil}, {"Content-Type": {"text/plain"}}, {"Content-Type": {"application/json; charset=utf-16"}},
+		{"Content-Type": nil}, {"Content-Type": {"text/plain"}}, {"Content-Type": {"application/json; charset=utf-16"}}, {"Content-Type": {"application/json; foo=bar"}},
 		{"Content-Type": {"application/json", "application/json"}}, {"Content-Encoding": {"gzip"}},
 	} {
 		if err := a.emptyReply(r, 400, h); err != nil {
 			return err
 		}
 	}
+	// Unknown length exercises the streaming limit after the early
+	// Content-Length check. Keep the payload valid up to the extra byte.
+	req, err := http.NewRequest(r.method, "https://adapter:8443"+r.path, strings.NewReader(padded(r.body)+" "))
+	if err != nil {
+		return err
+	}
+	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer "+a.Access)
+	req.Header.Set("X-Request-Id", "rejected")
+	req.Header.Set("Content-Type", "application/json")
+	if err := a.expectEmpty(req, 400); err != nil {
+		return err
+	}
 	change := func(old, newValue string) string { return strings.Replace(r.body, old, newValue, 1) }
-	invalid := []string{"", "{", "null", "[]", "{}", r.body + "{}", padded(r.body) + " ", `{"devices":[]}`,
+	invalid := []string{"", "{", "null", "[]", "{}", r.body + "{}", r.body + "x", change(`"id"`, `"custom_data":{"a":1,"a":2},"id"`), padded(r.body) + " ", `{"devices":[]}`,
 		change(`"id"`, `"id":"x","\u0069d"`), change(`"id"`, `"ID"`), change(`"id"`, `"extra":1,"id"`),
 		change(`"living-heat"`, `" "`), change(`"living-heat"`, "123"), change("living-heat", "\xff"),
-		change(`"devices":[`, `"devices":[null,`), change(`"devices"`, `"devices":[],"devices"`)}
+		change(`"devices":[`, `"devices":[null,`), change(`"devices"`, `"Devices"`), change(`"devices"`, `"devices":[],"devices"`)}
 	if r.path == actionPath {
 		good := item(heatID, increase)
-		invalid = append(invalid, userRoutes()[1].body, batch(), batch(good, good),
-			batch(good, `{"id":"bad","capabilities":[]}`), change(`"type"`, `"missing"`),
+		invalid = append(invalid, userRoutes()[1].body, batch(), batch(good, good), batch(good, strings.Replace(good, "temperature", "humidity", 1)),
+			batch(good, `{"id":"bad","capabilities":[]}`), batch(good, `{"id":"bad"}`),
+			batch(good, `{"id":"bad","capabilities":[null]}`),
+			`{"payload":null}`, `{"payload":{"devices":null}}`, `{"payload":{"devices":{}}}`,
+			change(`"type"`, `"missing"`), change(`"type":"devices.capabilities.range"`, `"type":""`),
+			change(`"instance":"temperature",`, ""), change(`"state"`, `"State"`),
 			change(`"temperature"`, `""`), change(`"state"`, `"state":null,"state"`),
 			change(`"value":2`, `"value":2,"value":3`), change(`,"value":2`, ""),
 			change(`"state":{`, `"state":{"extra":0,`), change("]}",
 				","+capability(increase)+"]}"))
 	} else {
-		invalid = append(invalid, userRoutes()[2].body, `{"devices":[{"id":"living-heat"},{}]}`)
+		invalid = append(invalid, `{"devices":null}`, `{"devices":{}}`, userRoutes()[2].body, `{"devices":[{"id":"living-heat"},{}]}`)
 	}
 	for _, body := range invalid {
 		if body == r.body {

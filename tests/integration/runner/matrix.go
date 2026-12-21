@@ -41,7 +41,17 @@ func (m mock) matrix(step string) error {
 		}
 		sessions := []simulator.Session{{Frames: []simulator.Frame{frame}}}
 		if name == "readings" {
-			sessions = append(sessions, simulator.Session{Frames: []simulator.Frame{snapshot("household")}})
+			// Omit the old CO2 entity altogether. Merging snapshots would
+			// incorrectly preserve its previous reading after reconnect.
+			next := map[string]map[string]any{}
+			for _, id := range filters["household"] {
+				if id == co2 {
+					continue
+				}
+				state, attrs := entity(id)
+				next[id] = map[string]any{"s": state, "a": attrs}
+			}
+			sessions = append(sessions, simulator.Session{Frames: []simulator.Frame{simulator.CompactAddFrame(next)}})
 		}
 		return program(sessions...)
 	}
