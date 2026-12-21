@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
@@ -150,4 +151,67 @@ func TestActionWorkerPanic(t *testing.T) {
 			t.Fatalf("unexpected worker log %q", logs.String())
 		}
 	})
+}
+
+func TestMixedActionInterruptedHandoff(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, oauth.ErrDenied, storage.ErrInvalid} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				withActionIdentity(t, func(a *adapter, ctx context.Context, id oauth.Identity) {
+					record := newReservation(a)
+					first, second := deviceKey("living-heat"), deviceKey("other-heat")
+					record.Results[second] = uncertain
+					record.Mapping = a.actionMapping(record.Results)
+					release, err := a.acquireAction(ctx, actionKey{id.Generation, record.ID})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := a.reserveAction(ctx, id, &record); err != nil {
+						t.Fatal(err)
+					}
+					owner, cancel := context.WithCancelCause(ctx)
+					budget, stop := homeassistant.WithBudget(owner)
+					defer stop()
+					cancel(cause)
+					// One room has confirmed its POST. The other room reaches Dispatch
+					// as cancellation wins the race for the next handoff.
+					err = a.grants.Dispatch(budget, id, func() error { t.Fatal("canceled dispatch"); return nil })
+					if !errors.Is(err, oauth.ErrDenied) {
+						t.Fatal(err)
+					}
+					commands := []command{
+						{key: first, result: homeassistant.ActionResult{Outcome: homeassistant.OutcomeDone}},
+						{key: second, result: homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Err: err}},
+					}
+					// Let a second delivery block on the owner before completion.
+					retry := newReservation(a)
+					retry.Results[second] = uncertain
+					retry.Mapping = record.Mapping
+					waited := make(chan error, 1)
+					go func() { waited <- a.runAction(ctx, id, nil, &retry) }()
+					synctest.Wait()
+					if len(waited) != 0 {
+						t.Error("duplicate did not wait for owner")
+					}
+					finishErr := a.completeReserved(owner, budget, id, commands, &record)
+					release()
+					if err := <-waited; err != nil {
+						t.Fatal(err)
+					}
+					v, err := a.store.Read(ctx)
+					if err != nil || len(v.Data.Requests) != 1 {
+						t.Fatal("missing reservation", err)
+					}
+					got := v.Data.Requests[0]
+					if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+						if finishErr != nil || got.Pending || got.Results[first] != "DONE" || got.Results[second] != uncertain || retry.Results[first] != "DONE" || retry.Results[second] != uncertain {
+							t.Fatal("lost mixed outcome", finishErr, got.Results)
+						}
+					} else if !errors.Is(finishErr, cause) || !got.Pending {
+						t.Fatal("terminal cancellation lost", finishErr)
+					}
+				})
+			})
+		})
+	}
 }

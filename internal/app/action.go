@@ -166,6 +166,10 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 		})
 	}
 	group.Wait()
+	return a.completeReserved(ctx, budget, id, commands, record)
+}
+
+func (a *adapter) completeReserved(ctx, budget context.Context, id oauth.Identity, commands []command, record *storage.Request) error {
 	// An accepted POST can narrow the installation's safety limits even
 	// when the user disconnects or revokes the grant during readback.
 	// Share a bounded local save window with the result commit. HA
@@ -175,11 +179,17 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 	if err := a.persistLimits(saveCtx); err != nil {
 		return err
 	}
+	// Dispatch also denies a canceled handoff. Preserve confirmed siblings
+	// when only the client or deadline interrupted another room. An actual
+	// revocation or terminal store failure must still stop the entire batch.
+	cause := context.Cause(budget)
+	if errors.Is(cause, storage.ErrInvalid) {
+		return storage.ErrInvalid
+	}
+	interrupted := errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded)
 	for _, cmd := range commands {
 		result := cmd.result
-		if errors.Is(result.Err, oauth.ErrDenied) && errors.Is(context.Cause(budget), context.DeadlineExceeded) {
-			// The HA deadline can elapse while Dispatch waits on the writer.
-			// Completion and reply each recheck the original bearer.
+		if errors.Is(result.Err, oauth.ErrDenied) && interrupted {
 			record.Results[cmd.key] = uncertain
 			continue
 		}
