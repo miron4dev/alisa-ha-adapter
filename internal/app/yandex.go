@@ -66,12 +66,11 @@ func (a *adapter) writeAuthorizedJSON(ctx context.Context, w http.ResponseWriter
 }
 
 func writeAuthError(ctx context.Context, w http.ResponseWriter, err error) {
-	if errors.Is(err, oauth.ErrDenied) {
-		cause := context.Cause(ctx)
-		if errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, context.Canceled) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
+	// A store wait may return ctx.Err() while OAuth supplies the reason
+	// through context.Cause. Only a genuine denial warrants a challenge.
+	cause := context.Cause(ctx)
+	denied := errors.Is(err, oauth.ErrDenied) || (errors.Is(err, context.Canceled) && errors.Is(cause, oauth.ErrDenied))
+	if denied && (cause == nil || errors.Is(cause, oauth.ErrDenied)) {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		w.WriteHeader(http.StatusUnauthorized)
 		return

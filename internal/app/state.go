@@ -28,6 +28,7 @@ type adapter struct {
 	log      *slog.Logger
 	status   atomic.Pointer[observation]
 
+	actions sync.Map // actionKey -> completion channel
 	savedMu sync.Mutex
 	saved   map[string]thermostat.Approval
 
@@ -55,6 +56,11 @@ func (a *adapter) restore(ctx context.Context, c *config.Config) error {
 				return err
 			}
 		} else if _, err := a.store.PendingNotifications(ctx, a.identity, g.Generation, a.reg); err != nil {
+			return err
+		}
+	}
+	if len(v.Data.Requests) > 0 {
+		if err := a.restoreActions(ctx); err != nil {
 			return err
 		}
 	}

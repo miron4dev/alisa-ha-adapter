@@ -108,6 +108,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	mux.HandleFunc("/oauth/token", grants.Token)
 	mux.HandleFunc("POST /v1.0/user/unlink", grants.Unlink)
 	mux.HandleFunc("GET /v1.0/user/devices", grants.User(a.discovery))
+	mux.HandleFunc("POST /v1.0/user/devices/action", grants.User(a.action))
 	mux.HandleFunc("POST /v1.0/user/devices/query", grants.User(a.query))
 	mux.HandleFunc("/v1.0/user/", grants.User(func(w http.ResponseWriter, r *http.Request, _ oauth.Identity) {
 		http.NotFound(w, r)

@@ -70,7 +70,8 @@ type device struct {
 	Custom jsontext.Value `json:"custom_data"`
 }
 
-type actionDevice struct {
+// ActionDevice retains lossless values from a validated action envelope.
+type ActionDevice struct {
 	device
 	Capabilities []struct {
 		Type  string `json:"type"`
@@ -101,27 +102,35 @@ func validEnvelope(data []byte, action bool) bool {
 		}
 		return true
 	}
+	return DecodeActions(data) != nil
+}
+
+// DecodeActions returns nil for structurally ambiguous or invalid batches.
+func DecodeActions(data []byte) []ActionDevice {
+	strict := json.RejectUnknownMembers(true)
 	var a struct {
 		Payload struct {
-			Devices []actionDevice `json:"devices"`
+			Devices []ActionDevice `json:"devices"`
 		} `json:"payload"`
 	}
 	if json.Unmarshal(data, &a, strict) != nil || len(a.Payload.Devices) == 0 {
-		return false
+		return nil
 	}
-	type target struct{ id, kind, instance string }
-	seen := make(map[target]bool)
+	type target struct{ kind, instance string }
+	seenDevices := make(map[string]bool, len(a.Payload.Devices))
 	for _, d := range a.Payload.Devices {
-		if strings.TrimSpace(d.ID) == "" || len(d.Capabilities) == 0 {
-			return false
+		if strings.TrimSpace(d.ID) == "" || seenDevices[d.ID] || len(d.Capabilities) == 0 {
+			return nil
 		}
+		seenDevices[d.ID] = true
+		seen := make(map[target]bool, len(d.Capabilities))
 		for _, c := range d.Capabilities {
-			key := target{d.ID, c.Type, c.State.Instance}
+			key := target{c.Type, c.State.Instance}
 			if strings.TrimSpace(c.Type) == "" || strings.TrimSpace(c.State.Instance) == "" || len(c.State.Value) == 0 || seen[key] {
-				return false
+				return nil
 			}
 			seen[key] = true
 		}
 	}
-	return true
+	return a.Payload.Devices
 }

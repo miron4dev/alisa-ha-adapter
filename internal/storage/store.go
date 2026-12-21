@@ -389,7 +389,10 @@ func (s *Store) commit(ctx context.Context, v Snapshot, initial, revokeFirst boo
 			return s.fail(errCommit)
 		}
 	}
-	if err = s.replace(s.state, data, initial, false); err != nil {
+	// A failed approval change must not leave the previous, possibly
+	// wider range looking clean. Preserve its staging file for recovery.
+	approvalsChanged := !maps.Equal(s.cached.Data.Approvals, v.Data.Approvals)
+	if err = s.replace(s.state, data, initial, approvalsChanged); err != nil {
 		return s.fail(err)
 	}
 	if err = s.replace(s.installation, raw, initial, false); err != nil {

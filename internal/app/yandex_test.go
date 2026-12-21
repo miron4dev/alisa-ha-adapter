@@ -40,6 +40,7 @@ type yandexHarness struct {
 	ha        *simulator.Server
 	haServer  *httptest.Server
 	restCalls atomic.Int32
+	service   atomic.Pointer[http.HandlerFunc]
 	unit      atomic.Value
 	pubClient *http.Client
 	pubAddr   string
@@ -165,6 +166,10 @@ func newYandexHarness(t *testing.T, devices []config.Device, stateDir, instDir s
 	h.unit.Store(haUnit)
 	h.ha = simulator.New("ha-secret", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.restCalls.Add(1)
+		if handler := h.service.Load(); handler != nil && r.URL.Path != "/api/config" {
+			(*handler)(w, r)
+			return
+		}
 		if r.URL.Path == "/api/config" {
 			fmt.Fprintf(w, `{"unit_system":{"temperature":%q}}`, h.unit.Load().(string))
 			return

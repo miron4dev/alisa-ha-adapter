@@ -167,3 +167,16 @@ func TestCanceledConfirmationRetainsLimits(t *testing.T) {
 		})
 	}
 }
+
+// A canceled transport may end a partial HTTP body with EOF. The decoder
+// cannot establish a malformed HA response from that prefix.
+func TestCanceledPartialServiceBody(t *testing.T) {
+	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })
+	plan, basis := planned(t, c)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.actionTransport = readbackTransport{body: "[", onEOF: cancel}.transport
+	if _, err := c.setTemperature(ctx, "heater", plan, basis, allowWrite, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation on incomplete service body: %v", err)
+	}
+}

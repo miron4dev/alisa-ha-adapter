@@ -58,6 +58,7 @@ type Client struct {
 	http            *http.Client // Fresh TLS connection per REST call (no idle leak or silent GET retry).
 	registry        *device.Registry
 	stream          *stream
+	actionSlots     chan struct{}
 	actionTransport func(*actionGuard, *http.Request) http.RoundTripper
 
 	// Both transports share one immutable credential. Closing done marks a
@@ -130,7 +131,8 @@ func New(ha config.HomeAssistant, registry *device.Registry) (*Client, error) {
 		}
 	}
 	return &Client{
-		origin: origin, token: ha.Token, http: client, registry: registry,
+		actionSlots: make(chan struct{}, 8),
+		origin:      origin, token: ha.Token, http: client, registry: registry,
 		actionTransport: func(g *actionGuard, r *http.Request) http.RoundTripper { return g.transport(transport, r) },
 		stream:          &stream{thermostats: thermostats}, rejected: &credentialState{done: make(chan struct{})},
 	}, nil
@@ -239,7 +241,13 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body io.R
 		return ErrTransport
 	case len(data) > maxResponse:
 		return ErrTooLarge
-	case json.Unmarshal(data, dst) != nil:
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		// A canceled response can end in EOF with only a JSON prefix.
+		// Always decode first so complete evidence can still narrow limits.
+		if errors.Is(err, io.ErrUnexpectedEOF) && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return ErrResponse
 	}
 	return nil

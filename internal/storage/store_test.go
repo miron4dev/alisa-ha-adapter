@@ -430,3 +430,79 @@ func TestDataValidationInvariants(t *testing.T) {
 		})
 	}
 }
+
+// Reservation and completion use ordinary paired commits. A failed approval
+// update must also prevent reuse of the old, wider range. Between renames the
+// pair is invalid. If the last directory flush fails a complete new pair can
+// survive unacknowledged.
+func TestActionCommitFailure(t *testing.T) {
+	for _, stage := range []string{"reserve", "finish", "narrow_limits"} {
+		for at := 1; at <= 4; at++ {
+			t.Run(fmt.Sprintf("%s/flush%d", stage, at), func(t *testing.T) {
+				c := dirs(t)
+				must(t, Init(c))
+				s := openStore(t, c)
+				pending := Request{ID: Digest{6}, Payload: Digest{7}, Mapping: Digest{8}, Expires: 600, Pending: true, Results: map[string]Outcome{"room": "DEVICE_UNREACHABLE"}}
+				must(t, s.Update(t.Context(), func(d *Data) error {
+					d.Grant = linked().Grant
+					if stage != "reserve" {
+						d.Requests = []Request{pending}
+					}
+					if stage == "narrow_limits" {
+						d.Approvals = map[string]thermostat.Approval{"room": {Limits: device.Limits{Min: "16", Max: "24"}, Range: device.Range{Min: "16", Max: "24", Precision: "0.5"}}}
+					}
+					return nil
+				}))
+				old := read(t, s)
+				flush := 0
+				s.syncFile = func(f *os.File) error {
+					flush++
+					if flush >= at {
+						return errors.New("persistent flush failure")
+					}
+					return f.Sync()
+				}
+				next := cloneSnapshot(old)
+				next.Revision++
+				switch stage {
+				case "narrow_limits":
+					approval := next.Data.Approvals["room"]
+					approval.Range.Max = "22"
+					next.Data.Approvals["room"] = approval
+				case "reserve":
+					next.Data.Requests = []Request{pending}
+				case "finish":
+					next.Data.Requests[0].Pending = false
+					next.Data.Requests[0].Results["room"] = "DONE"
+				}
+				err := s.Update(t.Context(), func(d *Data) error { *d = next.Data; return nil })
+				if err == nil || !reflect.DeepEqual(old, s.cached) {
+					t.Fatal("failed commit acknowledged or published")
+				}
+				select {
+				case <-s.Failed():
+				default:
+					t.Fatal("admission remained open")
+				}
+				s.Close()
+				for range 2 {
+					if at == 2 || at == 3 || (stage == "narrow_limits" && at == 1) {
+						if _, err := Open(c); !errors.Is(err, ErrInvalid) {
+							t.Fatal("accepted torn pair", err)
+						}
+						continue
+					}
+					restarted := openStore(t, c)
+					want := old
+					if at == 4 {
+						want = next
+					}
+					if !reflect.DeepEqual(want, read(t, restarted)) {
+						t.Fatal("unexpected action state")
+					}
+					restarted.Close()
+				}
+			})
+		}
+	}
+}

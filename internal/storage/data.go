@@ -116,12 +116,14 @@ func (g *Grant) reusesCredential(old *Grant) bool {
 
 // Request records idempotent public action state for one Yandex request ID.
 type Request struct {
-	ID      Digest             `json:"id"`
-	Payload Digest             `json:"payload"`
-	Mapping Digest             `json:"mapping"`
-	Expires int64              `json:"expires"`
-	Pending bool               `json:"pending"`
-	Results map[string]Outcome `json:"results,omitempty"`
+	ID           Digest             `json:"id"`
+	Payload      Digest             `json:"payload,omitzero"`
+	Mapping      Digest             `json:"mapping,omitzero"`
+	Expires      int64              `json:"expires"`
+	ExpiresNanos int                `json:"expires_nanos,omitzero"`
+	Pending      bool               `json:"pending,omitzero"`
+	Discarded    bool               `json:"discarded,omitzero"`
+	Results      map[string]Outcome `json:"results,omitempty"`
 }
 
 // Outcome is a persisted Yandex per-device result code.
@@ -246,10 +248,19 @@ func validRequests(requests []Request) bool {
 	zero := Digest{}
 	seen := make(map[Digest]bool, len(requests))
 	for _, r := range requests {
-		if r.ID == zero || seen[r.ID] || r.Payload == zero || r.Mapping == zero || r.Expires <= 0 || len(r.Results) > device.MaxDevices {
+		if r.ID == zero || seen[r.ID] || r.Expires <= 0 || r.ExpiresNanos < 0 || r.ExpiresNanos >= 1e9 || len(r.Results) > device.MaxDevices {
 			return false
 		}
 		seen[r.ID] = true
+		if r.Discarded {
+			if r.Pending || r.Payload != zero || r.Mapping != zero || len(r.Results) != 0 {
+				return false
+			}
+			continue
+		}
+		if r.Payload == zero || r.Mapping == zero {
+			return false
+		}
 		for id, outcome := range r.Results {
 			if !validID(id) {
 				return false

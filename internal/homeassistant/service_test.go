@@ -5,18 +5,21 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
@@ -447,5 +450,110 @@ func TestAuthorizeFailsClosed(t *testing.T) {
 		if err := authorize.check(t.Context(), func() error { return nil }); !errors.Is(err, ErrDenied) || err.Error() != ErrDenied.Error() {
 			t.Fatalf("expected sanitized denial, got %v", err)
 		}
+	}
+}
+
+func TestActionSlotsAndRoomQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var devices []config.Device
+		for i := range 9 {
+			key := fmt.Sprintf("room%d", i)
+			devices = append(devices, config.Device{ID: key, Name: key, Room: key, Entity: "climate." + key, Type: config.Thermostat, Min: "16", Max: "24"})
+		}
+		reg, err := device.Compile(devices)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := New(config.HomeAssistant{URL: "https://ha.example", Token: "fake"}, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hold each room at the post-wait authorization check. This fixture
+		// has no subscription, so release cannot reach the network.
+		entered := make(chan string, 20)
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		start := func(key string) <-chan ActionResult {
+			done := make(chan ActionResult, 1)
+			go func() {
+				done <- c.ExecuteThermostatAction(t.Context(), func(_ context.Context, check func() error) error {
+					entered <- key
+					<-release
+					return check()
+				}, key, thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20")})
+			}()
+			return done
+		}
+		first := start("room0")
+		synctest.Wait()
+		for range 8 {
+			start("room0")
+		}
+		synctest.Wait()
+		for i := 1; i < 8; i++ {
+			start(devices[i].ID)
+		}
+		synctest.Wait()
+		ninth := start("room8")
+		synctest.Wait()
+		if len(entered) != 8 || len(c.actionSlots) != 8 {
+			t.Fatalf("admitted %d, slots %d", len(entered), len(c.actionSlots))
+		}
+		seen := map[string]bool{}
+		for range 8 {
+			key := <-entered
+			if seen[key] || key == "room8" {
+				t.Fatalf("unexpected room %s", key)
+			}
+			seen[key] = true
+		}
+		if r := <-ninth; r.Code != "DEVICE_BUSY" || r.Outcome != OutcomeNotSent {
+			t.Fatalf("ninth result %+v", r)
+		}
+		unblock()
+		<-first
+		synctest.Wait()
+		if len(c.actionSlots) != 0 {
+			t.Fatal("leaked slot")
+		}
+	})
+}
+
+func TestActionCancellationAfterReadback(t *testing.T) {
+	for _, cause := range []error{oauth.ErrDenied, storage.ErrInvalid, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			var posts, gets atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+					io.WriteString(w, "[]")
+					return
+				}
+				gets.Add(1)
+				io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":19,"max_temp":22}}`)
+			})
+			synctest.Test(t, func(t *testing.T) {
+				plan, basis := planned(t, c)
+				ts := c.stream.thermostats[heater]
+				ts.verifiedGen = basis.generation
+				ts.approved = plan.Approval
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				done := make(chan ActionResult, 1)
+				go func() {
+					done <- c.ExecuteThermostatAction(ctx, allowWrite, "heater", thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20")})
+				}()
+				synctest.Wait()
+				if ts.currentApproval().Range.Max != "22" || posts.Load() != 1 || gets.Load() != 1 {
+					t.Fatal("did not process mismatched readback")
+				}
+				cancel(cause)
+				got := <-done
+				if got.Outcome != OutcomeUncertain || !errors.Is(got.Err, cause) || !ts.targetAmbiguous {
+					t.Fatalf("lost cancellation %v: %+v", cause, got)
+				}
+			})
+		})
 	}
 }
