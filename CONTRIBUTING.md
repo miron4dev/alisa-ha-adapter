@@ -26,7 +26,7 @@ make mutate
 make image-check
 
 # 5. Isolated Docker Compose black-box scenarios
-make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity
+make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults
 
 # 6. Integration harness self-test (requires ADAPTER_IMAGE_ID from image-check)
 make integration-selftest
@@ -77,3 +77,21 @@ PR descriptions reference these automated and manual verification levels:
 - Keep PRs focused and logically scoped (use stacked PRs for multi-part refactors).
 - Follow `.github/pull_request_template.md`: explain observable behavior changes, map each claim to its automated test level (`L1`–`L3`), and state gaps explicitly.
 - Do not use PR checkboxes to substitute for automated CI gates; branch rulesets enforce `Go checks`, `Container checks`, `Gitleaks`, and `CodeQL` on the head commit.
+
+### Device acceptance checks
+
+Run the following command twice with the same `ADAPTER_IMAGE_ID` from `make image-check`. Each scenario creates and removes its own Compose project and volumes. Restarts inside a scenario keep the paired stores.
+
+```sh
+make integration SCENARIOS=mappings,requests,readings,action-capacity,action-faults,discovery,actions
+```
+
+| Family | Observable effect | Evidence |
+| --- | --- | --- |
+| B01–B02 | Changing a binding keeps its ID and link. A retry after replacement or removal cannot write. | `mappings` checks the CLI, subscription, descriptors, query, old request ID and actual service destination. `discovery` also checks the isolated room sensor. |
+| B05–B06 | Rejected inputs cause no service call. | `requests` exercises all four routes, expires a real grant offline and revokes its successor. `actions` and `discovery` check exact response boundaries. |
+| B11–B14 | Invalid measurements fall back independently. A disconnect invalidates both devices. | `readings` compares ordered queries against `roomValues` after compact events and a new snapshot. Future callback checks can reuse those values. |
+| B15–B17 | Commands obey approved grids and per-room serialization. Replays and full stores cannot add a write. | `actions` covers range narrowing, concurrency and shutdown. `mappings` exercises explicit approval. `action-capacity` fills disposable stores by count and byte size. |
+| B18 | A late or failed confirmation cannot turn a replay into a new write. | `actions` and `action-faults` check the public outcome and the complete ordered REST journal, including preliminary and confirming reads. |
+
+Scenario times include setup and teardown. The longest recorded action duration comes from the adapter's action log. The runner independently bounds the HTTPS round trip. Run `make integration-selftest` to verify that one extra matched service POST fails the journal assertion. These checks cover query and action behavior. Notification delivery and live household acceptance remain separate checks.

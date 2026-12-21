@@ -41,7 +41,7 @@ All required checks run on pull requests and pushes to `main` ([CI](.github/work
 | `make fuzz FUZZTIME=5s` | Bounded fuzzing across `config`, `thermostat`, `homeassistant`, `storage`, and `yandex` |
 | `make mutate` | Mutation testing (`gremlins`) on pure domain, config, and public HTTP logic |
 | `make image-check` | Linux `amd64` Docker image build, non-root/read-only hardening check, and mount persistence check |
-| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity` | Isolated Docker Compose black-box scenarios against the immutable production image |
+| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults` | Isolated Docker Compose black-box scenarios against the immutable production image |
 | `make integration-selftest` | Integration harness self-test (negative controls, redaction, and cleanup; requires `ADAPTER_IMAGE_ID`) |
 
 **Release gate:** Plain `make integration` enforces all [33 acceptance families](docs/acceptance.md#black-box-scenarios) (`B01`–`B33`) and fails until every family is implemented and registered.
