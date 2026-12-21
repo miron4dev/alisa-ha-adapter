@@ -32,6 +32,9 @@ func serveSimulator() error {
 		return err
 	}
 	target := &url.URL{Scheme: "https", Host: backend.host}
+	// A pooled connection can make the Go transport replay a GET after
+	// WireMock resets it. Preserve one journal entry per incoming attempt.
+	backend.client.Transport.(*http.Transport).DisableKeepAlives = true
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)

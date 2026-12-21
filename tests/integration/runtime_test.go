@@ -195,5 +195,15 @@ func (p *project) stop(ctx context.Context, crash bool) (string, error) {
 			return "", errMismatch
 		}
 	}
+	// Report only a numeric summary. Never forward a log line.
+	for line := range strings.SplitSeq(logs, "\n") {
+		var event struct {
+			Msg      string
+			Duration time.Duration
+		}
+		if json.Unmarshal([]byte(line), &event) == nil && event.Msg == "action_status" {
+			p.longestAction = max(p.longestAction, event.Duration)
+		}
+	}
 	return logs, nil
 }

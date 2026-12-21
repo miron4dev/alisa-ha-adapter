@@ -259,6 +259,10 @@ func run(action string) error {
 			if public.host == ha {
 				err = public.probeAdmin()
 			}
+		case "extra-write":
+			if public.host == ha {
+				err = public.extraWrite(m)
+			}
 		case "unexpected":
 			resp, err := public.request("GET", "/unexpected?private=synthetic", "", false)
 			if err != nil {
@@ -286,6 +290,10 @@ func main() {
 	}
 	if err := run(os.Args[1]); err != nil {
 		// Only fixed exit codes leave this container, never URLs, traffic or secrets.
+		var step readingFailure
+		if errors.As(err, &step) {
+			os.Exit(40 + int(step))
+		}
 		var cert *tls.CertificateVerificationError
 		var dns *net.DNSError
 		switch {

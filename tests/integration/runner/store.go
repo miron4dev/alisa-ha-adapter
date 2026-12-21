@@ -42,12 +42,14 @@ type storeGrant struct {
 }
 
 type storeRequest struct {
-	ID      string            `json:"id"`
-	Payload string            `json:"payload"`
-	Mapping string            `json:"mapping"`
-	Expires int64             `json:"expires"`
-	Pending bool              `json:"pending"`
-	Results map[string]string `json:"results,omitempty"`
+	ID           string            `json:"id"`
+	Payload      string            `json:"payload,omitempty"`
+	Mapping      string            `json:"mapping,omitempty"`
+	Expires      int64             `json:"expires"`
+	ExpiresNanos int               `json:"expires_nanos,omitzero"`
+	Pending      bool              `json:"pending,omitzero"`
+	Discarded    bool              `json:"discarded,omitzero"`
+	Results      map[string]string `json:"results,omitempty"`
 }
 
 type storeNotifications struct {
@@ -154,6 +156,8 @@ func offlineStore(action string) error {
 
 func offlineStoreAt(root, action string, now func() time.Time) error {
 	switch action {
+	case "count", "bytes":
+		return seedActions(root, action)
 	case "seed-spent-4095":
 		return seedSpent(root, 4095)
 	case "seed-spent-4096":
