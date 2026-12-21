@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -415,17 +416,13 @@ func TestActionDeadlineDuringNarrowing(t *testing.T) {
 	}
 }
 
-// Store contention longer than actionSaveWindow but well within the public
-// two-second deadline must still commit both narrower limits and DONE.
-func TestActionContentionWithinPublicDeadline(t *testing.T) {
-	token := randomAccessToken()
-	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
-	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
-	h.waitReady()
-	before := h.a.savedApproval("living-heat")
+// stallWriter confirms one POST with a narrower limit while another store
+// writer holds the lock until unlock.
+func stallWriter(t *testing.T, h *yandexHarness) (<-chan struct{}, func()) {
+	t.Helper()
 	blocked, release := make(chan struct{}), make(chan struct{})
 	unlock := sync.OnceFunc(func() { close(release) })
-	defer unlock()
+	t.Cleanup(unlock)
 	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			t.Error("unexpected HA call")
@@ -438,6 +435,18 @@ func TestActionContentionWithinPublicDeadline(t *testing.T) {
 		io.WriteString(w, `[{"entity_id":"climate.living_room","state":"heat","attributes":{"max_temp":23,"temperature":23}}]`)
 	})
 	h.service.Store(&service)
+	return blocked, unlock
+}
+
+// Store contention longer than actionSaveWindow but well within the public
+// two-second deadline must still commit both narrower limits and DONE.
+func TestActionContentionWithinPublicDeadline(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	before := h.a.savedApproval("living-heat")
+	blocked, unlock := stallWriter(t, h)
 	start := time.Now()
 	result := postAsync(h, delta, "contended-store", token)
 	select {
@@ -508,5 +517,114 @@ func TestActionBusy(t *testing.T) {
 	}
 	if !strings.HasPrefix(gotFirst, "200 ") || !strings.Contains(gotFirst, `"status":"DONE"`) || len(sent) != 0 {
 		t.Fatalf("expected holder DONE with no second POST, got %q", gotFirst)
+	}
+}
+
+type actionStatus struct {
+	Message string `json:"msg"`
+	Level   string `json:"level"`
+	Request string `json:"request_id"`
+	Results []actionLog
+	Saved   bool
+}
+
+// logged returns the matching records in order. Call it after stop, which
+// flushes the queue.
+func logged(t *testing.T, h *yandexHarness, message string) []actionStatus {
+	t.Helper()
+	var records []actionStatus
+	for line := range strings.Lines(h.logs.String()) {
+		var r actionStatus
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Message == message {
+			records = append(records, r)
+		}
+	}
+	return records
+}
+
+// Every decoded batch reports its outcome without copying caller input.
+func TestActionStatusLog(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	_, release := holdAction(t, h)
+	release()
+	body := strings.Replace(delta, `"devices":[`, `"devices":[{"id":"private-device","capabilities":[{"type":"x","state":{"instance":"y","value":2}}]},{"id":"living-air","capabilities":[{"type":"private-type","state":{"instance":"private-instance","value":2}}]},`, 1)
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{{body, 200}, {body, 200}, {delta, 400}} {
+		if status, _, data := h.do("POST", actionPath, tc.body, "private-request", token); status != tc.status {
+			t.Fatalf("status %d result %s", status, data)
+		}
+	}
+	h.stop()
+	if strings.Contains(h.logs.String(), "private-") || strings.Contains(h.logs.String(), token) {
+		t.Error("caller input reached the log")
+	}
+	done := []actionLog{{"living-air", "INVALID_ACTION"}, {"living-heat", "DONE"}}
+	want := []actionStatus{
+		{Level: "INFO", Results: done, Saved: true},
+		{Level: "INFO", Results: done, Saved: true},
+		{Level: "WARN", Results: []actionLog{{"living-heat", "NOT_STARTED"}}},
+	}
+	got, public := logged(t, h, "action_status"), logged(t, h, "public request")
+	if len(got) != len(want) || len(public) != len(want) {
+		t.Fatalf("logged %d actions for %d requests", len(got), len(public))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.Level != w.Level || g.Saved != w.Saved || !slices.Equal(g.Results, w.Results) {
+			t.Errorf("record %d is %+v", i, g)
+		}
+		if !strings.HasPrefix(g.Request, "hmac-sha256:") || g.Request != public[i].Request {
+			t.Errorf("record %d does not match its request", i)
+		}
+	}
+}
+
+// Yandex has already received 503 when the adapter stops. Shutdown must wait
+// for the stalled save, keep the narrower limit and report the confirmed write.
+func TestActionShutdownDuringSave(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	before := h.a.savedApproval("living-heat")
+	_, unlock := stallWriter(t, h)
+	if got := awaitAction(t, postAsync(h, delta, "stalled", token)); got != "503 " {
+		t.Fatal(got)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); h.stop() }()
+	for !strings.Contains(h.logs.String(), `"msg":"stopping"`) {
+		select {
+		case <-stopped:
+			t.Fatal("shutdown did not wait for the save")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	unlock()
+	<-stopped
+	live, ok := h.a.ha.ThermostatApproval("living-heat")
+	store, err := storage.Open(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	v, err := store.Read(t.Context())
+	if err != nil || !ok || live == before || v.Data.Approvals["living-heat"] != live {
+		t.Fatal("narrower approval missing after shutdown", err)
+	}
+	if len(v.Data.Requests) != 1 || !v.Data.Requests[0].Pending {
+		t.Fatalf("expected a pending reservation, got %+v", v.Data.Requests)
+	}
+	got := logged(t, h, "action_status")
+	if len(got) != 1 || got[0].Level != "WARN" || got[0].Saved || !slices.Equal(got[0].Results, []actionLog{{"living-heat", "DONE"}}) {
+		t.Fatalf("confirmed but unsaved write logged as %+v", got)
 	}
 }

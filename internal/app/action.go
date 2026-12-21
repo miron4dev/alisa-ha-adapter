@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -48,7 +49,20 @@ type command struct {
 	deviceID, key string
 	req           thermostat.Request
 	reply         *actionResult
+	started       bool
 	result        homeassistant.ActionResult
+}
+
+// observed is the outcome known to this process even if the ledger never
+// recorded it. NOT_STARTED is for logs only and never reaches Yandex.
+func (c command) observed() storage.Outcome {
+	switch {
+	case !c.started:
+		return "NOT_STARTED"
+	case c.result.Outcome == homeassistant.OutcomeDone:
+		return "DONE"
+	}
+	return storage.Outcome(c.result.Code)
 }
 
 const uncertain storage.Outcome = "DEVICE_UNREACHABLE"
@@ -112,7 +126,21 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 		return
 	}
 	record.Payload = sha256.Sum256(data)
-	if err := a.runAction(ctx, id, commands, &record); err != nil {
+	start := time.Now()
+	err = a.runAction(ctx, id, commands, &record)
+	for _, cmd := range commands {
+		code := record.Results[cmd.key]
+		if err != nil {
+			code = cmd.observed()
+		}
+		if code == "DONE" {
+			*cmd.reply = actionResult{Status: "DONE"}
+		} else {
+			cmd.reply.Code = string(code)
+		}
+	}
+	a.logAction(ctx, start, reply, err == nil && !record.Pending)
+	if err != nil {
 		if errors.Is(err, errConflict) {
 			w.WriteHeader(http.StatusBadRequest)
 		} else {
@@ -120,19 +148,41 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 		}
 		return
 	}
-	for _, cmd := range commands {
-		if code := record.Results[cmd.key]; code == "DONE" {
-			*cmd.reply = actionResult{Status: "DONE"}
-		} else {
-			cmd.reply.Code = string(code)
-		}
-	}
 	body, err := jsonv2.Marshal(reply)
 	if err != nil || len(body) > device.MaxResponse {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	a.writeAuthorizedJSON(ctx, w, id, body)
+}
+
+type actionLog struct {
+	Device  string `json:"device"`
+	Outcome string `json:"outcome"`
+}
+
+// logAction reports what happened even when the public reply was dropped or
+// the ledger save expired. Unknown IDs and capability names are caller input,
+// so log only configured device IDs and fixed outcome codes.
+func (a *adapter) logAction(ctx context.Context, start time.Time, reply actionReply, saved bool) {
+	if a.log == nil {
+		return
+	}
+	results := []actionLog{}
+	for _, d := range reply.Payload.Devices {
+		for _, c := range d.Capabilities {
+			outcome := c.State.Result.Code
+			if outcome == "" {
+				outcome = c.State.Result.Status
+			}
+			results = append(results, actionLog{d.ID, outcome})
+		}
+	}
+	level := slog.LevelInfo
+	if !saved {
+		level = slog.LevelWarn
+	}
+	a.log.Log(ctx, level, "action_status", "request_id", yandex.LogID(ctx), "results", results, "saved", saved, "duration", time.Since(start))
 }
 
 func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []command, record *storage.Request) error {
@@ -167,6 +217,7 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 	var group sync.WaitGroup
 	for i := range commands {
 		cmd := &commands[i]
+		cmd.started = true
 		group.Go(func() {
 			// Public middleware recovery cannot catch a worker panic.
 			defer func() {
@@ -174,7 +225,7 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 					if a.log != nil {
 						a.log.Error("action_worker_panic")
 					}
-					cmd.result = homeassistant.ActionResult{Err: storage.ErrInvalid}
+					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeUncertain, Code: string(uncertain), Err: storage.ErrInvalid}
 				}
 			}()
 			cmd.result = a.ha.ExecuteThermostatAction(budget, authorize, cmd.deviceID, cmd.req)
@@ -230,5 +281,9 @@ func (a *adapter) completeReserved(ctx, budget context.Context, id oauth.Identit
 	if cause := context.Cause(ctx); errors.Is(cause, oauth.ErrDenied) || errors.Is(cause, storage.ErrInvalid) {
 		return cause
 	}
-	return a.finishAction(saveCtx, id, *record)
+	if err := a.finishAction(saveCtx, id, *record); err != nil {
+		return err
+	}
+	record.Pending = false
+	return nil
 }

@@ -43,7 +43,9 @@ func (w *actionWriter) Write(data []byte) (int, error) {
 func (h *handler) serveAction(out *response, r *http.Request, id string, release func()) {
 	w := &actionWriter{header: make(http.Header), ready: make(chan struct{})}
 	req := r.Clone(r.Context())
+	exited := make(chan struct{})
 	h.actions.Go(func() {
+		defer close(exited)
 		defer release()
 		defer func() {
 			if recover() != nil {
@@ -66,6 +68,13 @@ func (h *handler) serveAction(out *response, r *http.Request, id string, release
 		out.WriteHeader(w.status)
 		if len(w.body) > 0 {
 			_, _ = out.Write(w.body) //nolint:gosec // The action handler emits JSON with nosniff.
+		}
+		// net/http sends this small reply when the handler returns. Let the
+		// worker free its slot first, or a client at the peer limit gets 429
+		// for its next request. Stuck cleanup keeps the slot at the deadline.
+		select {
+		case <-exited:
+		case <-r.Context().Done():
 		}
 	}
 }

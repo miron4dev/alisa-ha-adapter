@@ -135,6 +135,10 @@ Corrupt persisted thermostat approvals fail startup (`serve` exits nonzero befor
 | `tls_expired` | Currently serving public leaf certificate has expired. | Renew and replace `fullchain.pem` + `privkey.pem`; server reloads within 1 minute. |
 | `storage_failure` | Live storage verification failed (external tamper, permission loss, disk error). Process exits nonzero. | Keep offline, diagnose storage, and run [Offline Recovery](#6-offline-recovery) if corrupted or revoking. |
 
+### Action Logs
+
+Each accepted action batch logs one `action_status` record. Match its `request_id` to the `public request` record for the HTTP status. `results` lists configured device IDs with the outcome observed from HA. `NOT_STARTED` means the adapter sent no write. A warning with `saved: false` means the final result is missing from the deduplication ledger. If its outcome is `DONE`, HA confirmed the change although Yandex may have received an error. Check disk latency if these warnings repeat.
+
 ---
 
 ## 4. Certificate Rotation, Upgrades, and Shutdown

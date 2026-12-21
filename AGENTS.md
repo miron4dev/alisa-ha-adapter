@@ -20,8 +20,8 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner, monotonic approval limits, preview | Implemented |
 | `internal/homeassistant` | Scoped HA HTTPS REST + `/api/websocket` compact stream + thermostat confirmation engine | Implemented |
 | `internal/storage` | Paired `state.json` + `installation.json` store, two-phase `"revoking"` marker, in-memory cache | Implemented |
-| `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes and OAuth request limits) |
-| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), authenticated discovery (`GET /v1.0/user/devices`) and ordered state queries (`POST /v1.0/user/devices/query`), graceful drain | Implemented |
+| `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes, OAuth request limits, and tracked action workers) |
+| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), authenticated discovery (`GET /v1.0/user/devices`) and ordered state queries (`POST /v1.0/user/devices/query`), thermostat actions (`POST /v1.0/user/devices/action`), graceful drain | Implemented |
 | `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection, authenticated unlink, descriptor baseline commits and final dispatch authorization | Implemented |
 | Actions | `POST /v1.0/user/devices/action`, durable deduplication and bounded thermostat confirmation | Implemented |
 | Callbacks | Yandex Dialogs state & discovery callbacks | **Pending (next milestone)** |

@@ -106,6 +106,7 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 			if r.Discarded || r.Payload != req.Payload || r.Mapping != req.Mapping {
 				return errConflict
 			}
+			req.Pending = r.Pending
 			if !r.Pending {
 				req.Results = r.Results
 			}
