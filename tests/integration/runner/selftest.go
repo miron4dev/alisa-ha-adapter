@@ -166,3 +166,36 @@ func (m mock) prepareCheck() error {
 	}
 	return nil
 }
+
+// Prove a second correctly authenticated and matched write is still fatal.
+// A failed injection or an unmatched stub must not satisfy the negative test.
+func (m mock) extraWrite(backend mock) error {
+	token, err := os.ReadFile("/roots/ha_token")
+	if err != nil {
+		return err
+	}
+	op := post(zone, "21")
+	if err := backend.accepted(zone, "21", 0); err != nil {
+		return err
+	}
+	for range 2 {
+		req, err := http.NewRequest(op.Method, "https://"+m.host+op.URL, strings.NewReader(op.Body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+string(token))
+		req.Header.Set("Content-Type", "application/json")
+		res, err := m.client.Do(req)
+		if err != nil {
+			return err
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != 200 {
+			return errAssertion
+		}
+	}
+	if err := backend.verifyJournal(op, op); err != nil {
+		return errAssertion
+	}
+	return backend.checked(op)
+}

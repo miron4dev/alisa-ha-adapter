@@ -104,6 +104,8 @@ func (m mock) runtime(action string) error {
 		}
 	}
 	switch op {
+	case "matrix":
+		return m.matrix(name)
 	case "script":
 		return m.script(name)
 	case "audit":
@@ -213,6 +215,9 @@ func publicProbe(name string) error {
 
 func (m mock) checkCase(name string, verify bool) error {
 	ids := filters[name]
+	if mappingFilters[name] != nil {
+		ids = mappingFilters[name]
+	}
 	if ids == nil {
 		switch name {
 		case "unavailable", "unauthorized", "incompatible", "missing":
@@ -231,6 +236,9 @@ func (m mock) checkCase(name string, verify bool) error {
 		path := "/api/states/" + id
 		paths = append(paths, path)
 		state, attrs := entity(id)
+		if mappingFilters[name] != nil {
+			state, attrs = mappingEntity(id)
+		}
 		status := 200
 		if id == humidity {
 			switch name {

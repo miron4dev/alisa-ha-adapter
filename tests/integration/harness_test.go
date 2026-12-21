@@ -145,6 +145,9 @@ func TestHarness(t *testing.T) {
 			return err
 		}, "verify-(dns|refused|timeout) failed")
 	})
+	t.Run("extra matched service write", func(t *testing.T) {
+		exercise(t, func(ctx context.Context, p *project) error { return p.runner(ctx, "extra-write") }, "extra-write-journal failed")
+	})
 	t.Run("unexpected request", func(t *testing.T) {
 		exercise(t, func(ctx context.Context, p *project) error { return p.runner(ctx, "unexpected") }, "verify-assertion failed")
 	})

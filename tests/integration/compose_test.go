@@ -97,12 +97,13 @@ func imageID(ctx context.Context) (string, error) {
 }
 
 type project struct {
-	name     string
-	env      []string
-	stage    string
-	id       string
-	recovery time.Duration
-	linked   bool
+	name          string
+	env           []string
+	stage         string
+	id            string
+	recovery      time.Duration
+	longestAction time.Duration
+	linked        bool
 }
 
 func newProject(digest string) *project {
@@ -130,6 +131,9 @@ func (p *project) runner(ctx context.Context, action string) error {
 			10: "certificate", 12: "dns", 13: "refused", 14: "timeout", 15: "assertion",
 			16: "stream", 17: "subscription", 18: "response", 19: "journal",
 		}[exit.ExitCode()]
+		if exit.ExitCode() >= 40 && exit.ExitCode() < 90 {
+			reason = fmt.Sprintf("reading-%d", exit.ExitCode()-40)
+		}
 		if reason != "" {
 			p.stage += "-" + reason
 		}
@@ -243,6 +247,9 @@ func (p *project) report(ctx context.Context, out io.Writer, name string, binary
 		status = p.stage + " timeout"
 	} else if err != nil {
 		status = p.stage + " failed"
+	}
+	if p.longestAction > 0 {
+		fmt.Fprintf(out, "Longest recorded action %.3fs\n", p.longestAction.Seconds())
 	}
 	if p.recovery > 0 {
 		fmt.Fprintf(out, "HA recovery %.2fs\n", p.recovery.Seconds())
