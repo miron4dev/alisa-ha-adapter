@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -36,6 +37,7 @@ var methods = map[string][]string{
 }
 
 type handler struct {
+	actions  sync.WaitGroup
 	requests *budget
 	links    linkLimits
 	next     http.Handler
@@ -95,7 +97,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.reject(r, status)
 		return
 	}
-	defer h.requests.release(peer)
+	release := func() { h.requests.release(peer) }
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if len(allow) == 0 {
 		out.reject(r, 404)
 		return
@@ -115,7 +122,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if user {
 		id = h.logID(r.Header.Get("X-Request-Id"))
-		ctx, cancel := context.WithDeadline(r.Context(), start.Add(2*time.Second))
+		ctx, cancel := context.WithDeadline(context.WithValue(r.Context(), logIDKey{}, id), start.Add(2*time.Second))
 		defer cancel()
 		r = r.WithContext(ctx)
 	}
@@ -125,6 +132,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodHead {
 		out.WriteHeader(200)
+		return
+	}
+	if path == actionPath {
+		// Transfer the existing peer and global slot to the worker. A slow
+		// disk must not let successive HTTP timeouts admit unbounded work.
+		finish := release
+		release = nil
+		h.serveAction(out, r, id, finish)
 		return
 	}
 	h.next.ServeHTTP(out, r)
@@ -139,6 +154,15 @@ func (h *handler) logID(id string) string {
 	mac := hmac.New(sha256.New, h.logKey[:])
 	mac.Write([]byte(id))
 	return "hmac-sha256:" + hex.EncodeToString(mac.Sum(nil))
+}
+
+type logIDKey struct{}
+
+// LogID returns the keyed request ID hash from the public request log. It is
+// empty outside this server's user routes.
+func LogID(ctx context.Context) string {
+	id, _ := ctx.Value(logIDKey{}).(string)
+	return id
 }
 
 func validMetadata(r *http.Request, user bool) bool {
