@@ -241,7 +241,13 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body io.R
 		return ErrTransport
 	case len(data) > maxResponse:
 		return ErrTooLarge
-	case json.Unmarshal(data, dst) != nil:
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		// A canceled response can end in EOF with only a JSON prefix.
+		// Always decode first so complete evidence can still narrow limits.
+		if errors.Is(err, io.ErrUnexpectedEOF) && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return ErrResponse
 	}
 	return nil
