@@ -1,0 +1,182 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/device"
+	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
+	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
+	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
+	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
+)
+
+type actionResult struct {
+	Status string `json:"status"`
+	Code   string `json:"error_code,omitempty"`
+}
+
+type capabilityReply struct {
+	Type  string `json:"type"`
+	State struct {
+		Instance string       `json:"instance"`
+		Result   actionResult `json:"action_result"`
+	} `json:"state"`
+}
+
+type deviceReply struct {
+	ID           string            `json:"id"`
+	Result       *actionResult     `json:"action_result,omitempty"`
+	Capabilities []capabilityReply `json:"capabilities,omitempty"`
+}
+
+type actionReply struct {
+	RequestID string `json:"request_id"`
+	Payload   struct {
+		Devices []deviceReply `json:"devices"`
+	} `json:"payload"`
+}
+
+type command struct {
+	deviceID, key string
+	req           thermostat.Request
+	reply         *actionResult
+	result        homeassistant.ActionResult
+}
+
+const uncertain storage.Outcome = "DEVICE_UNREACHABLE"
+
+// The envelope excludes repeated targets. Only one capability per device
+// can depend on HA. Static errors are reconstructed from the verified batch.
+func (a *adapter) prepareActions(reqID string, devices []yandex.ActionDevice) (actionReply, []command, storage.Request) {
+	reply := actionReply{RequestID: reqID}
+	record := storage.Request{ID: sha256.Sum256([]byte(reqID)), Results: make(map[string]storage.Outcome)}
+	var commands []command
+	for _, item := range devices {
+		key := deviceKey(item.ID)
+		record.Results[key] = uncertain
+		out := deviceReply{ID: item.ID}
+		d, err := a.reg.Lookup(item.ID)
+		if err != nil {
+			out.Result = &actionResult{"ERROR", "DEVICE_NOT_FOUND"}
+		} else {
+			out.Capabilities = make([]capabilityReply, len(item.Capabilities))
+			for i, c := range item.Capabilities {
+				capReply := &out.Capabilities[i]
+				capReply.Type = c.Type
+				capReply.State.Instance = c.State.Instance
+				result := &capReply.State.Result
+				if _, err := d.Resolve(c.Type, c.State.Instance); err != nil {
+					*result = actionResult{"ERROR", "INVALID_ACTION"}
+					continue
+				}
+				*result = actionResult{"ERROR", string(uncertain)}
+				commands = append(commands, command{deviceID: item.ID, key: key, reply: result, req: thermostat.Request{
+					Capability: c.Type, Instance: c.State.Instance, Value: c.State.Value, Relative: c.State.Relative,
+				}})
+			}
+		}
+		reply.Payload.Devices = append(reply.Payload.Devices, out)
+	}
+	record.Mapping = a.actionMapping(record.Results)
+	return reply, commands, record
+}
+
+func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identity) {
+	ctx := r.Context()
+	reqID := r.Header.Get("X-Request-Id")
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxQueryBody+1))
+	devices := yandex.DecodeActions(data)
+	if err != nil || len(data) > maxQueryBody || reqID == "" || len(devices) == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	reply, commands, record := a.prepareActions(reqID, devices)
+	if body, err := jsonv2.Marshal(reply); err != nil || len(body) > device.MaxResponse {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	record.Payload = sha256.Sum256(data)
+	if err := a.runAction(ctx, id, commands, &record); err != nil {
+		if errors.Is(err, errConflict) {
+			w.WriteHeader(http.StatusBadRequest)
+		} else {
+			writeAuthError(ctx, w, err)
+		}
+		return
+	}
+	for _, cmd := range commands {
+		if code := record.Results[cmd.key]; code == "DONE" {
+			*cmd.reply = actionResult{Status: "DONE"}
+		} else {
+			cmd.reply.Code = string(code)
+		}
+	}
+	body, err := jsonv2.Marshal(reply)
+	if err != nil || len(body) > device.MaxResponse {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	a.writeAuthorizedJSON(ctx, w, id, body)
+}
+
+func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []command, record *storage.Request) error {
+	budget, cancel := homeassistant.WithBudget(ctx)
+	defer cancel()
+	release, err := a.acquireAction(budget, actionKey{id.Generation, record.ID})
+	if err != nil {
+		return context.Cause(budget)
+	}
+	defer release()
+	if err := a.reserveAction(budget, id, record); err != nil {
+		if errors.Is(err, errReplay) {
+			return nil
+		}
+		return err
+	}
+	if err := budget.Err(); err != nil {
+		return err
+	}
+	authorize := func(ctx context.Context, check func() error) error { return a.grants.Dispatch(ctx, id, check) }
+	var group sync.WaitGroup
+	for i := range commands {
+		cmd := &commands[i]
+		group.Go(func() {
+			// Public middleware recovery cannot catch a worker panic.
+			defer func() {
+				if recover() != nil {
+					cmd.result = homeassistant.ActionResult{Err: storage.ErrInvalid}
+				}
+			}()
+			cmd.result = a.ha.ExecuteThermostatAction(budget, authorize, cmd.deviceID, cmd.req)
+		})
+	}
+	group.Wait()
+	if err := a.persistLimits(ctx); err != nil {
+		return err
+	}
+	for _, cmd := range commands {
+		result := cmd.result
+		if errors.Is(result.Err, oauth.ErrDenied) && errors.Is(context.Cause(budget), context.DeadlineExceeded) {
+			// The HA deadline can elapse while Dispatch waits on the writer.
+			// Completion and reply still check the bearer on the parent context.
+			record.Results[cmd.key] = uncertain
+			continue
+		}
+		if errors.Is(result.Err, oauth.ErrDenied) || errors.Is(result.Err, storage.ErrInvalid) {
+			return result.Err
+		}
+		if result.Outcome == homeassistant.OutcomeDone {
+			record.Results[cmd.key] = "DONE"
+		} else {
+			record.Results[cmd.key] = storage.Outcome(result.Code)
+		}
+	}
+	return a.finishAction(ctx, id, *record)
+}

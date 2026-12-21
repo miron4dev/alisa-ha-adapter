@@ -19,6 +19,13 @@ type Identity struct {
 	callback            bool
 }
 
+// AllowsUser checks the original bearer against the grant held by a store
+// writer. Network handoffs still require Service.Dispatch.
+func (id Identity) AllowsUser(g *storage.Grant, now int64) bool {
+	return !id.callback && g != nil && g.Binding == id.Binding && g.Generation == id.Generation &&
+		now < g.AccessExpires && now < g.RefreshExpires && equal(id.access, g.Access)
+}
+
 func (Identity) String() string { return "[redacted]" }
 
 // GoString hides credential digests in diagnostics.

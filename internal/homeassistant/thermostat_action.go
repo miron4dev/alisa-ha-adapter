@@ -164,6 +164,17 @@ func (c *Client) ExecuteThermostatAction(ctx context.Context, authorize Authoriz
 	}
 	defer func() { <-ts.execLock }()
 
+	// Only the head of each room queue competes for a global slot.
+	select {
+	case c.actionSlots <- struct{}{}:
+		defer func() { <-c.actionSlots }()
+	case <-ctx.Done():
+		return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_BUSY", Approval: ts.currentApproval(), Err: ctx.Err()}
+	}
+	if err := authorize.check(ctx, ctx.Err); err != nil {
+		return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(err), Approval: ts.currentApproval(), Err: err}
+	}
+
 	// 3. Plan (with optional targeted pre-read when ambiguous or revoked).
 	basis, plan, mode, err := c.planThermostatAction(ctx, authorize, d, entity, ts, req)
 	if err != nil {
