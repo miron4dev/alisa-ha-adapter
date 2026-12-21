@@ -621,7 +621,7 @@ func (c *Client) confirmThermostatWrite(ctx context.Context, authorize Authorize
 				return OutcomeDone, confirmStream, nil
 			}
 		case <-ctx.Done():
-			return OutcomeUncertain, confirmNone, thermostat.ErrUnconfirmed
+			return OutcomeUncertain, confirmNone, ctx.Err()
 		}
 	}
 }

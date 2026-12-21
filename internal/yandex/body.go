@@ -116,14 +116,16 @@ func DecodeActions(data []byte) []ActionDevice {
 	if json.Unmarshal(data, &a, strict) != nil || len(a.Payload.Devices) == 0 {
 		return nil
 	}
-	type target struct{ id, kind, instance string }
-	seen := make(map[target]bool)
+	type target struct{ kind, instance string }
+	seenDevices := make(map[string]bool, len(a.Payload.Devices))
 	for _, d := range a.Payload.Devices {
-		if strings.TrimSpace(d.ID) == "" || len(d.Capabilities) == 0 {
+		if strings.TrimSpace(d.ID) == "" || seenDevices[d.ID] || len(d.Capabilities) == 0 {
 			return nil
 		}
+		seenDevices[d.ID] = true
+		seen := make(map[target]bool, len(d.Capabilities))
 		for _, c := range d.Capabilities {
-			key := target{d.ID, c.Type, c.State.Instance}
+			key := target{c.Type, c.State.Instance}
 			if strings.TrimSpace(c.Type) == "" || strings.TrimSpace(c.State.Instance) == "" || len(c.State.Value) == 0 || seen[key] {
 				return nil
 			}

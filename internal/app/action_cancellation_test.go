@@ -1,0 +1,153 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
+	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
+	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
+	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
+)
+
+func TestRevokedLedgerOperations(t *testing.T) {
+	for _, stage := range []string{"reserve", "dispatch", "finish"} {
+		t.Run(stage, func(t *testing.T) {
+			withActionIdentity(t, func(a *adapter, ctx context.Context, id oauth.Identity) {
+				record := newReservation(a)
+				budget, cancel := homeassistant.WithBudget(ctx)
+				defer cancel()
+				if stage != "reserve" {
+					if err := a.reserveAction(ctx, id, &record); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := a.grants.RevokeLocal(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				w := httptest.NewRecorder()
+				switch stage {
+				case "reserve":
+					r := httptest.NewRequestWithContext(ctx, "POST", actionPath, strings.NewReader(delta))
+					r.Header.Set("X-Request-Id", "test")
+					a.action(w, r, id)
+				case "dispatch":
+					err := a.executeReserved(ctx, budget, id, nil, &record)
+					if !errors.Is(err, oauth.ErrDenied) {
+						t.Errorf("lost revocation after reservation: %v", err)
+					}
+					writeAuthError(ctx, w, err)
+				case "finish":
+					writeAuthError(ctx, w, a.finishAction(ctx, id, record))
+				}
+				if w.Code != 401 || w.Header().Get("WWW-Authenticate") != "Bearer" || w.Body.Len() != 0 {
+					t.Errorf("status %d challenge %q", w.Code, w.Header().Get("WWW-Authenticate"))
+				}
+				v, err := a.store.Read(t.Context())
+				if err != nil || v.Data.Grant != nil || len(v.Data.Requests) != 0 {
+					t.Fatal("revoked work survived", err)
+				}
+			})
+		})
+	}
+}
+
+func TestActionCancellationStatus(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, storage.ErrInvalid} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(cause)
+		for _, err := range []error{ctx.Err(), oauth.ErrDenied} {
+			w := httptest.NewRecorder()
+			writeAuthError(ctx, w, err)
+			if w.Code != 503 || w.Header().Get("WWW-Authenticate") != "" {
+				t.Errorf("cause %v err %v returned %d", cause, err, w.Code)
+			}
+		}
+	}
+}
+
+// The confirmed POST changes the descriptor. Hold the discovery signal
+// between worker completion and the ledger commit, after HA has returned.
+func TestActionCancellationAfterConfirmation(t *testing.T) {
+	for _, stage := range []string{"disconnect", "revoke"} {
+		t.Run(stage, func(t *testing.T) {
+			token := randomAccessToken()
+			h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+			h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+			h.waitReady()
+			if status, _, _ := h.do("GET", "/v1.0/user/devices", "", "baseline", token); status != 200 {
+				t.Fatal(status)
+			}
+			before := h.restCalls.Load()
+			service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" {
+					t.Error("unexpected readback")
+				}
+				io.WriteString(w, `[{"entity_id":"climate.living_room","state":"heat","attributes":{"max_temp":23,"temperature":23}}]`)
+			})
+			h.service.Store(&service)
+			confirmed := make(chan string, 1)
+			release := make(chan struct{})
+			h.a.discoveryMu.Lock()
+			h.a.onDiscoveryChange = func(storage.Digest) { confirmed <- "confirmed"; <-release }
+			h.a.discoveryMu.Unlock()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := h.request("POST", actionPath, delta, "confirmed", token).WithContext(ctx)
+			first := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); h.a.grants.User(h.a.action)(first, req) }()
+			awaitAction(t, confirmed)
+			retry := postAsync(h, delta, "confirmed", token)
+			if stage == "revoke" {
+				if err := h.a.grants.RevokeLocal(t.Context()); err != nil {
+					t.Error(err)
+				}
+			} else {
+				cancel()
+			}
+			close(release)
+			<-done
+			got := awaitAction(t, retry)
+			if first.Body.Len() != 0 || h.restCalls.Load() != before+1 {
+				t.Error("stale reply or duplicate write")
+			}
+			if stage == "revoke" {
+				if first.Code != 401 || first.Header().Get("WWW-Authenticate") != "Bearer" || got != "401 " {
+					t.Fatalf("revoked owner %d retry %s", first.Code, got)
+				}
+			} else if first.Code != 503 || !strings.HasPrefix(got, "200 ") || !strings.Contains(got, "DONE") {
+				t.Fatalf("disconnected owner %d retry %s", first.Code, got)
+			}
+		})
+	}
+}
+
+func TestActionWorkerPanic(t *testing.T) {
+	withActionIdentity(t, func(a *adapter, ctx context.Context, id oauth.Identity) {
+		var logs bytes.Buffer
+		a.log = slog.New(slog.NewJSONHandler(&logs, nil))
+		a.grants = nil // panic at the worker's first authorization check
+		data := strings.Replace(delta, "living-heat", "heat", 1)
+		_, commands, record := a.prepareActions("private-id", yandex.DecodeActions([]byte(data)))
+		record.Payload = storage.Digest{1}
+		if err := a.runAction(ctx, id, commands, &record); !errors.Is(err, storage.ErrInvalid) {
+			t.Fatal(err)
+		}
+		v, err := a.store.Read(t.Context())
+		if err != nil || len(v.Data.Requests) != 1 || !v.Data.Requests[0].Pending {
+			t.Fatal("lost reservation", err)
+		}
+		if !strings.Contains(logs.String(), `"msg":"action_worker_panic"`) || strings.Contains(logs.String(), "private-id") || strings.Contains(logs.String(), "runtime error") {
+			t.Fatalf("unexpected worker log %q", logs.String())
+		}
+	})
+}

@@ -141,7 +141,11 @@ func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []c
 		}
 		return err
 	}
-	if err := budget.Err(); err != nil {
+	return a.executeReserved(ctx, budget, id, commands, record)
+}
+
+func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity, commands []command, record *storage.Request) error {
+	if err := context.Cause(budget); err != nil {
 		return err
 	}
 	authorize := func(ctx context.Context, check func() error) error { return a.grants.Dispatch(ctx, id, check) }
@@ -152,6 +156,9 @@ func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []c
 			// Public middleware recovery cannot catch a worker panic.
 			defer func() {
 				if recover() != nil {
+					if a.log != nil {
+						a.log.Error("action_worker_panic")
+					}
 					cmd.result = homeassistant.ActionResult{Err: storage.ErrInvalid}
 				}
 			}()
@@ -161,7 +168,8 @@ func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []c
 	group.Wait()
 	// An accepted POST can narrow the installation's safety limits even
 	// when the user disconnects or revokes the grant during readback.
-	// Only the local approval update survives request cancellation.
+	// Share a bounded local save window with the result commit. HA
+	// operations and the response always use the original request.
 	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
 	defer stopSave()
 	if err := a.persistLimits(saveCtx); err != nil {
@@ -171,7 +179,7 @@ func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []c
 		result := cmd.result
 		if errors.Is(result.Err, oauth.ErrDenied) && errors.Is(context.Cause(budget), context.DeadlineExceeded) {
 			// The HA deadline can elapse while Dispatch waits on the writer.
-			// Completion and reply still check the bearer on the parent context.
+			// Completion and reply each recheck the original bearer.
 			record.Results[cmd.key] = uncertain
 			continue
 		}
@@ -184,5 +192,11 @@ func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []c
 			record.Results[cmd.key] = storage.Outcome(result.Code)
 		}
 	}
-	return a.finishAction(ctx, id, *record)
+	// A lost HTTP client cannot undo an already confirmed write. Denial
+	// and terminal failure still win, and finishAction checks the original
+	// bearer under the writer lock even if rotation races this check.
+	if cause := context.Cause(ctx); errors.Is(cause, oauth.ErrDenied) || errors.Is(cause, storage.ErrInvalid) {
+		return cause
+	}
+	return a.finishAction(saveCtx, id, *record)
 }

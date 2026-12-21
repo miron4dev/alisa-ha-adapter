@@ -431,11 +431,12 @@ func TestDataValidationInvariants(t *testing.T) {
 	}
 }
 
-// Reservation and completion use ordinary paired commits. Before the first
-// rename the old pair survives. Between renames the pair is invalid. If the
-// last directory flush fails a complete new pair can survive unacknowledged.
+// Reservation and completion use ordinary paired commits. A failed approval
+// update must also prevent reuse of the old, wider range. Between renames the
+// pair is invalid. If the last directory flush fails a complete new pair can
+// survive unacknowledged.
 func TestActionCommitFailure(t *testing.T) {
-	for _, stage := range []string{"reserve", "finish"} {
+	for _, stage := range []string{"reserve", "finish", "narrow_limits"} {
 		for at := 1; at <= 4; at++ {
 			t.Run(fmt.Sprintf("%s/flush%d", stage, at), func(t *testing.T) {
 				c := dirs(t)
@@ -444,8 +445,11 @@ func TestActionCommitFailure(t *testing.T) {
 				pending := Request{ID: Digest{6}, Payload: Digest{7}, Mapping: Digest{8}, Expires: 600, Pending: true, Results: map[string]Outcome{"room": "DEVICE_UNREACHABLE"}}
 				must(t, s.Update(t.Context(), func(d *Data) error {
 					d.Grant = linked().Grant
-					if stage == "finish" {
+					if stage != "reserve" {
 						d.Requests = []Request{pending}
+					}
+					if stage == "narrow_limits" {
+						d.Approvals = map[string]thermostat.Approval{"room": {Limits: device.Limits{Min: "16", Max: "24"}, Range: device.Range{Min: "16", Max: "24", Precision: "0.5"}}}
 					}
 					return nil
 				}))
@@ -460,13 +464,18 @@ func TestActionCommitFailure(t *testing.T) {
 				}
 				next := cloneSnapshot(old)
 				next.Revision++
-				if stage == "reserve" {
+				switch stage {
+				case "narrow_limits":
+					approval := next.Data.Approvals["room"]
+					approval.Range.Max = "22"
+					next.Data.Approvals["room"] = approval
+				case "reserve":
 					next.Data.Requests = []Request{pending}
-				} else {
+				case "finish":
 					next.Data.Requests[0].Pending = false
 					next.Data.Requests[0].Results["room"] = "DONE"
 				}
-				err := s.Update(t.Context(), func(d *Data) error { d.Requests = next.Data.Requests; return nil })
+				err := s.Update(t.Context(), func(d *Data) error { *d = next.Data; return nil })
 				if err == nil || !reflect.DeepEqual(old, s.cached) {
 					t.Fatal("failed commit acknowledged or published")
 				}
@@ -477,7 +486,7 @@ func TestActionCommitFailure(t *testing.T) {
 				}
 				s.Close()
 				for range 2 {
-					if at == 2 || at == 3 {
+					if at == 2 || at == 3 || (stage == "narrow_limits" && at == 1) {
 						if _, err := Open(c); !errors.Is(err, ErrInvalid) {
 							t.Fatal("accepted torn pair", err)
 						}

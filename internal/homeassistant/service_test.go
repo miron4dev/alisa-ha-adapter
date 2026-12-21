@@ -519,3 +519,41 @@ func TestActionSlotsAndRoomQueue(t *testing.T) {
 		}
 	})
 }
+
+func TestActionCancellationAfterReadback(t *testing.T) {
+	for _, cause := range []error{oauth.ErrDenied, storage.ErrInvalid, context.Canceled} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			var posts, gets atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+					io.WriteString(w, "[]")
+					return
+				}
+				gets.Add(1)
+				io.WriteString(w, `{"entity_id":"climate.heater","state":"heat","attributes":{"temperature":19,"max_temp":22}}`)
+			})
+			synctest.Test(t, func(t *testing.T) {
+				plan, basis := planned(t, c)
+				ts := c.stream.thermostats[heater]
+				ts.verifiedGen = basis.generation
+				ts.approved = plan.Approval
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				done := make(chan ActionResult, 1)
+				go func() {
+					done <- c.ExecuteThermostatAction(ctx, allowWrite, "heater", thermostat.Request{Capability: "devices.capabilities.range", Instance: "temperature", Value: []byte("20")})
+				}()
+				synctest.Wait()
+				if ts.currentApproval().Range.Max != "22" || posts.Load() != 1 || gets.Load() != 1 {
+					t.Fatal("did not process mismatched readback")
+				}
+				cancel(cause)
+				got := <-done
+				if got.Outcome != OutcomeUncertain || !errors.Is(got.Err, cause) || !ts.targetAmbiguous {
+					t.Fatalf("lost cancellation %v: %+v", cause, got)
+				}
+			})
+		})
+	}
+}

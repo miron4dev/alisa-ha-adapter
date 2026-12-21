@@ -120,6 +120,13 @@ func TestPanicRecoverySanitizesLogs(t *testing.T) {
 	}
 }
 
+func TestDistinctCapabilitiesOnOneDevice(t *testing.T) {
+	body := `{"payload":{"devices":[{"id":"test","capabilities":[` + capability + "," + strings.Replace(capability, "temperature", "humidity", 1) + `]}]}}`
+	if devices := DecodeActions([]byte(body)); len(devices) != 1 || len(devices[0].Capabilities) != 2 {
+		t.Fatal("distinct targets rejected")
+	}
+}
+
 func TestInvalidInputNeverDispatched(t *testing.T) {
 	h := rejectHandler(t)
 	check := func(r *http.Request) {
@@ -151,6 +158,7 @@ func TestInvalidInputNeverDispatched(t *testing.T) {
 		check(r)
 	}
 	for _, body := range []string{validQuery, `{"payload":{"devices":[]}}`, `{"payload":{"devices":[{"id":"test","capabilities":[]}]}}`, `{"payload":{"devices":[` + target + "," + target + `]}}`,
+		`{"payload":{"devices":[` + target + "," + strings.Replace(target, "temperature", "humidity", 1) + `]}}`,
 		`{"payload":{"devices":[{"id":"test","capabilities":[` + capability + "," + capability + `]}]}}`} {
 		check(request("POST", action, body))
 	}

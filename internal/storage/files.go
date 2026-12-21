@@ -161,8 +161,8 @@ func (s *Store) stage(d directory, data []byte, failClosed bool) (*os.File, erro
 	if err != nil || !d.protected() || staged.Mode() != 0o600 || !owned(staged) {
 		_ = f.Close()
 		if failClosed {
-			// Preserve the staging file during Phase 1 revocation so any
-			// subsequent start fails closed until offline recovery completes.
+			// An interrupted revocation or approval update must block
+			// restart even if the previous pair is still intact.
 			_ = s.syncFile(d.lock)
 		} else {
 			_ = d.root.Remove(tmp)
