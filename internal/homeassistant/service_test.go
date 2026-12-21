@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -471,6 +472,8 @@ func TestActionSlotsAndRoomQueue(t *testing.T) {
 		// has no subscription, so release cannot reach the network.
 		entered := make(chan string, 20)
 		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
 		start := func(key string) <-chan ActionResult {
 			done := make(chan ActionResult, 1)
 			go func() {
@@ -508,7 +511,7 @@ func TestActionSlotsAndRoomQueue(t *testing.T) {
 		if r := <-ninth; r.Code != "DEVICE_BUSY" || r.Outcome != OutcomeNotSent {
 			t.Fatalf("ninth result %+v", r)
 		}
-		close(release)
+		unblock()
 		<-first
 		synctest.Wait()
 		if len(c.actionSlots) != 0 {

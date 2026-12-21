@@ -62,9 +62,20 @@ func holdAction(t *testing.T, h *yandexHarness) (<-chan string, func()) {
 
 func postAsync(h *yandexHarness, body, id, token string) <-chan string {
 	done := make(chan string, 1)
+	req := h.request("POST", actionPath, body, id, token)
 	go func() {
-		code, _, data := h.do("POST", actionPath, body, id, token)
-		done <- fmt.Sprintf("%d %s", code, data)
+		resp, err := h.pubClient.Do(req)
+		if err != nil {
+			done <- "request failed"
+			return
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			done <- "read failed"
+			return
+		}
+		done <- fmt.Sprintf("%d %s", resp.StatusCode, data)
 	}()
 	return done
 }
@@ -168,7 +179,7 @@ func TestInterruptAfterDispatch(t *testing.T) {
 	awaitAction(t, sent)
 	h.stop()
 	release()
-	if got := awaitAction(t, result); strings.Contains(got, "DONE") {
+	if got := awaitAction(t, result); got != "503 " && got != "401 " {
 		t.Fatal(got)
 	}
 	for range 2 {
@@ -216,5 +227,79 @@ func TestActionRotationAfterDispatch(t *testing.T) {
 	}
 	if status, _, body := h.do("POST", actionPath, strings.Replace(delta, `"value":2`, `"value":0`, 1), "rotate", next); status != 200 || !strings.Contains(string(body), "DONE") {
 		t.Fatal("new link inherited old ledger", status, string(body))
+	}
+}
+
+func TestActionReadbackRevocationKeepsNarrowing(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revoke=%t", revoke), func(t *testing.T) {
+			token := randomAccessToken()
+			h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+			h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+			h.waitReady()
+			before := h.a.savedApproval("living-heat")
+			read := make(chan string, 1)
+			release := make(chan struct{})
+			defer close(release)
+			service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "POST" {
+					io.WriteString(w, `[{"entity_id":"climate.living_room","state":"heat","attributes":{"max_temp":23,"temperature":21}}]`)
+					return
+				}
+				read <- r.URL.Path
+				if revoke {
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return
+				}
+				io.WriteString(w, `{"entity_id":"climate.living_room","state":"heat","attributes":{"temperature":23}}`)
+			})
+			h.service.Store(&service)
+			result := postAsync(h, delta, "narrow", token)
+			if got := awaitAction(t, read); got != "/api/states/climate.living_room" {
+				t.Fatal(got)
+			}
+			if revoke {
+				if err := h.a.grants.RevokeLocal(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := awaitAction(t, result)
+			live, ok := h.a.ha.ThermostatApproval("living-heat")
+			v, err := h.a.store.Read(t.Context())
+			if err != nil || !ok || live == before || live != v.Data.Approvals["living-heat"] {
+				t.Errorf("narrowing not durable: live %+v saved %+v err %v", live, v.Data.Approvals["living-heat"], err)
+			}
+			if revoke {
+				if got != "401 " || v.Data.Grant != nil || len(v.Data.Requests) > 0 {
+					t.Fatal("revoked action", got)
+				}
+			} else if !strings.Contains(got, "DONE") {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestInterruptBeforeDispatch(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	before := h.restCalls.Load()
+	// End the admitted request at the durable boundary before starting
+	// the HA workers. A clean restart cannot distinguish it from a sent POST.
+	h.a.grants.User(func(_ http.ResponseWriter, r *http.Request, id oauth.Identity) {
+		record := newReservation(h.a)
+		if err := h.a.reserveAction(r.Context(), id, &record); err != nil {
+			t.Fatal(err)
+		}
+	})(httptest.NewRecorder(), h.request("POST", actionPath, delta, "test", token))
+	h.stop()
+	retryAfterRestart(t, h, token, "test", delta, 200, "DEVICE_UNREACHABLE")
+	if h.restCalls.Load() != before {
+		t.Fatal("unexpected HA request")
 	}
 }

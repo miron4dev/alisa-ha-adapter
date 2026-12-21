@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -158,7 +159,12 @@ func (a *adapter) runAction(ctx context.Context, id oauth.Identity, commands []c
 		})
 	}
 	group.Wait()
-	if err := a.persistLimits(ctx); err != nil {
+	// An accepted POST can narrow the installation's safety limits even
+	// when the user disconnects or revokes the grant during readback.
+	// Only the local approval update survives request cancellation.
+	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+	defer stopSave()
+	if err := a.persistLimits(saveCtx); err != nil {
 		return err
 	}
 	for _, cmd := range commands {

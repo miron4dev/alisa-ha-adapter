@@ -166,7 +166,7 @@ func newYandexHarness(t *testing.T, devices []config.Device, stateDir, instDir s
 	h.unit.Store(haUnit)
 	h.ha = simulator.New("ha-secret", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.restCalls.Add(1)
-		if handler := h.service.Load(); handler != nil && r.URL.Path == "/api/services/climate/set_temperature" {
+		if handler := h.service.Load(); handler != nil && r.URL.Path != "/api/config" {
 			(*handler)(w, r)
 			return
 		}
