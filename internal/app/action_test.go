@@ -10,6 +10,7 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,7 +183,7 @@ func TestInterruptAfterDispatch(t *testing.T) {
 	awaitAction(t, sent)
 	h.stop()
 	release()
-	if got := awaitAction(t, result); got != "503 " && got != "401 " {
+	if got := awaitAction(t, result); got != "503 " {
 		t.Fatal(got)
 	}
 	for range 2 {
@@ -355,4 +356,157 @@ func TestPendingInvalidValue(t *testing.T) {
 	})(httptest.NewRecorder(), h.request("POST", actionPath, body, "invalid", token))
 	h.stop()
 	retryAfterRestart(t, h, token, "invalid", body, 200, "INVALID_VALUE")
+}
+
+// A writer stalls after a confirmed POST with narrower limits. The HTTP
+// response must not wait for disk, the new installation limit must survive
+// both deadlines, and the unfinalized reservation stays pending.
+func TestActionDeadlineDuringNarrowing(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	before := h.a.savedApproval("living-heat")
+	blocked, release := make(chan struct{}), make(chan struct{})
+	unlock := sync.OnceFunc(func() { close(release) })
+	defer unlock()
+	var posts atomic.Int32
+	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			t.Error("unexpected HA call")
+			return
+		}
+		posts.Add(1)
+		go func() {
+			_ = h.a.store.Update(t.Context(), func(*storage.Data) error { close(blocked); <-release; return errUnchangedActions })
+		}()
+		<-blocked
+		io.WriteString(w, `[{"entity_id":"climate.living_room","state":"heat","attributes":{"max_temp":23,"temperature":23}}]`)
+	})
+	h.service.Store(&service)
+	start := time.Now()
+	result := postAsync(h, delta, "slow-store", token)
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("POST did not reach HA")
+	}
+	select {
+	case got := <-result:
+		if got != "503 " {
+			t.Errorf("unexpected timeout reply %q", got)
+		}
+	case <-time.After(time.Until(start.Add(2300 * time.Millisecond))):
+		t.Error("public response blocked on writer")
+	}
+	// Keep the writer busy past both the public deadline and local save window.
+	<-time.After(time.Until(start.Add(2200 * time.Millisecond)))
+	unlock()
+	if status, _, body := h.do("POST", actionPath, delta, "slow-store", token); status != 200 || !strings.Contains(string(body), "DEVICE_UNREACHABLE") {
+		t.Fatal("unsafe repeat", status, string(body))
+	}
+	live, ok := h.a.ha.ThermostatApproval("living-heat")
+	v, err := h.a.store.Read(t.Context())
+	if !ok || err != nil || before == live || v.Data.Approvals["living-heat"] != live {
+		t.Fatal("narrower approval missing from durable state", err)
+	}
+	if posts.Load() != 1 || len(v.Data.Requests) != 1 || !v.Data.Requests[0].Pending {
+		t.Fatalf("expected 1 post and pending reservation, got posts=%d reqs=%+v", posts.Load(), v.Data.Requests)
+	}
+}
+
+// Store contention longer than actionSaveWindow but well within the public
+// two-second deadline must still commit both narrower limits and DONE.
+func TestActionContentionWithinPublicDeadline(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	before := h.a.savedApproval("living-heat")
+	blocked, release := make(chan struct{}), make(chan struct{})
+	unlock := sync.OnceFunc(func() { close(release) })
+	defer unlock()
+	service := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			t.Error("unexpected HA call")
+			return
+		}
+		go func() {
+			_ = h.a.store.Update(t.Context(), func(*storage.Data) error { close(blocked); <-release; return errUnchangedActions })
+		}()
+		<-blocked
+		io.WriteString(w, `[{"entity_id":"climate.living_room","state":"heat","attributes":{"max_temp":23,"temperature":23}}]`)
+	})
+	h.service.Store(&service)
+	start := time.Now()
+	result := postAsync(h, delta, "contended-store", token)
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("POST did not reach HA")
+	}
+	<-time.After(650 * time.Millisecond)
+	unlock()
+	got := awaitAction(t, result)
+	if time.Since(start) > 2*time.Second || !strings.HasPrefix(got, "200 ") || !strings.Contains(got, `"status":"DONE"`) {
+		t.Fatalf("expected 200 DONE within deadline, got %q in %v", got, time.Since(start))
+	}
+	live, ok := h.a.ha.ThermostatApproval("living-heat")
+	v, err := h.a.store.Read(t.Context())
+	if !ok || err != nil || before == live || v.Data.Approvals["living-heat"] != live || len(v.Data.Requests) != 1 || v.Data.Requests[0].Pending {
+		t.Fatalf("expected committed approval and DONE ledger: ok=%t err=%v reqs=%+v", ok, err, v.Data.Requests)
+	}
+}
+
+// A second action for the same thermostat that exhausts its budget while the
+// first write still holds the per-thermostat lock must return DEVICE_BUSY.
+func TestActionBusy(t *testing.T) {
+	token := randomAccessToken()
+	h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
+	h.ha.Reset([]simulator.Session{{Frames: []simulator.Frame{householdFrame()}}})
+	h.waitReady()
+	sent, release := holdAction(t, h)
+	transport := h.pubClient.Transport.(*http.Transport)
+	transport.ExpectContinueTimeout = 2 * time.Second
+	// Start the queued request first with a delayed upload so its HA budget
+	// expires before the holder's budget while waiting on execLock.
+	continued := make(chan struct{}, 1)
+	trace := &httptrace.ClientTrace{Got100Continue: func() {
+		continued <- struct{}{}
+		<-time.After(400 * time.Millisecond)
+	}}
+	busyReq := h.request("POST", actionPath, strings.Replace(delta, `"value":2`, `"value":1`, 1), "busy-waiter", token)
+	busyReq.Header.Set("Expect", "100-continue")
+	busyDone := make(chan string, 1)
+	go func() {
+		resp, err := h.pubClient.Do(busyReq.WithContext(httptrace.WithClientTrace(busyReq.Context(), trace)))
+		if err != nil {
+			busyDone <- "request failed"
+			return
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			busyDone <- "read failed"
+			return
+		}
+		busyDone <- fmt.Sprintf("%d %s", resp.StatusCode, data)
+	}()
+	select {
+	case <-continued:
+	case <-time.After(time.Second):
+		t.Fatal("queued request did not start upload")
+	}
+	<-time.After(150 * time.Millisecond)
+	first := postAsync(h, delta, "busy-holder", token)
+	awaitAction(t, sent)
+	gotBusy := awaitAction(t, busyDone)
+	release()
+	gotFirst := awaitAction(t, first)
+	if !strings.HasPrefix(gotBusy, "200 ") || !strings.Contains(gotBusy, `"error_code":"DEVICE_BUSY"`) {
+		t.Fatalf("expected DEVICE_BUSY, got %q", gotBusy)
+	}
+	if !strings.HasPrefix(gotFirst, "200 ") || !strings.Contains(gotFirst, `"status":"DONE"`) || len(sent) != 0 {
+		t.Fatalf("expected holder DONE with no second POST, got %q", gotFirst)
+	}
 }

@@ -78,7 +78,7 @@ func TestActionCancellationStatus(t *testing.T) {
 // The confirmed POST changes the descriptor. Hold the discovery signal
 // between worker completion and the ledger commit, after HA has returned.
 func TestActionCancellationAfterConfirmation(t *testing.T) {
-	for _, stage := range []string{"disconnect", "revoke"} {
+	for _, stage := range []string{"disconnect", "public-disconnect", "revoke"} {
 		t.Run(stage, func(t *testing.T) {
 			token := randomAccessToken()
 			h := newYandexHarness(t, loadExampleDevices(t, "household"), "", "", true, token, "")
@@ -105,7 +105,18 @@ func TestActionCancellationAfterConfirmation(t *testing.T) {
 			req := h.request("POST", actionPath, delta, "confirmed", token).WithContext(ctx)
 			first := httptest.NewRecorder()
 			done := make(chan struct{})
-			go func() { defer close(done); h.a.grants.User(h.a.action)(first, req) }()
+			if stage == "public-disconnect" {
+				go func() {
+					defer close(done)
+					resp, err := h.pubClient.Do(req)
+					if err == nil {
+						_ = resp.Body.Close()
+						t.Errorf("expected client disconnect error, got %d", resp.StatusCode)
+					}
+				}()
+			} else {
+				go func() { defer close(done); h.a.grants.User(h.a.action)(first, req) }()
+			}
 			awaitAction(t, confirmed)
 			retry := postAsync(h, delta, "confirmed", token)
 			if stage == "revoke" {
@@ -118,8 +129,17 @@ func TestActionCancellationAfterConfirmation(t *testing.T) {
 			close(release)
 			<-done
 			got := awaitAction(t, retry)
-			if first.Body.Len() != 0 || h.restCalls.Load() != before+1 {
-				t.Error("stale reply or duplicate write")
+			if h.restCalls.Load() != before+1 {
+				t.Error("duplicate write")
+			}
+			if stage == "public-disconnect" {
+				if !strings.HasPrefix(got, "200 ") || !strings.Contains(got, "DONE") {
+					t.Fatalf("public disconnected retry %s", got)
+				}
+				return
+			}
+			if first.Body.Len() != 0 {
+				t.Error("stale reply")
 			}
 			if stage == "revoke" {
 				if first.Code != 401 || first.Header().Get("WWW-Authenticate") != "Bearer" || got != "401 " {

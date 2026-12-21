@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -36,6 +37,7 @@ var methods = map[string][]string{
 }
 
 type handler struct {
+	actions  sync.WaitGroup
 	requests *budget
 	links    linkLimits
 	next     http.Handler
@@ -95,7 +97,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.reject(r, status)
 		return
 	}
-	defer h.requests.release(peer)
+	release := func() { h.requests.release(peer) }
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if len(allow) == 0 {
 		out.reject(r, 404)
 		return
@@ -125,6 +132,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodHead {
 		out.WriteHeader(200)
+		return
+	}
+	if path == actionPath {
+		// Transfer the existing peer and global slot to the worker. A slow
+		// disk must not let successive HTTP timeouts admit unbounded work.
+		finish := release
+		release = nil
+		h.serveAction(out, r, id, finish)
 		return
 	}
 	h.next.ServeHTTP(out, r)

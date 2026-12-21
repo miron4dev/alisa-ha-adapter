@@ -97,9 +97,12 @@ func (p *project) interruptAction(ctx context.Context) error {
 		_ = cmd.Wait()
 		return errMismatch
 	}
-	_, stopErr := p.stop(ctx, false)
+	logs, stopErr := p.stop(ctx, false)
 	if err := cmd.Wait(); err != nil {
 		return err
 	}
-	return stopErr
+	if stopErr != nil {
+		return stopErr
+	}
+	return checkNoAuthLeaks(logs, "")
 }

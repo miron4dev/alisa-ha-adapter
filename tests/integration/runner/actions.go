@@ -286,6 +286,11 @@ func (a heating) grid() error {
 	if err := a.write("example-42", increase, "23"); err != nil {
 		return err
 	}
+	if err := awaitQueryMatch(a.client, a.Access, `{"devices":[{"id":"living-air"}]}`,
+		`{"request_id":"poll-1","payload":{"devices":[{"id":"living-air","properties":[{"type":"devices.properties.float","state":{"instance":"temperature","value":20.4}},{"type":"devices.properties.float","state":{"instance":"humidity","value":50}},{"type":"devices.properties.float","state":{"instance":"co2_level","value":550}}]}]}}`,
+	); err != nil {
+		return err
+	}
 	if err := a.single("example-42", increase, "DONE"); err != nil {
 		return err
 	}
@@ -449,7 +454,7 @@ func (a heating) interrupt() error {
 	done := make(chan error, 1)
 	go func() {
 		status, _, body, err := yandexReq(a.client, "POST", actionPath, batch(item(heatID, increase)), "interrupt", a.Access)
-		if err != nil || status != 503 && status != 401 || len(body) != 0 {
+		if err != nil || status != 503 || len(body) != 0 {
 			done <- errWrite
 			return
 		}

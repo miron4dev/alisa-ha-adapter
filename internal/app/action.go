@@ -187,15 +187,18 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 func (a *adapter) completeReserved(ctx, budget context.Context, id oauth.Identity, commands []command, record *storage.Request) error {
 	// An accepted POST can narrow the installation's safety limits even
 	// when the user disconnects or revokes the grant during readback.
-	// Share a bounded local save window with the result commit. HA
-	// operations and the response always use the original request.
+	// The public response can time out while a writer is busy. Keep the
+	// installation save under the server drain, independent of both the
+	// HTTP deadline and grant lifetime. Give the ledger at least the
+	// remaining public deadline or a bounded local window.
+	local := context.WithoutCancel(ctx)
 	saveUntil := time.Now().Add(actionSaveWindow)
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(saveUntil) {
+	if deadline, ok := ctx.Deadline(); ok && deadline.After(saveUntil) {
 		saveUntil = deadline
 	}
-	saveCtx, stopSave := context.WithDeadline(context.WithoutCancel(ctx), saveUntil)
+	saveCtx, stopSave := context.WithDeadline(local, saveUntil)
 	defer stopSave()
-	if err := a.persistLimits(saveCtx); err != nil {
+	if err := a.persistLimits(local); err != nil {
 		return err
 	}
 	// Dispatch also denies a canceled handoff. Preserve confirmed siblings

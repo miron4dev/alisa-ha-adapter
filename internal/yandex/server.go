@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log"
 	"log/slog"
@@ -23,6 +24,7 @@ const reloadRetryDelay = 100 * time.Millisecond
 // and an OAuth-protected application. Only Serve opens admission.
 type Server struct {
 	http         *http.Server
+	handler      *handler
 	connections  *budget
 	files        config.TLS
 	current      atomic.Pointer[tls.Certificate]
@@ -41,6 +43,7 @@ func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Serv
 		files:       config.TLS{CertFile: cfg.TLS.CertFile, KeyFile: cfg.TLS.KeyFile},
 		log:         logger,
 		connections: newBudget(64),
+		handler:     newHandler(next, logger),
 	}
 	initial := cfg.TLS.Certificate
 	s.current.Store(&initial)
@@ -50,7 +53,7 @@ func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Serv
 	protocols.SetHTTP1(true)
 	s.http = &http.Server{
 		Addr:      cfg.Listen,
-		Handler:   newHandler(next, logger),
+		Handler:   s.handler,
 		Protocols: protocols,
 		TLSConfig: &tls.Config{
 			MinVersion:     tls.VersionTLS12,
@@ -127,7 +130,25 @@ func (s *Server) Serve(listener net.Listener) error {
 
 // Shutdown gracefully stops accepting new connections and waits for active
 // requests within ctx.
-func (s *Server) Shutdown(ctx context.Context) error { return s.http.Shutdown(ctx) }
+func (s *Server) Shutdown(ctx context.Context) error {
+	err := s.http.Shutdown(ctx)
+	// No HTTP handler can start another action after http.Server.Shutdown
+	// drains active handlers, even if closing the listener returned an error.
+	if ctx.Err() != nil {
+		if err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	done := make(chan struct{})
+	go func() { s.handler.actions.Wait(); close(done) }()
+	select {
+	case <-done:
+		return err
+	case <-ctx.Done():
+		return errors.Join(err, ctx.Err())
+	}
+}
 
 type limitedListener struct {
 	net.Listener
