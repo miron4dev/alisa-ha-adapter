@@ -1,6 +1,6 @@
 # Operator Runbook
 
-> These instructions configure the current direct HA client. For the proposed DMZ and private Gateway, review the [network rollout and rollback plan](network.md#rollout-and-recovery) and [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md). Do not place the current HA credential in the proposed DMZ or publish this image as a Gateway client.
+> **Deployment boundary.** The current image holds the HA token and connects directly to HA. Do not deploy it in the proposed DMZ or expose it to the internet for that profile. Use these steps in a trusted, isolated environment. Public rollout requires a Gateway-capable build, the [network controls](network.md#mandatory-firewall-controls) and [acceptance evidence](acceptance.md#segmented-deployment-review) in [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md).
 
 This runbook covers host setup, initialization, live checks, daily health monitoring, TLS rotation, upgrades, backups, and offline recovery for `alisa-ha-adapter`.
 
@@ -59,17 +59,19 @@ docker compose -f compose.yaml run --rm adapter check --config /etc/alisa-ha-ada
 
 ### Step 4: Start the Adapter
 
-`compose.yaml` defaults to `serve --config /etc/alisa-ha-adapter/adapter.yaml` and deliberately omits `ports:` so host port binding matches your VM firewall/NAT setup. Publish container port `8443` via a local `compose.override.yaml` outside Git (for example `ports: ["443:8443"]` or `ports: ["8443:8443"]`), then start the container:
+`compose.yaml` defaults to `serve --config /etc/alisa-ha-adapter/adapter.yaml` and deliberately omits published ports. For private checks start the direct client without an override. Keep public forwarding closed. If an isolated test harness needs container TCP 8443, constrain it to the test network and verify the resulting exposure.
 
 ```sh
-docker compose -f compose.yaml -f /path/to/compose.override.yaml up -d
+docker compose -f compose.yaml up -d
 ```
 
 For local runs outside Compose, set `ALISA_HA_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user for `serve`, `health`, `link` and `revoke`.
 
 ### Browser authorization
 
-Configure the private skill to use `/oauth/authorize` for consent and `/oauth/token` for both exchange and refresh. Use the same registered client ID and secret as the adapter. Approval alone leaves the existing link unchanged. After the broker exchanges the code, check `health` for `"linked": true`. Device handlers are still pending.
+The private startup above cannot receive broker traffic. Exercise this flow with an isolated test broker, or with a real private skill only after the selected deployment passes its ingress prerequisites. Do not open the direct client for the proposed DMZ.
+
+Configure the broker to use `/oauth/authorize` for consent and `/oauth/token` for both exchange and refresh. Use the same registered client ID and secret as the adapter. Approval alone leaves the existing link unchanged. After the broker exchanges the code, check `health` for `"linked": true`.
 
 Run this command in a private, unrecorded terminal against the running container. The CLI refuses files, pipes and other non-terminal output before it contacts the adapter. A wrapper that allocates a pseudo-terminal can still record the code. Avoid logged sessions and output redirection.
 
@@ -87,7 +89,7 @@ The window closes after ten minutes, five incorrect entries across all browsers,
 
 ### Revoking access
 
-If unlink delivery is uncertain or a credential may have leaked, run the following command against the running adapter. It uses the private Unix socket and works with HA and Yandex offline.
+If unlink delivery is uncertain or a credential may have leaked and the running adapter is still trusted, use its private Unix socket. This works with HA and Yandex offline. If the guest may be compromised, [isolate it externally](../SECURITY.md#secret-exposure--incident-response). Its own confirmation cannot establish containment.
 
 ```sh
 docker compose -f compose.yaml exec -T adapter alisa-ha-adapter revoke
@@ -181,7 +183,7 @@ Run offline recovery after any interrupted revocation, torn commit, corrupted st
    docker compose -f compose.yaml run --rm adapter recover --config /etc/alisa-ha-adapter/adapter.yaml
    ```
    Type `RECOVER` and press Enter when prompted. The command invalidates the old `installation.json` first, clears leftover `.tmp` files, creates a fresh installation ID with empty unlinked state (`marker: "clean"`), and verifies both files without making any network calls.
-4. **Verify and resume:** Reconnect the VM to the network, run `check`, start `serve`, verify `health` reports `ready: true`, `linked: false`, and `callback_backlog: 0`, then re-link the household skill.
+4. **Verify and resume:** For any incident in the segmented deployment, skip this step and return to [containment and verification](network.md#suspected-guest-compromise). For direct-client recovery, proceed only from a trusted host and image after isolation and any necessary credential rotation. Verify the approved mappings and narrowest trusted limits independently before resuming. Reconnect the VM to the network, run `check`, start `serve`, verify `health` reports `ready: true`, `linked: false`, and `callback_backlog: 0`, then re-link the household skill.
 
 ---
 

@@ -22,7 +22,9 @@ V1 excludes separate account links, multiple homes per instance, thermostat powe
 
 ## 2. System boundary
 
-> The following boundary remains authoritative for v1. [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md) proposes a [segmented deployment](network.md) that would change HA credential ownership and final dispatch authorization. Gateway support remains outside this contract.
+> The following boundary remains authoritative for v1. The direct client holds the HA credential and cannot serve as the public adapter in the [segmented deployment](network.md). [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md) proposes a private Gateway with independent authorization. The current binary implements no such protocol.
+
+Before adopting that design, specify how both processes preserve [installation and device bindings](#authorization-across-configuration-changes), final authorization at HA handoff, monotonic limits and durable deduplication. The Gateway endpoint alone cannot identify the HA installation. Define independent client revocation and require [segmented deployment evidence](acceptance.md#segmented-deployment-review) before exposing that profile.
 
 ```mermaid
 flowchart TD
