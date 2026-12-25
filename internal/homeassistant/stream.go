@@ -44,6 +44,7 @@ type stream struct {
 // Snapshot readers remain independent of requests in flight.
 func (s *stream) publish(next *liveSnapshot) {
 	s.dispatch.Lock()
+	defer s.dispatch.Unlock()
 	if next == nil || next.generation != s.unitGen {
 		s.unitGen = 0
 		s.unit = ""
@@ -52,7 +53,14 @@ func (s *stream) publish(next *liveSnapshot) {
 		ts.onPublish(entity, next)
 	}
 	s.latest.Store(next)
-	s.dispatch.Unlock()
+}
+
+// DispatchBarrier waits for any in-flight pre-write guard holding
+// stream.dispatch.RLock() to finish before returning.
+func (c *Client) DispatchBarrier() {
+	c.stream.dispatch.Lock()
+	//lint:ignore SA2001 Intentional RWMutex write-lock barrier waiting for active pre-write readers.
+	c.stream.dispatch.Unlock() //nolint:staticcheck,gocritic // Intentional empty critical section acting as an RWMutex barrier.
 }
 
 type liveSnapshot struct {
