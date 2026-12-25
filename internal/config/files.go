@@ -25,10 +25,6 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	c.HomeAssistant.Token, err = readSecret("home_assistant.token_file", c.HomeAssistant.TokenFile)
-	if err != nil {
-		return nil, err
-	}
 	c.Yandex.NotifyToken, err = readSecret("yandex.notify_token_file", c.Yandex.NotifyTokenFile)
 	if err != nil {
 		return nil, err
@@ -37,15 +33,33 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	ha, notify, oauth := c.HomeAssistant.Token, c.Yandex.NotifyToken, c.Yandex.OAuthClientSecret
-	if ha == notify || ha == oauth || notify == oauth {
-		return nil, errors.New("home_assistant.token_file, yandex.notify_token_file and yandex.oauth_client_secret_file must contain distinct credentials")
-	}
-
-	if c.HomeAssistant.CAFile != "" {
-		c.HomeAssistant.Roots, err = readRoots(c.HomeAssistant.CAFile)
+	notify, oauth := c.Yandex.NotifyToken, c.Yandex.OAuthClientSecret
+	if c.UsesBroker() {
+		if notify == oauth {
+			return nil, errors.New("yandex.notify_token_file and yandex.oauth_client_secret_file must contain distinct credentials")
+		}
+		c.Broker.Roots, err = readRootsField("broker.ca_file", c.Broker.CAFile)
 		if err != nil {
 			return nil, err
+		}
+		c.Broker.Certificate, err = c.Broker.LoadClientCertificate()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		c.HomeAssistant.Token, err = readSecret("home_assistant.token_file", c.HomeAssistant.TokenFile)
+		if err != nil {
+			return nil, err
+		}
+		ha := c.HomeAssistant.Token
+		if ha == notify || ha == oauth || notify == oauth {
+			return nil, errors.New("home_assistant.token_file, yandex.notify_token_file and yandex.oauth_client_secret_file must contain distinct credentials")
+		}
+		if c.HomeAssistant.CAFile != "" {
+			c.HomeAssistant.Roots, err = readRootsField("home_assistant.ca_file", c.HomeAssistant.CAFile)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	c.TLS.Certificate, err = c.TLS.LoadCertificate()

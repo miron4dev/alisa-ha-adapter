@@ -46,18 +46,32 @@ func (a *adapter) health(ctx context.Context) report {
 	var h report
 	if obs := a.status.Load(); obs != nil {
 		h = obs.report
-		h.Snapshot = obs.generation != 0 && obs.generation == a.ha.Snapshot().Generation()
-		if !h.Snapshot {
+		if a.broker != nil {
+			snap, confirmed := a.brokerSnapshot()
+			h.Snapshot = confirmed && snap != nil && snap.Ready && obs.generation != 0 && obs.generation == snap.Generation
 			h.Sources = nil
+		} else {
+			h.Snapshot = obs.generation != 0 && obs.generation == a.ha.Snapshot().Generation()
+			if !h.Snapshot {
+				h.Sources = nil
+			}
 		}
 	}
 	h.Live = true
 	h.NotifyCredential = "unknown"
-	h.Connected, h.Credential = a.ha.StreamStatus()
-	if h.Credential == "rejected" {
-		h.Fault = "ha_unauthorized"
-		h.Snapshot = false
-		h.Sources = nil
+	if a.broker != nil {
+		h.Connected, h.Credential = a.broker.StreamStatus()
+		if h.Credential == "rejected" {
+			h.Fault = "broker_unauthorized"
+			h.Snapshot = false
+		}
+	} else {
+		h.Connected, h.Credential = a.ha.StreamStatus()
+		if h.Credential == "rejected" {
+			h.Fault = "ha_unauthorized"
+			h.Snapshot = false
+			h.Sources = nil
+		}
 	}
 	if !h.Snapshot && h.Fault == "" {
 		h.Fault = "snapshot_pending"

@@ -236,6 +236,64 @@ func Compile(devices []config.Device) (*Registry, error) {
 	return r, nil
 }
 
+// CompileLogical builds a logical-only Registry for DMZ Broker mode with zero
+// Home Assistant entities, selectors, or thermostat limits, while still running
+// the worst-case 5,000-byte discovery preflight (ADR-0007 §1).
+func CompileLogical(devices []config.Device) (*Registry, error) {
+	if len(devices) < 1 || len(devices) > MaxDevices {
+		return nil, fmt.Errorf("devices: expected 1 to %d devices", MaxDevices)
+	}
+	r := &Registry{byID: make(map[string]*Device), dependents: make(map[string][]string)}
+	for _, c := range devices {
+		if c.ID == "" || c.Name == "" || c.Room == "" {
+			return nil, errors.New("devices: id, name and room are required")
+		}
+		if r.byID[c.ID] != nil {
+			return nil, fmt.Errorf("duplicate device id %s", c.ID)
+		}
+		if c.Entity != "" || c.Min != "" || c.Max != "" || c.Step != "" || c.Properties != nil {
+			return nil, fmt.Errorf("device %s: broker mode forbids HA entity, limits, and selector mappings", c.ID)
+		}
+		d := &Device{id: c.ID, name: c.Name, room: c.Room}
+		switch c.Type {
+		case config.Thermostat:
+			if len(c.LogicalProperties) != 0 {
+				return nil, fmt.Errorf("device %s: thermostat cannot have properties", c.ID)
+			}
+			d.typ = Thermostat
+		case config.ClimateSensor:
+			if len(c.LogicalProperties) == 0 {
+				return nil, fmt.Errorf("device %s: sensor.climate requires properties", c.ID)
+			}
+			want := make(map[string]bool, len(c.LogicalProperties))
+			for _, p := range c.LogicalProperties {
+				if want[p] {
+					return nil, fmt.Errorf("device %s: duplicate property %s", c.ID, p)
+				}
+				want[p] = true
+			}
+			d.typ = ClimateSensor
+			for _, p := range properties {
+				if want[string(p)] {
+					d.readings = append(d.readings, Reading{Property: p})
+				}
+			}
+			if len(d.readings) != len(want) {
+				return nil, fmt.Errorf("device %s: properties allow only temperature, humidity and co2_level", c.ID)
+			}
+		default:
+			return nil, fmt.Errorf("device %s: type must be thermostat or sensor.climate", c.ID)
+		}
+		d.fingerprint = d.binding()
+		r.devices = append(r.devices, d)
+		r.byID[d.id] = d
+	}
+	if err := r.preflight(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 func compile(c config.Device) (*Device, error) {
 	d := &Device{id: c.ID, name: c.Name, room: c.Room}
 	switch c.Type {

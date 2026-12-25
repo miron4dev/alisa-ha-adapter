@@ -33,7 +33,13 @@ func (a *adapter) actionMapping(results map[string]storage.Outcome) storage.Dige
 	for _, d := range a.reg.Devices() {
 		key := deviceKey(d.ID())
 		if _, ok := results[key]; ok {
-			fingerprints[key] = d.Fingerprint()
+			fp := d.Fingerprint()
+			if a.broker != nil {
+				if bfp, ok := a.brokerMappingFP(d.ID()); ok {
+					fp += ":" + hex.EncodeToString(bfp[:])
+				}
+			}
+			fingerprints[key] = fp
 		}
 	}
 	h := sha256.New()
@@ -61,7 +67,10 @@ func (a *adapter) restoreActions(ctx context.Context) error {
 			if r.Discarded {
 				continue
 			}
-			if len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results) {
+			// In Broker mode before Broker confirms mapping_fp on /v1/stream,
+			// defer mapping-change discard until reconcileBrokerSnapshot runs,
+			// while still closing any crash-interrupted Pending entries.
+			if a.broker == nil && (len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results)) {
 				d.Requests[i] = storage.Request{ID: r.ID, Expires: r.Expires, ExpiresNanos: r.ExpiresNanos, Discarded: true}
 				changed = true
 			} else if r.Pending {

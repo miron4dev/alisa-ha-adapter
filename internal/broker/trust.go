@@ -655,6 +655,32 @@ func (tm *TrustManager) ReloadClientCAs(pool *x509.CertPool, rootDigests map[sto
 	return len(victims)
 }
 
+// CloseAllConnections severs all active and handshaking raw TCP connections
+// (including hijacked WebSocket streams) during Broker shutdown.
+func (tm *TrustManager) CloseAllConnections() {
+	type victim struct {
+		raw    net.Conn
+		cancel context.CancelFunc
+	}
+	var victims []victim
+	tm.admissionMu.Lock()
+	for raw, ac := range tm.active {
+		if ac.timer != nil {
+			ac.timer.Stop()
+		}
+		victims = append(victims, victim{raw: raw, cancel: ac.cancel})
+		delete(tm.active, raw)
+	}
+	for raw := range tm.handshaking {
+		victims = append(victims, victim{raw: raw})
+		delete(tm.handshaking, raw)
+	}
+	tm.admissionMu.Unlock()
+	for _, v := range victims {
+		severRawConn(v.raw, v.cancel)
+	}
+}
+
 // limitedListener bounds total pre-authentication TCP connections and tracks
 // raw net.Conn handles from Accept() until Close().
 type limitedListener struct {

@@ -91,6 +91,12 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 		writeAuthError(r.Context(), w, err)
 		return
 	}
+	if a.broker != nil {
+		if _, confirmed := a.brokerConfirmed(); !confirmed {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+	}
 	a.descriptorMu.Lock()
 	approvals, changed, err := a.syncLimits(r.Context())
 	if err != nil {
@@ -164,11 +170,18 @@ func (a *adapter) query(w http.ResponseWriter, r *http.Request, id oauth.Identit
 			return
 		}
 	}
-	snap, unit := a.ha.LiveSnapshot()
-	live := snap.Climate(unit)
 	results := make([]queryDevice, 0, len(req.Devices))
-	for _, item := range req.Devices {
-		results = append(results, a.mapQueryDevice(item.ID, live))
+	if a.broker != nil {
+		snap, _ := a.brokerSnapshot()
+		for _, item := range req.Devices {
+			results = append(results, a.mapBrokerQueryDevice(item.ID, snap))
+		}
+	} else {
+		snap, unit := a.ha.LiveSnapshot()
+		live := snap.Climate(unit)
+		for _, item := range req.Devices {
+			results = append(results, a.mapQueryDevice(item.ID, live))
+		}
 	}
 	body, err := encodeQueryResponse(reqID, results)
 	if errors.Is(err, device.ErrTooLarge) {

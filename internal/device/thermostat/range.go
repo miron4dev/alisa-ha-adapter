@@ -345,15 +345,21 @@ func Ranges(r *device.Registry, approvals map[string]Approval) device.Ranges {
 		if err != nil {
 			return device.Range{}, false
 		}
-		_, limits, ok := d.Thermostat()
+		entity, limits, ok := d.Thermostat()
 		if !ok {
 			return device.Range{}, false
+		}
+		a := approvals[id]
+		if entity == "" && limits == (device.Limits{}) {
+			// Logical-only thermostat in DMZ Broker mode: Broker owns household
+			// limits and supplies the validated approval.
+			_, err := a.Validate(a.Limits)
+			return a.Range, err == nil
 		}
 		lo, hi, step, err := parseLimits(limits)
 		if err != nil {
 			return device.Range{}, false
 		}
-		a := approvals[id]
 		g, err := a.restore(lo, hi, step)
 		return a.Range, err == nil && g.step != nil
 	}

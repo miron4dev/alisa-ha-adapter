@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 )
 
 func runtimeDir(t *testing.T) string {
@@ -61,11 +63,11 @@ func TestControl(t *testing.T) {
 			pins <- value
 		}
 		close(pins)
-		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func(context.Context) string { return <-pins }, func(context.Context) error {
+		s := controlServer(func(context.Context) report { return report{Live: true, Ready: ready} }, func(context.Context) string { return <-pins }, func(context.Context) (oauth.DrainReport, error) {
 			if ready {
-				return nil
+				return oauth.DrainReport{}, nil
 			}
-			return storageFailure
+			return oauth.DrainReport{}, storageFailure
 		})
 		ln, err := lock.listen(t.Context())
 		if err != nil {

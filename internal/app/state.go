@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -19,14 +20,18 @@ import (
 )
 
 type adapter struct {
-	reg      *device.Registry
-	ha       *homeassistant.Client
-	store    *storage.Store
-	identity storage.Digest
-	grants   *oauth.Service
-	public   *yandex.Server
-	log      *slog.Logger
-	status   atomic.Pointer[observation]
+	cfg              *config.Config
+	reg              *device.Registry
+	ha               *homeassistant.Client
+	broker           *broker.Client
+	brokerState      *brokerRuntimeState
+	store            *storage.Store
+	adapterInstallID storage.Digest
+	identity         storage.Digest
+	grants           *oauth.Service
+	public           *yandex.Server
+	log              *slog.Logger
+	status           atomic.Pointer[observation]
 
 	actions sync.Map // actionKey -> completion channel
 	savedMu sync.Mutex
@@ -45,9 +50,43 @@ func binding(c *config.Config, id storage.Digest) storage.Digest {
 }
 
 func (a *adapter) restore(ctx context.Context, c *config.Config) error {
+	a.cfg = c
 	v, err := a.store.Read(ctx)
 	if err != nil {
 		return err
+	}
+	a.adapterInstallID = v.InstallationID
+	if c.UsesBroker() {
+		if a.brokerState == nil {
+			a.brokerState = newBrokerRuntimeState()
+		}
+		if v.Data.BrokerInstallationFP != (storage.Digest{}) {
+			a.identity = brokerBinding(c, v.InstallationID, v.Data.BrokerInstallationFP)
+			a.brokerState.mu.Lock()
+			a.brokerState.installFP = v.Data.BrokerInstallationFP
+			a.brokerState.binding = a.identity
+			a.brokerState.mu.Unlock()
+		}
+		if g := v.Data.Grant; g != nil {
+			if a.identity == (storage.Digest{}) || a.identity != g.Binding || g.RefreshExpires <= time.Now().Unix() {
+				if err := a.store.Revoke(ctx, g.Generation); err != nil {
+					return err
+				}
+			}
+		}
+		if len(v.Data.Requests) > 0 {
+			if err := a.restoreActions(ctx); err != nil {
+				return err
+			}
+		}
+		a.savedMu.Lock()
+		a.saved = maps.Clone(v.Data.Approvals)
+		restored := maps.Clone(a.saved)
+		a.savedMu.Unlock()
+		if a.broker != nil {
+			a.broker.RestoreApprovals(restored)
+		}
+		return nil
 	}
 	a.identity = binding(c, v.InstallationID)
 	if g := v.Data.Grant; g != nil {
@@ -83,7 +122,14 @@ func (a *adapter) syncLimits(ctx context.Context) (map[string]thermostat.Approva
 	defer a.savedMu.Unlock()
 	next := make(map[string]thermostat.Approval)
 	for _, d := range a.reg.Devices() {
-		if approval, ok := a.ha.ThermostatApproval(d.ID()); ok {
+		var approval thermostat.Approval
+		var ok bool
+		if a.broker != nil {
+			approval, ok = a.broker.ThermostatApproval(d.ID())
+		} else if a.ha != nil {
+			approval, ok = a.ha.ThermostatApproval(d.ID())
+		}
+		if ok {
 			next[d.ID()] = approval
 		}
 	}

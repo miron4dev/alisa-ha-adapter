@@ -127,6 +127,20 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 	}
 	record.Payload = sha256.Sum256(data)
 	start := time.Now()
+	// In Broker mode, fail closed with DEVICE_UNREACHABLE (including cached
+	// action replays) while installation_fp is unconfirmed (ADR-0007 §4).
+	if a.broker != nil {
+		if _, confirmed := a.brokerConfirmed(); !confirmed {
+			a.logAction(ctx, start, reply, false)
+			body, merr := jsonv2.Marshal(reply)
+			if merr != nil || len(body) > device.MaxResponse {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			a.writeAuthorizedJSON(ctx, w, id, body)
+			return
+		}
+	}
 	err = a.runAction(ctx, id, commands, &record)
 	for _, cmd := range commands {
 		code := record.Results[cmd.key]
@@ -228,7 +242,16 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeUncertain, Code: string(uncertain), Err: storage.ErrInvalid}
 				}
 			}()
-			cmd.result = a.ha.ExecuteThermostatAction(budget, authorize, cmd.deviceID, cmd.req)
+			if a.broker != nil {
+				mapFP, ok := a.brokerMappingFP(cmd.deviceID)
+				if !ok {
+					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: string(uncertain)}
+					return
+				}
+				cmd.result = a.broker.ExecuteThermostatAction(budget, id, authorize, cmd.deviceID, mapFP, cmd.req)
+			} else {
+				cmd.result = a.ha.ExecuteThermostatAction(budget, authorize, cmd.deviceID, cmd.req)
+			}
 		})
 	}
 	group.Wait()

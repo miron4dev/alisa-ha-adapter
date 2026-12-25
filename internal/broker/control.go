@@ -819,6 +819,18 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 	defer cancelDrain()
 	stopWorkers()
 	_ = httpSrv.Shutdown(drainCtx)
+	// Allow finishing /v1/actions handlers to flush their terminal action_result
+	// frame (e.g. broker_storage_invalid) before severing hijacked sockets.
+	actionsDone := make(chan struct{})
+	go func() {
+		b.actionWG.Wait()
+		close(actionsDone)
+	}()
+	select {
+	case <-actionsDone:
+	case <-time.After(time.Second):
+	}
+	b.trust.CloseAllConnections()
 	_ = ctrlSrv.Shutdown(drainCtx)
 	b.audit.Close(drainCtx)
 	return fatalErr

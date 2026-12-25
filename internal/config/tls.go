@@ -46,7 +46,10 @@ func certificates(field string, data []byte) ([]*x509.Certificate, error) {
 }
 
 func readRoots(path string) (*x509.CertPool, error) {
-	const field = "home_assistant.ca_file"
+	return readRootsField("home_assistant.ca_file", path)
+}
+
+func readRootsField(field, path string) (*x509.CertPool, error) {
 	data, err := readFile(field, path, false)
 	if err != nil {
 		return nil, err
@@ -59,11 +62,77 @@ func readRoots(path string) (*x509.CertPool, error) {
 	now := time.Now()
 	for _, cert := range certs {
 		if !cert.IsCA || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
-			return nil, errors.New("home_assistant.ca_file: expected currently valid CA certificates")
+			return nil, fmt.Errorf("%s: expected currently valid CA certificates", field)
 		}
 		pool.AddCert(cert)
 	}
 	return pool, nil
+}
+
+// LoadClientCertificate validates the Adapter's mTLS client certificate and
+// private key for authenticating to the private HA Broker.
+func (b Broker) LoadClientCertificate() (tls.Certificate, error) {
+	cert, err := readFile("broker.client_cert_file", b.ClientCertFile, false)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	chain, err := certificates("broker.client_cert_file", cert)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	if !validClientChain(chain) {
+		return tls.Certificate{}, errors.New("broker.client_cert_file: expected a currently valid clientAuth certificate")
+	}
+	key, err := readFile("broker.client_key_file", b.ClientKeyFile, true)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	defer clear(key)
+	block, rest := nextPEM(bytes.TrimSpace(key))
+	if block == nil || len(rest) != 0 || (block.Type != "PRIVATE KEY" && block.Type != "RSA PRIVATE KEY" && block.Type != "EC PRIVATE KEY") {
+		return tls.Certificate{}, errors.New("broker.client_key_file: expected one unencrypted PEM private key")
+	}
+	pair, err := tls.X509KeyPair(cert, key)
+	if err != nil {
+		return tls.Certificate{}, errors.New("broker.client_cert_file and broker.client_key_file must form a matching PEM pair")
+	}
+	pair.Leaf = chain[0]
+	return pair, nil
+}
+
+func validClientChain(chain []*x509.Certificate) bool {
+	leaf := chain[0]
+	now := time.Now()
+	if leaf.IsCA || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+		return false
+	}
+	if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return false
+	}
+	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		return false
+	}
+	if len(chain) == 1 {
+		return true
+	}
+	opts := x509.VerifyOptions{
+		Roots: x509.NewCertPool(), Intermediates: x509.NewCertPool(),
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	opts.Roots.AddCert(chain[len(chain)-1])
+	for i := 1; i < len(chain)-1; i++ {
+		opts.Intermediates.AddCert(chain[i])
+	}
+	verified, err := leaf.Verify(opts)
+	if err != nil {
+		return false
+	}
+	for _, path := range verified {
+		if slices.EqualFunc(path, chain, (*x509.Certificate).Equal) {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadCertificate validates both the initial files and proposed replacements.

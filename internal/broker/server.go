@@ -78,6 +78,7 @@ type Broker struct {
 
 	actionSlots chan struct{}
 	checkSlots  chan struct{}
+	actionWG    sync.WaitGroup
 
 	fatalCh     chan struct{}
 	fatalOnce   sync.Once
@@ -797,6 +798,8 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
+	b.actionWG.Add(1)
+	defer b.actionWG.Done()
 	if !b.limits.AllowActionStart() {
 		b.audit.Refusal(ReasonRateLimited)
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -1131,7 +1134,6 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 		code = "DEVICE_BUSY"
 	}
 	if storeErr != nil {
-		b.triggerFatal("broker_store_failed")
 		kind = ErrKindBrokerStorageInvalid
 		outcome = OutcomeUncertain
 		code = "DEVICE_UNREACHABLE"
@@ -1149,6 +1151,9 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	cancelConn()
 	_ = conn.Close(websocket.StatusNormalClosure, "")
 	<-readerDone
+	if storeErr != nil {
+		b.triggerFatal("broker_store_failed")
+	}
 }
 
 func (b *Broker) persistActionState(ctx context.Context, deviceID string, appr thermostat.Approval, window []int64) error {

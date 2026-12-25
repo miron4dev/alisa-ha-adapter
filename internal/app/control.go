@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 )
 
 const controlSocketName = "control.sock"
@@ -174,7 +176,15 @@ func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
 	return conn, nil
 }
 
-func controlServer(health func(context.Context) report, openWindow func(context.Context) string, revoke func(context.Context) error) *http.Server {
+// RevokeReport is returned by POST /revoke when Broker-mode in-flight or
+// uncertain thermostat writes require operator verification (ADR-0007 §5.3).
+type RevokeReport struct {
+	Revoked   bool `json:"revoked"`
+	HandedOff int  `json:"handed_off_in_flight"`
+	Uncertain int  `json:"uncertain_in_flight"`
+}
+
+func controlServer(health func(context.Context) report, openWindow func(context.Context) string, revoke func(context.Context) (oauth.DrainReport, error)) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /revoke", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -182,11 +192,23 @@ func controlServer(health func(context.Context) report, openWindow func(context.
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if err := revoke(r.Context()); err != nil {
+		rep, err := revoke(r.Context())
+		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		if rep.HandedOff == 0 && rep.Uncertain == 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(RevokeReport{
+			Revoked:   true,
+			HandedOff: rep.HandedOff,
+			Uncertain: rep.Uncertain,
+		})
 	})
 	mux.HandleFunc("POST /link", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -248,14 +270,34 @@ func controlRequest(method, path string, limit int64) ([]byte, int, error) {
 
 // Revoke contacts only the owner-only Unix socket of the running adapter.
 func Revoke() error {
-	_, status, err := controlRequest(http.MethodPost, "/revoke", 0)
+	_, code, err := RevokeWithReport()
 	if err != nil {
 		return err
 	}
-	if status != http.StatusNoContent {
-		return errors.New("revocation not confirmed; check storage and offline recovery procedure")
+	if code != 0 {
+		return errors.New("revoked locally, but thermostat writes may still be in flight at Home Assistant; verify heating state directly")
 	}
 	return nil
+}
+
+// RevokeWithReport contacts only the owner-only Unix socket of the running
+// adapter and returns the ADR-0007 §5.3 exit code (0 clean, 3 revoked with
+// handed-off or uncertain in-flight writes, 1 failure).
+func RevokeWithReport() (RevokeReport, int, error) {
+	body, status, err := controlRequest(http.MethodPost, "/revoke", 4096)
+	if err != nil {
+		return RevokeReport{}, 1, err
+	}
+	if status == http.StatusNoContent && len(body) == 0 {
+		return RevokeReport{Revoked: true}, 0, nil
+	}
+	if status == http.StatusOK {
+		var rep RevokeReport
+		if json.Unmarshal(body, &rep) == nil && rep.Revoked && (rep.HandedOff > 0 || rep.Uncertain > 0) {
+			return rep, 3, nil
+		}
+	}
+	return RevokeReport{}, 1, errors.New("revocation not confirmed; check storage and offline recovery procedure")
 }
 
 // Health uses only the local socket, without loading config or opening storage.
