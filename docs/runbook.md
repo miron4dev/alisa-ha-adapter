@@ -1,6 +1,6 @@
 # Operator Runbook
 
-> **Deployment boundary.** The current image holds the HA token and connects directly to HA. Do not deploy it in the proposed DMZ or expose it to the internet for that profile. Use these steps in a trusted, isolated environment. Public rollout requires a Gateway-capable build, the [network controls](network.md#mandatory-firewall-controls) and [acceptance evidence](acceptance.md#segmented-deployment-review) in [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md).
+> **Deployment boundary.** The current image holds the HA token and connects directly to HA. Do not deploy it in the proposed DMZ or expose it to the internet for that profile. Use these steps in a trusted, isolated environment. Public rollout requires a Broker-capable build (`alisa-ha-broker`, planned CLI operations in [ADR-0007 §3](adr/0007-ha-broker-protocol-and-handoff.md#3-broker-durable-store-init-recover-and-confirm-limits): `init`, `recover`, `check`, `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, `confirm-limits`), the [network controls](network.md#mandatory-firewall-controls), and [acceptance evidence](acceptance.md#segmented-deployment-review) in [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md). Full Broker operational procedures will be added to this runbook alongside implementation.
 
 This runbook covers host setup, initialization, live checks, daily health monitoring, TLS rotation, upgrades, backups, and offline recovery for `alisa-ha-adapter`.
 

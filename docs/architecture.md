@@ -6,7 +6,7 @@ This document describes the package architecture, trust boundaries, runtime subs
 
 ## 1. High-Level System Overview
 
-> The diagram below shows the direct HA transport. The [proposed network design](network.md) separates the public adapter and a private HA Gateway. [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md) identifies which in-process guarantees need a new cross-process design.
+> The diagram below shows the direct HA transport. The [proposed network design](network.md) separates the public adapter and a private HA Broker (`alisa-ha-broker`). [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md) identifies which in-process guarantees need a new cross-process design.
 
 The adapter runs as a single static Go binary (`cmd/alisa-ha-adapter`) inside a hardened non-root container (`10001:10001`) on a private network that can reach Home Assistant while exposing only its public HTTPS routes to Yandex Smart Home and the linking browser.
 

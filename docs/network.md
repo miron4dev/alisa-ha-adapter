@@ -1,13 +1,13 @@
 # Network design for Checkpoint B
 
-**Design review · 21 December 2026 · [MIR-48](https://linear.app/miron4dev/issue/MIR-48/checkpoint-b-demonstrate-authenticated-russian-voice-control) · [ADR-0006](adr/0006-isolate-the-adapter-and-ha-gateway.md)**
+**Design review · 21 December 2026 · [MIR-48](https://linear.app/miron4dev/issue/MIR-48/checkpoint-b-demonstrate-authenticated-russian-voice-control) · [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md)**
 
 This reference design uses example interfaces and role names. Keep the actual topology, rollout status, addresses, backups and test output in a private operator record. Publish only sanitized outcomes and blockers. The current direct HA image must stay out of this DMZ.
 
 ## Scope and assumptions
 
 - **Example deployment.** Assume a Proxmox host behind an edge router, a private HTTPS endpoint for HA and independent console access. HOME represents trusted destinations. Keep any existing separation between the management network and HA. The design works with a single uplink.
-- **Repository at [c9a5973](https://github.com/miron4dev/alisa-ha-adapter/tree/c9a5973c5fc02a2547c7c6aa8f234122bd34d2ed972a09368edb94837b35c22a).** The [adapter](architecture.md) directly authenticates to HA over REST and WebSocket. The [Compose service](../compose.yaml) publishes no ports by default. There is no Gateway, internal mTLS protocol or automated site provisioning. The [v1 specification](specification.md) still governs that binary.
+- **Repository at [c9a5973](https://github.com/miron4dev/alisa-ha-adapter/tree/c9a5973c5fc02a2547c7c6aa8f234122bd34d2ed972a09368edb94837b35c22a).** The [adapter](architecture.md) directly authenticates to HA over REST and WebSocket. The [Compose service](../compose.yaml) publishes no ports by default. There is no HA Broker, internal mTLS protocol or automated site provisioning. The [v1 specification](specification.md) still governs that binary.
 
 Record the effective firewall rules and both forwarding flags privately. A running firewall daemon alone says nothing about installed rules. Check guest and router IPv6 exposure independently of host addresses and routes. Matching router and external IPv4 observations establish neither a static lease nor inbound reachability.
 
@@ -29,7 +29,7 @@ flowchart TB
         F --- D["vmbr1 / DMZ"]
         D --- A["Adapter VM"]
         F --- B["vmbr2 / BACKEND"]
-        B --- G["Gateway VM"]
+        B --- G["HA Broker VM"]
     end
 ```
 
@@ -39,11 +39,11 @@ Lines show attachment. The flow table below defines which connections may cross 
 | --- | --- | --- |
 | HOME | Preserve the management address, HA address, default route and router DHCP scope | Keep the existing HA guest and management interface unchanged |
 | DMZ | Dedicated private /24, host gateway at offset 1 and adapter at offset 10 | One Linux amd64 VM, one NIC, hardened Docker adapter, start with 1 vCPU, 1 GiB RAM and 12 GiB disk |
-| BACKEND | A different private /24, host gateway at offset 1 and Gateway at offset 10 | One Linux amd64 VM, one NIC, private service, same initial sizing |
+| BACKEND | A different private /24, host gateway at offset 1 and HA Broker at offset 10 | One Linux amd64 VM, one NIC, private service, same initial sizing |
 
 The sizes are estimates. Set explicit [CPU limits](https://github.com/proxmox/pve-docs/blob/master/qm.adoc#resource-limits), scheduling priority, RAM ceilings, network rate and disk IOPS and throughput limits at the hypervisor. Bound logs. Reserve capacity for management and HA, then verify both under load.
 
-Neither guest provides transit between zones. Enforce that boundary outside the guests. Verify [Docker forwarding and published ports](https://docs.docker.com/engine/network/packet-filtering-firewalls/) again after daemon restart. The **HA Gateway** authorizes application operations. The **host gateway addresses** provide IP routing. They are separate roles.
+Neither guest provides transit between zones. Enforce that boundary outside the guests. Verify [Docker forwarding and published ports](https://docs.docker.com/engine/network/packet-filtering-firewalls/) again after daemon restart. The **HA Broker** (`alisa-ha-broker`) authorizes application operations. The **host gateway addresses** provide IP routing. They are separate roles.
 
 ## Connection policy
 
@@ -53,11 +53,11 @@ Deny new connections by default. Permit return traffic for approved connections 
 | --- | --- | --- |
 | Yandex | Public TCP 443 → adapter VM TCP 443 → container TCP 8443 | Endpoint checks, OAuth token exchange and renewal, authenticated discovery, query, action and unlink. Deliver TLS intact and preserve the original source for peer limits. |
 | Owner's browser | Same public HTTPS origin on TCP 443 | Reach the authorization form through a tested local path such as split DNS. Restrict that path to the owner during pairing. Start the window from the local CLI only. |
-| Adapter | Gateway on BACKEND | One private mTLS service, proposed TCP 8443. Request allowed observations and bounded thermostat operations only. |
-| Gateway | One configured HA origin on HOME | HTTPS REST and WSS on the verified HA port, typically TCP 8123. Only the Gateway holds the HA credential. |
+| Adapter | HA Broker on BACKEND | One private mTLS service, proposed TCP 8443. Request allowed observations and bounded thermostat operations only. |
+| HA Broker | One configured HA origin on HOME | HTTPS REST and WSS on the verified HA port, typically TCP 8123. Only the HA Broker holds the HA credential. |
 | Adapter | Yandex Dialogs TCP 443 | Future state and discovery callbacks, separately authorized. No general outbound web access. |
-| New guests | Approved time source, if needed | Restrict UDP 123 to that source. Deny DNS egress by default. Keep software updates in a separate maintenance window and remove temporary permissions. |
-| Trusted operator | Existing management path | Preserve console, web UI and administrative access from approved sources. Keep adapter health, link and revoke on its private Unix socket. |
+| New guests | Approved time source | Required for both the adapter (OAuth token expiry and Broker certificate validity, [specification.md](specification.md#7-implementation-and-operations)) and the HA Broker (certificate expiry, SPKI rotation windows and daily write caps) via restricted UDP 123 to an approved source or host-synchronized RTC/chrony. Deny DNS egress by default. Keep software updates in a separate maintenance window and remove temporary permissions. |
+| Trusted operator | Existing management path | Preserve console, web UI and administrative access from approved sources. Keep adapter and Broker health and control commands on their private Unix sockets. Off-VM Broker audit logs, when enabled, use an unidirectional hypervisor-attached `virtio-serial` channel with bounded host quotas and a separate file for operator control records (zero IP access to host management). |
 
 Block direct DMZ access to HA, HOME clients, router management, hypervisor services and other BACKEND destinations. Deny new BACKEND connections to the DMZ, other LAN services and arbitrary internet destinations. Apply equivalent IPv6 restrictions or keep IPv6 unavailable on the new segments, including guests. Check link-local traffic, spoofing and router advertisements separately. Leave the existing HOME IPv6 settings alone.
 
@@ -88,7 +88,7 @@ Use fixed private endpoints and map the verified certificate names inside each w
 | 2.2 | Inspect bridge state and compare HOME with the baseline | Empty bridges may show no carrier. Confirm original bridge members, routes, disabled forwarding and unchanged configuration. Open fresh Proxmox and HA sessions from HOME. |
 | 3 | Review and persist only the empty bridges | Check the exact diff, including staged files. Avoid cycling HOME. Verify live and persistent state independently. |
 | 4–7 | Prepare and rehearse a timed rollback, protect management, install default-deny policies, then add addresses, routing and NAT in separate changes | Keep local console access. Verify each change through new sessions before disarming its timer. Test both permitted and denied paths with public ingress still closed. |
-| 8–11 | Provision isolated guests and implement the Gateway contract | Test the actual images with synthetic services, invalid identities, revoked access, disconnects, restart and delayed responses. Confirm no HA token in the DMZ and no direct fallback. |
+| 8–11 | Provision isolated guests and implement the HA Broker contract | Test the actual images with synthetic services, invalid identities, revoked access, disconnects, restart and delayed responses. Confirm no HA token in the DMZ and no direct fallback. |
 | 12–14 | Prepare certificates and the private skill, then authorize limited ingress and supervised voice testing | Check public TLS, linking, refresh, room and family access. Compare readings to active sources. Verify only the intended target changes within two seconds of adapter receipt. Restore and verify the original target even after failure. |
 
 For a failed check, stop at the last verified stage. Before a risky change, prepare a local, time-bounded revert that restores the prior rules, routes, forwarding settings and configuration, including removal of newly introduced files. Keep the console ready. Do not blindly reload a stale backup or reboot with unreviewed staged changes. [Proxmox applies pending network configuration at boot](https://github.com/proxmox/pve-docs/blob/master/pve-network.adoc).
@@ -99,10 +99,10 @@ Keep the revision, image identities, UTC times, HA version, private flow tests a
 
 ## Suspected guest compromise
 
-The following procedure requires a trusted host and a separate Gateway control path. Until both are available, keep the deployment private. If the hypervisor itself is suspect, isolate it upstream and use independent trusted systems for recovery.
+The following procedure requires a trusted host and a separate HA Broker control path. Until both are available, keep the deployment private. If the hypervisor itself is suspect, isolate it upstream and use independent trusted systems for recovery.
 
-1. **Contain immediately.** From a trusted console disconnect the suspect VM, block its traffic on the host and close router ingress. In parallel, remove the adapter's client identity at the Gateway, close existing connections, invalidate resumable sessions and reject queued work. Do not wait for the adapter to respond. If the Gateway is suspect or cannot confirm isolation, disconnect it too and revoke its HA credential at HA.
+1. **Contain immediately.** From a trusted console disconnect the suspect VM, block its traffic on the host and close router ingress. In parallel, remove the adapter's client identity at the HA Broker, close existing connections, invalidate resumable sessions and reject queued work. Do not wait for the adapter to respond. If the HA Broker is suspect or cannot confirm isolation, disconnect it too and revoke its HA credential at HA.
 2. **Verify isolation.** Clear only affected connection tracking and NAT entries. Check that existing sessions and fresh connections cannot issue commands. Check HA and the physical heating state before taking further action. A command already handed off may have completed. Never blindly replay it.
-3. **Invalidate credentials.** Unlink at Yandex even with ingress closed. [Provider-side unlink](https://yandex.ru/dev/dialogs/smart-home/doc/ru/reference/unlink) does not prove local cleanup. Local `revoke` requires the running adapter's Unix socket and cannot prove containment of a compromised guest. Replace the client key and certificate, public TLS key and certificate, OAuth client secret and Dialogs token. Revoke exposed credentials at their issuers, including the HA token for a compromised direct client or Gateway. Replace affected Gateway keys and trust anchors as needed.
+3. **Invalidate credentials.** Unlink at Yandex even with ingress closed. [Provider-side unlink](https://yandex.ru/dev/dialogs/smart-home/doc/ru/reference/unlink) does not prove local cleanup. Local `revoke` requires the running adapter's Unix socket and cannot prove containment of a compromised guest. Replace the client key and certificate, public TLS key and certificate, OAuth client secret and Dialogs token. Revoke exposed credentials at their issuers, including the HA token for a compromised direct client or HA Broker. Replace affected Broker keys and trust anchors as needed.
 4. **Rebuild offline.** Preserve evidence privately and quarantine the suspect VM and both stores. Rebuild from a verified clean image and trusted configuration. Use `init` only for a new installation with two empty directories. For a trusted backup restore follow only steps 1–3 of [offline recovery](runbook.md#6-offline-recovery), even after a full VM rollback. Stop before its resume step. Both initialization and recovery start without saved approvals. Keep the replacement disconnected until the checks below. Never return the old copy to service.
 5. **Verify before relinking.** Reconcile mappings and the narrowest approved limits against independent records. Block writes if approvals are uncertain. Confirm an empty link and no pending work offline. Then reconnect only to the isolated test environment, admit only the new client and verify isolation, rejection of old identities and grants, limits and health. Restore limited ingress and link afresh only after those checks pass.

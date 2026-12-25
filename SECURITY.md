@@ -15,7 +15,7 @@
 
 The current process can read its HA token. Process takeover could expose every entity that the HA account can control, even on a non-admin account. The application allowlist constrains requests only while the process remains trusted. Keep this image out of the proposed public DMZ.
 
-[ADR-0006](docs/adr/0006-isolate-the-adapter-and-ha-gateway.md) proposes an isolated adapter with a private Gateway. A compromised adapter could still issue allowed commands with its client key. Gateway takeover could expose HA credentials. Hypervisor takeover defeats both guest boundaries and both host filters. The Gateway and its independent revocation controls remain unimplemented.
+[ADR-0006](docs/adr/0006-isolate-the-adapter-and-ha-broker.md) and [ADR-0007](docs/adr/0007-ha-broker-protocol-and-handoff.md) propose an isolated adapter with a private HA Broker (`alisa-ha-broker`). A compromised adapter could still read allowed sensors and issue allowed commands within Broker bounds with its client key. Broker takeover could expose HA credentials. Hypervisor takeover defeats both guest boundaries and both host filters. The Broker and its independent revocation controls remain unimplemented.
 
 ## Reporting a Vulnerability
 
@@ -27,7 +27,7 @@ If you discover a security vulnerability in `alisa-ha-adapter`:
 
 ## Secret Exposure & Incident Response
 
-If a guest may be compromised, close ingress and isolate it from a trusted control plane. Verify the heating state directly. For today's direct client revoke its HA credential at HA. For a segmented deployment also [disable the client at the Gateway and terminate existing sessions](docs/network.md#suspected-guest-compromise). Never rely on a suspect guest's local `revoke` result.
+If a guest may be compromised, close ingress and isolate it from a trusted control plane. Verify the heating state directly. For today's direct client revoke its HA credential at HA. For a segmented deployment also [disable the client at the HA Broker and terminate existing sessions](docs/network.md#suspected-guest-compromise). Never rely on a suspect guest's local `revoke` result.
 
 If a live household credential (HA token, Yandex Dialogs notify token, OAuth client secret, or TLS private key) is accidentally exposed or committed:
 
