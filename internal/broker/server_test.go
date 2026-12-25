@@ -415,8 +415,8 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 	resLocked := runAction("21", func(PermitRequest) (bool, string, bool, func()) {
 		return true, "", false, nil
 	})
-	if resLocked.HandedOff || resLocked.Outcome != OutcomeNotSent || resLocked.ErrKind != ErrKindWritesLocked {
-		t.Fatalf("expected writes_locked before confirm-limits, got %+v", resLocked)
+	if resLocked.HandedOff || resLocked.Outcome != OutcomeNotSent || resLocked.ErrKind != ErrKindWritesLocked || resLocked.Code != "DEVICE_UNREACHABLE" {
+		t.Fatalf("expected writes_locked / DEVICE_UNREACHABLE before confirm-limits, got %+v", resLocked)
 	}
 	if len(env.sim.Posts()) != 0 {
 		t.Fatalf("expected 0 HA POSTs while writes locked, got %d", len(env.sim.Posts()))

@@ -1,0 +1,36 @@
+# Synthetic example configuration for alisa-ha-adapter in Broker mode (DMZ VM).
+# Holds zero Home Assistant credentials, URLs, entities, selectors, or thermostat limits.
+listen: ":8443"
+
+tls:
+  cert_file: /run/tls/fullchain.pem
+  key_file: /run/tls/privkey.pem
+
+state_dir: /var/lib/alisa-ha-adapter
+installation_dir: /var/lib/alisa-ha-installation
+
+broker:
+  url: https://broker.internal.example:8443
+  ca_file: /run/tls/broker-ca.crt
+  client_cert_file: /run/tls/adapter-client.crt
+  client_key_file: /run/tls/adapter-client.key
+
+yandex:
+  skill_id: example-skill-id
+  notify_token_file: /run/secrets/notify_token
+  oauth_client_id: example-oauth-client
+  oauth_client_secret_file: /run/secrets/oauth_client_secret
+
+devices:
+  - id: living-room-climate
+    type: sensor.climate
+    name: Living Room Climate
+    room: Living Room
+    properties:
+      - temperature
+      - humidity
+      - co2_level
+  - id: living-room-thermostat
+    type: thermostat
+    name: Living Room Thermostat
+    room: Living Room

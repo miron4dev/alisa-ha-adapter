@@ -1130,8 +1130,16 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	kind := getErrKind()
 	outcome := outcomeToWire(res.Outcome)
 	code := res.Code
-	if kind == ErrKindRateLimited && !res.HandedOff {
+	switch {
+	case kind == ErrKindRateLimited && !res.HandedOff:
 		code = "DEVICE_BUSY"
+	case (kind == ErrKindWritesLocked || kind == ErrKindStaleMapping) && !res.HandedOff:
+		code = "DEVICE_UNREACHABLE"
+	case kind == ErrKindBrokerStorageInvalid:
+		outcome = OutcomeUncertain
+		code = "DEVICE_UNREACHABLE"
+	case outcome != OutcomeDone && code == "":
+		code = "DEVICE_UNREACHABLE"
 	}
 	if storeErr != nil {
 		kind = ErrKindBrokerStorageInvalid

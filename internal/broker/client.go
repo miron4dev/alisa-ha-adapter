@@ -655,6 +655,9 @@ func (c *Client) ExecuteThermostatAction(
 			case r.ErrKind == ErrKindDenied || (localDenied && !r.HandedOff && res.Outcome == homeassistant.OutcomeNotSent):
 				res.Err = oauth.ErrDenied
 			}
+			if res.Outcome != homeassistant.OutcomeDone && res.Code == "" && res.Err == nil {
+				res.Code = "DEVICE_UNREACHABLE"
+			}
 			return res
 		}
 

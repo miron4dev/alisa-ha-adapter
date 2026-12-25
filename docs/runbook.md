@@ -1,6 +1,6 @@
 # Operator Runbook
 
-> **Deployment boundary.** The current image holds the HA token and connects directly to HA. Do not deploy it in the proposed DMZ or expose it to the internet for that profile. Use these steps in a trusted, isolated environment. Public rollout requires a Broker-capable build (`alisa-ha-broker`, planned CLI operations in [ADR-0007 §3](adr/0007-ha-broker-protocol-and-handoff.md#3-broker-durable-store-init-recover-and-confirm-limits): `init`, `recover`, `check`, `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, `confirm-limits`), the [network controls](network.md#mandatory-firewall-controls), and [acceptance evidence](acceptance.md#segmented-deployment-review) in [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md). Full Broker operational procedures will be added to this runbook alongside implementation.
+> **Deployment boundary.** Direct HA mode (`home_assistant:` in `adapter.yaml`) holds the HA token and connects directly to HA; do not deploy direct mode in the DMZ or expose it to the internet. Public rollout requires the segmented Broker profile (`alisa-ha-adapter` in `broker:` mode on the DMZ VM + `alisa-ha-broker` on the BACKEND VM per [ADR-0007](adr/0007-ha-broker-protocol-and-handoff.md)), the [Proxmox network controls](network.md#mandatory-firewall-controls), `permitTTL` calibration on the target Proxmox VM, and [acceptance evidence](acceptance.md#segmented-deployment-review) in [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md). See [Section 8](#8-segmented-ha-broker-alisa-ha-broker-operations) for full Broker operational procedures.
 
 This runbook covers host setup, initialization, live checks, daily health monitoring, TLS rotation, upgrades, backups, and offline recovery for `alisa-ha-adapter`.
 
@@ -96,9 +96,9 @@ docker compose -f compose.yaml exec -T adapter alisa-ha-adapter revoke
 docker compose -f compose.yaml exec -T adapter alisa-ha-adapter health
 ```
 
-A successful `revoke` exits silently with code 0. Check for `"linked": false` and `"callback_backlog": 0` even if HA downtime makes `health` exit with code 1. Repeating the command is safe. Each invocation also closes pending pairing and discards unredeemed codes. Requests already handed to HA can still complete. Check the physical device before issuing another command.
+A successful clean `revoke` exits silently with code **`0`**. In Broker mode, if local durable revocation succeeded while one or more thermostat writes were already handed off to HA or remained uncertain across the 150 ms drain window, `/revoke` returns HTTP `200` JSON (`{"revoked":true,"handed_off_in_flight":H,"uncertain_in_flight":U}`), prints a warning to `stderr`, and exits with code **`3`** — inspect physical heating state in HA directly before issuing another command. Repeating `revoke` is safe and keeps returning exit `3` until `permitTTL` after the first Broker frame received once the action budget has expired. Check `health` for `"linked": false` and `"callback_backlog": 0` even if HA/Broker downtime makes `health` exit with code `1`. Each invocation also closes pending pairing and discards unredeemed codes.
 
-A nonzero exit means revocation is unconfirmed. Verify the adapter is running and the socket is accessible. For a storage fault, keep the adapter offline, repair storage and perform [offline recovery](#6-offline-recovery) before restarting, even if the files appear clean. Rotate compromised upstream credentials at their issuers and start fresh pairing.
+Exit code **`1`** means revocation is unconfirmed (exit **`2`** is reserved for invalid CLI arguments or Go panics). Verify the adapter is running and the socket is accessible. For a storage fault, keep the adapter offline, repair storage and perform [offline recovery](#6-offline-recovery) before restarting, even if the files appear clean. Rotate compromised upstream credentials at their issuers and start fresh pairing.
 
 ---
 
@@ -190,3 +190,108 @@ Run offline recovery after any interrupted revocation, torn commit, corrupted st
 ## 7. Log Retention
 
 Configure Docker's local log driver to rotate at 10 MiB (max 3 files) and enforce a 7-day age purge at the log destination per [docs/specification.md](specification.md#retention-and-repository-safety).
+
+---
+
+## 8. Segmented HA Broker (`alisa-ha-broker`) Operations
+
+In the segmented deployment ([ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md), [ADR-0007](adr/0007-ha-broker-protocol-and-handoff.md)), `alisa-ha-broker` runs on the private BACKEND VM (`compose.broker.yaml`, `restart: "no"`) and `alisa-ha-adapter` runs on the DMZ VM in `broker:` mode (`examples/adapter-broker.yaml`) with **zero HA credentials, URLs, entities, or thermostat limits**. Both VMs must have an approved synchronized time source (NTP/chrony or host-synchronized RTC).
+
+### 8.1 Migration from Direct v1 Mode
+
+Before enabling `alisa-ha-broker` in production:
+1. Issue a **brand-new dedicated non-admin HA bearer token** exclusively for `alisa-ha-broker` and place it in `$BROKER_HOME/secrets/ha_token` (`0600` or `0640`, owner `root:10001`).
+2. **Revoke the prior direct-v1 HA token** in Home Assistant (which may still exist on the old DMZ VM, disk images, or backups).
+3. Remove `home_assistant:` and all HA entity/limit fields from the DMZ `adapter.yaml` and switch to `broker:` + logical `devices:` ([examples/adapter-broker.yaml](../examples/adapter-broker.yaml)).
+
+### 8.2 Broker Host Directory Layout (`$BROKER_HOME`)
+
+| Host directory (`$BROKER_HOME/...`) | Container path | Mount mode | Ownership & permissions | Contents |
+| --- | --- | --- | --- | --- |
+| `config` | `/etc/alisa-ha-broker` | Read-only | `root:10001`, dir `0750`, file `0640` | `broker.yaml` ([examples/broker.yaml](../examples/broker.yaml)) |
+| `secrets` | `/run/secrets` | Read-only | `root:10001`, dir `0750`, file `0640` or `0600` | `ha_token` |
+| `tls` | `/run/tls` | Read-only | `root:10001`, dir `0750`, key `0640`/`0600` | `broker.crt`, `broker.key`, `client-ca.crt`, `ha-ca.crt` |
+| `state` | `/var/lib/alisa-ha-broker` | Read-write | `10001:10001`, dir `0700` | `state.json` (`0600`) |
+| `installation` | `/var/lib/alisa-ha-broker-installation` | Read-write | `10001:10001`, dir `0700` | `installation.json` (`0600`) |
+
+### 8.3 First-Time Provisioning & `confirm-limits`
+
+1. **Build and verify immutable Broker image:**
+   ```sh
+   docker build --platform linux/amd64 --target broker --load -t alisa-ha-broker:local .
+   docker image inspect "sha256:${BROKER_IMAGE_ID}" --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}}'
+   ```
+2. **Initialize empty Broker storage offline** (starts with empty `allowed_spkis: {}` and empty `confirmed_thermostats: {}` — fail-closed):
+   ```sh
+   docker compose -f compose.broker.yaml run --rm broker init --config /etc/alisa-ha-broker/broker.yaml
+   ```
+3. **Verify HA connectivity read-only:**
+   ```sh
+   docker compose -f compose.broker.yaml run --rm broker check --config /etc/alisa-ha-broker/broker.yaml
+   ```
+4. **Start Broker (`restart: "no"`):**
+   ```sh
+   docker compose -f compose.broker.yaml up -d
+   docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker health
+   ```
+5. **Admit the DMZ Adapter client SPKI** (compute `SHA-256` of `SubjectPublicKeyInfo`, 64 lowercase hex):
+   ```sh
+   openssl x509 -in adapter-client.crt -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum
+   docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker admit-client --spki <64-hex>
+   ```
+6. **Review and explicitly confirm thermostat limits** (shows `installation_fp`, HA `entity`, configured bounds, and effective live ranges; offline thermostats remain write-blocked):
+   ```sh
+   docker compose -f compose.broker.yaml exec broker alisa-ha-broker confirm-limits
+   ```
+   (Or non-interactively with `--expect-digest <64-hex>` after reviewing the digest.)
+7. **Provision DMZ Adapter in Broker mode:**
+   ```sh
+   docker compose -f compose.yaml run --rm adapter init --config /etc/alisa-ha-adapter/adapter.yaml
+   docker compose -f compose.yaml run --rm adapter check --config /etc/alisa-ha-adapter/adapter.yaml
+   docker compose -f compose.yaml up -d
+   docker compose -f compose.yaml exec -T adapter alisa-ha-adapter health
+   ```
+
+### 8.4 Proxmox `permitTTL` Calibration (Required Before Production Writes)
+
+The provisional `limits.permit_ttl_ms: 100` default must be calibrated on the target Proxmox VM storage before enabling production thermostat writes:
+1. Measure actual paired-store commit latency (`fsync` p99 on both DMZ and BACKEND VM disks under representative load).
+2. Confirm `permit_ttl_ms` comfortably exceeds `p99(adapter_dispatch_fsync) + RTT(dmz↔backend)` while staying within the 100 ms wire ceiling (`MaxPermitTTL`), and record the measured values in your site rollout notes.
+
+### 8.5 Client Key & CA Rollover
+
+- **Start client SPKI rotation** (admits `<new>` as permanent and sets a bounded grace expiry on `<old>`, default `24h`, max `72h`):
+  ```sh
+  docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker admit-client --spki <new-64-hex> --rotate-ttl 24h
+  ```
+- **Extend an active rotation window** (rejected for permanent or already-expired keys; hard cap 72 h from rotation start):
+  ```sh
+  docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker extend-rotation --spki <old-64-hex> --ttl 24h
+  ```
+- **Multi-CA rollover:** Place `[old CA, new CA]` in `client-ca.crt` / `broker-ca.crt` (hot-reloaded every 5 s), rotate leaves, then remove the old CA; Broker immediately severs live connections chained to the removed CA.
+
+### 8.6 Emergency Client Containment & Broker Offline Recovery
+
+- **Online containment (revokes all clients by default, or one explicit `--spki`):**
+  ```sh
+  docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker revoke-client
+  ```
+  | Exit code | Meaning |
+  | --- | --- |
+  | `0` | Revoked in memory, active connections severed, and persisted cleanly (`writes_already_handed_off == 0`). |
+  | `3` | Revoked and persisted, **but `writes_already_handed_off > 0`** — verify physical HA heating state directly. |
+  | `1` | Failure, `404` unknown SPKI, control-socket EOF, or **`persisted: false`**. On `persisted: false`, Broker latches terminal failure and stops (`restart: "no"`); **do not restart** until running offline `recover` and revoking the HA token if storage integrity is uncertain. |
+  | `2` | Invalid CLI arguments or Go panic. |
+- **Offline revocation (when Broker is stopped):**
+  ```sh
+  docker compose -f compose.broker.yaml run --rm broker revoke-client --config /etc/alisa-ha-broker/broker.yaml
+  ```
+- **Offline Broker recovery** (mandatory after any `persisted: false` revocation, torn commit, `"revoking"` marker, or **any Broker VM snapshot restore**):
+  ```sh
+  docker compose -f compose.broker.yaml run --rm broker recover --config /etc/alisa-ha-broker/broker.yaml
+  ```
+  Type `RECOVER` to confirm. `recover` rotates `fp_key` (changing `installation_fp`, which forces fresh Yandex household re-linking on Adapter), clears `allowed_spkis: {}`, and locks all thermostat writes (`confirmed_thermostats: {}`) until re-admitted and re-confirmed.
+
+### 8.7 Off-VM Broker Audit Sink (`virtio-serial`)
+
+In production Proxmox deployments, forward `alisa-ha-broker`'s Tier 1 operator control logs (`stderr`) and Tier 2/3 client action & aggregated refusal audit logs (`stdout`) off the BACKEND VM via an **unidirectional hypervisor-attached `virtio-serial` device** into two separate, size-bounded rotating host files (e.g., dedicated operator audit file + 50 MiB bounded client audit file), isolated from HA VM storage.
