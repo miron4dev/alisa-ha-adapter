@@ -1362,3 +1362,48 @@ func TestBrokerLateActionSettlement(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditApprovalReset(t *testing.T) {
+	env := startE2EBroker(t, nil)
+	const id = "living-thermostat"
+	// Simulate the first durable approval after an operator changes limits.
+	err := env.broker.updateApprovals(t.Context(), func(d *StoreData) error {
+		a := d.Approvals[id]
+		a.Limits.Max = "25"
+		a.Range.Max = "25"
+		d.Approvals[id] = a
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.stop()
+	if strings.Contains(env.auditLog.String(), "approval_narrowed") {
+		t.Fatal("configuration reset reported as narrowing")
+	}
+}
+
+func TestAuditBinaryActionFrame(t *testing.T) {
+	env := startE2EBroker(t, nil)
+	if err := ControlAdmitClient(env.files.clientLeaf.spkiHex, 0); err != nil {
+		t.Fatal(err)
+	}
+	env.clk.Advance(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ws, _, err := env.dialWS(t, ctx, "/v1/actions", env.files.clientLeaf.tlsCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.CloseNow()
+	if err := ws.Write(ctx, websocket.MessageBinary, []byte("synthetic-frame-marker")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ws.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("expected invalid frame to close connection")
+	}
+	env.stop()
+	if logs := env.auditLog.String(); !strings.Contains(logs, `"reason":"invalid_frame"`) || strings.Contains(logs, "synthetic-frame-marker") {
+		t.Fatal("missing sanitized invalid frame summary")
+	}
+}

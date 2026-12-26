@@ -512,7 +512,13 @@ func (b *Broker) updateApprovals(ctx context.Context, change func(*StoreData) er
 		return err
 	}
 	for id, next := range snap.Data.Approvals {
-		if old, ok := previous[id]; ok && old.Range != next.Range {
+		old, ok := previous[id]
+		if !ok || old.Range == next.Range {
+			continue
+		}
+		// Numeric policy changes reset the approval. Equivalent decimal
+		// spellings keep the previous grid and its monotonicity guarantee.
+		if prior, err := old.Validate(next.Limits); err == nil && prior != (thermostat.Approval{}) && prior.Range != next.Range {
 			b.audit.auditLog.Info("thermostat_limits", "event", "approval_narrowed", "device", id, "revision", snap.Revision)
 		}
 	}
@@ -878,7 +884,11 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	startCtx, cancelStart := context.WithTimeout(connCtx, actionStartReadLimit)
 	msgType, rawStart, err := conn.Read(startCtx)
 	cancelStart()
-	if err != nil || msgType != websocket.MessageText {
+	if err != nil {
+		return
+	}
+	if msgType != websocket.MessageText {
+		b.audit.Refusal(ReasonInvalidFrame)
 		return
 	}
 	start, err := DecodeActionStart(rawStart)
@@ -973,8 +983,14 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 		}()
 		for {
 			mtype, data, rerr := conn.Read(connCtx)
-			if rerr != nil || mtype != websocket.MessageText {
+			if rerr != nil {
 				cancelGW()
+				return
+			}
+			if mtype != websocket.MessageText {
+				b.audit.Refusal(ReasonInvalidFrame)
+				cancelGW()
+				cancelConn()
 				return
 			}
 			frame, perr := DecodeClientActionFrame(data)

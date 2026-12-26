@@ -11,14 +11,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json/v2"
 	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -447,5 +450,71 @@ func TestCLIErrorPaths(t *testing.T) {
 	errBuf.Reset()
 	if code := runWithInput([]string{"check", "--config", f.cfgPath}, strings.NewReader(""), &out, &errBuf); code != 1 {
 		t.Fatalf("check missing entity: code=%d err=%q", code, errBuf.String())
+	}
+}
+
+// An io.Pipe cannot reproduce the runtime's SIGPIPE handling for fd 1 and 2.
+func TestServeBrokenAuditPipe(t *testing.T) {
+	if cfg := os.Getenv("BROKER_TEST_PIPE_CONFIG"); cfg != "" {
+		os.Exit(runWithInput([]string{"serve", "--config", cfg}, os.Stdin, os.Stdout, os.Stderr))
+	}
+	f := newCLIFixture(t)
+	var out bytes.Buffer
+	if runWithInput([]string{"init", "--config", f.cfgPath}, os.Stdin, &out, &out) != 0 {
+		t.Fatal("init failed")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	defer w.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServeBrokenAuditPipe$")
+	cmd.Env = append(os.Environ(), "BROKER_TEST_PIPE_CONFIG="+f.cfgPath)
+	cmd.Stderr = w
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var result error
+	go func() { result = cmd.Wait(); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitHealth := func(failures uint64) {
+		t.Helper()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				t.Fatalf("broker stopped with closed audit pipe: %v", result)
+			case <-ctx.Done():
+				t.Fatal("missing audit health evidence")
+			case <-tick.C:
+				out.Reset()
+				ready, err := broker.ControlHealth(&out)
+				var h broker.HealthReport
+				if err == nil && ready && json.Unmarshal(out.Bytes(), &h) == nil && h.OperatorWriteFailures == failures && h.DroppedLogEntries == failures && h.DroppedAuditEntries == 0 {
+					return
+				}
+			}
+		}
+	}
+	waitHealth(0)
+	if err := broker.ControlAdmitClient(f.spki1, 0); err != nil {
+		t.Fatal(err)
+	}
+	waitHealth(1)
+	if report, code, err := broker.ControlRevokeClient(f.spki1); err != nil || code != 0 || !report.Persisted || report.Removed != 1 {
+		t.Fatalf("revoke: exit=%d, error=%v", code, err)
+	}
+	waitHealth(2)
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if result != nil {
+		t.Fatal(result)
 	}
 }

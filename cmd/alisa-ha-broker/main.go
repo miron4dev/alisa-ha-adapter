@@ -124,6 +124,11 @@ func badUsage(stderr io.Writer) int {
 
 func runConfigCommand(cmd, cfgPath string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if cmd == "serve" {
+		// On stdout and stderr the runtime otherwise exits on a broken
+		// pipe. Let both audit workers count EPIPE without stopping serve.
+		brokenPipe := make(chan os.Signal, 1)
+		signal.Notify(brokenPipe, syscall.SIGPIPE)
+		defer signal.Stop(brokenPipe)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if err := broker.Serve(ctx, cfgPath, stderr, stdout); err != nil {
