@@ -25,8 +25,8 @@ make mutate
 # 4. Docker image build, hardening, and compose.yaml mount check
 make image-check
 
-# 5. Isolated Docker Compose black-box scenarios
-make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults
+# 5. Isolated Docker Compose black-box scenarios (all 20 currently implemented)
+make integration SCENARIOS=broker,smoke,simulator,bootstrap,subscription,recovery,tls,storage,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults
 
 # 6. Integration harness self-test (requires ADAPTER_IMAGE_ID from image-check)
 make integration-selftest
@@ -52,7 +52,7 @@ go test ./internal/device -run TestGoldenDiscovery -update
 
 1. **Follow [AGENTS.md](AGENTS.md) and [docs/architecture.md](docs/architecture.md):** Respect package boundaries, lock ordering, redaction rules, and zero-redirect transport policies.
 2. **All repository text in English:** Code, comments, diagnostics, tests, docs, commit messages, and PR descriptions must be in English and use synthetic data only.
-3. **Keep `golangci-lint` at zero issues:** `.golangci.yml` enforces strict checks (`bodyclose`, `containedctx`, `contextcheck`, `errcheck`, `errorlint`, `exhaustive`, `gocritic`, `gosec`, `noctx`, `revive`, `staticcheck`, `unparam`). Avoid `//nolint` directives unless strictly justified with a clear inline comment.
+3. **Keep `golangci-lint` at zero issues:** `.golangci.yml` enables the `standard` linter set (`errcheck`, `govet`, `ineffassign`, `staticcheck`, `unused`) plus `bodyclose`, `containedctx`, `contextcheck`, `durationcheck`, `errorlint`, `exhaustive`, `gocritic`, `gosec`, `misspell`, `nilerr`, `noctx`, `revive`, `unconvert`, and `unparam`. Avoid `//nolint` directives unless strictly justified with a clear inline comment.
 4. **Maintain test rigor:**
    - Every package must stay above its floor in `scripts/check-coverage.sh` (80%–90%).
    - Write deterministic tests—never rely on `time.Sleep` for synchronization when channels or `tests/simulator.Controlled` (`HoldNext`) can be used.

@@ -1,6 +1,6 @@
 ## Motivation
 <!--
-Why this change is needed, in 2–4 plain sentences. Link the Linear issue (e.g. MIR-39)
+Why this change is needed, in 2–4 plain sentences. Link the tracking issue
 or ADR instead of restating it.
 If this is one of several PRs for the issue, name the acceptance criteria / B-scenarios
 this PR delivers.
@@ -46,8 +46,8 @@ Also add one line each when applicable:
 
 ## Follow-ups (optional)
 <!--
-Work intentionally deferred from this PR, one line each: MIR-XX (scope).
-A follow-up without a Linear issue key is not a follow-up. Delete if none.
+Work intentionally deferred from this PR, one line each: <issue-link-or-id> (scope).
+Delete if none.
 -->
 
 ## Unrelated changes (optional)

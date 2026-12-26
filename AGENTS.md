@@ -4,7 +4,7 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 
 ## 1. Project Summary
 
-`alisa-ha-adapter` is a single-household Go adapter bridging **Yandex Smart Home (Alisa)** and a private **Home Assistant (HA)** instance. It runs as a single static Linux `amd64` binary in a hardened Docker container on a dedicated local Proxmox VM.
+`alisa-ha-adapter` is a single-household Go adapter bridging **Yandex Smart Home (Alisa)** and a private **Home Assistant (HA)** instance. It builds two static Linux `amd64` binaries (`alisa-ha-adapter` and `alisa-ha-broker`) packaged into hardened `FROM scratch` Docker images (`10001:10001`).
 
 - **Language & Toolchain:** Go exact-patch pinned in [go.mod](go.mod) (`go1.27.5`), enforced by [Makefile](Makefile), [Dockerfile](Dockerfile), and CI.
 - **Repository language:** All code, comments, diagnostics, docs, ADRs, commit messages, and PRs are in **English**. Never commit household data, real domains, tokens, or keys.
@@ -22,10 +22,11 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner, monotonic approval limits, preview | Implemented |
 | `internal/homeassistant` | Scoped HA HTTPS REST + `/api/websocket` compact stream + thermostat confirmation engine | Implemented |
 | `internal/storage` | Paired `state.json` + `installation.json` store, two-phase `"revoking"` marker, in-memory cache | Implemented |
+| `internal/peeraddr` | Shared IPv4 `/32` and IPv6 `/64` peer prefix derivation for public rate and pairing limits | Implemented |
+| `internal/terminal` | TTY detection helper for private pairing (`link`) and interactive confirmation prompts | Implemented |
 | `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes, OAuth request limits, and tracked action workers) |
-| `internal/app` | Composition root: startup restore, HA monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), authenticated discovery (`GET /v1.0/user/devices`) and ordered state queries (`POST /v1.0/user/devices/query`), thermostat actions (`POST /v1.0/user/devices/action`), graceful drain | Implemented |
+| `internal/app` | Composition root: startup restore, HA/Broker monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), authenticated discovery/query/action, graceful drain | Implemented |
 | `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection, authenticated unlink, descriptor baseline commits and final dispatch authorization | Implemented |
-| Actions | `POST /v1.0/user/devices/action`, durable deduplication and bounded thermostat confirmation | Implemented |
 | Callbacks | Yandex Dialogs state & discovery callbacks | **Pending (next milestone)** |
 | `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (20 focused scenarios including `broker`; 33 release families B01–B33 gated for v1) |
 
@@ -49,10 +50,10 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 | --- | --- |
 | `make check` | **Primary gate:** toolchain check, `go mod tidy -diff`, `go mod verify`, `gofmt`, `go vet`, **blocking `golangci-lint`**, `staticcheck`, `govulncheck`, `go test -race`, per-package coverage gates (`scripts/check-coverage.sh`), and `go build` |
 | `make lint` | Run `golangci-lint` v2 (`.golangci.yml`) across `./...` |
-| `make fuzz FUZZTIME=5s` | Run all 5 fuzz targets (`config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
+| `make fuzz FUZZTIME=5s` | Run all 7 fuzz targets (`broker`, `config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
 | `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
-| `make image-check` | Build Linux `amd64` image and run hardening/persistence smoke checks (requires Docker) |
-| `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults` | Run all 19 currently implemented isolated Docker Compose black-box scenarios |
+| `make image-check` | Build Linux `amd64` images (`adapter` & `broker`) and run hardening/persistence smoke checks (requires Docker) |
+| `make integration SCENARIOS=broker,smoke,simulator,bootstrap,subscription,recovery,tls,storage,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults` | Run all 20 currently implemented isolated Docker Compose black-box scenarios |
 | `make integration-selftest` | Self-test integration harness negative controls, redaction, and cleanup (requires `ADAPTER_IMAGE_ID`) |
 | `go test ./internal/device -run TestGoldenDiscovery -update` | Regenerate discovery golden fixtures after intentional schema changes |
 | `make clean` | Remove build artifacts (`bin/`, `coverage.out`, legacy binary) |
@@ -64,7 +65,7 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 - **Errors & Contexts:** Never wrap untrusted transport/decoder errors that could carry URLs, headers, or bodies—map to sanitized sentinel errors. Always use `errors.Is`/`errors.As`. Never embed `context.Context` in structs; pass `ctx` explicitly to every I/O or store method.
 - **Redaction:** Every config/credential/client struct holding secrets must implement `String()`, `GoString()`, and `LogValue()` returning `"[redacted]"`, and `Secret` redacts `MarshalText`/`MarshalJSON`.
 - **Deterministic Tests:** Avoid `time.Sleep` synchronization in tests. Use `tests/simulator.Controlled` (`HoldNext`, `LiveSession.Push`) and deterministic channels. Test concurrency with `-race`.
-- **Coverage Floors:** `scripts/check-coverage.sh` enforces 90% on `config`/`climate`/`oauth`/`yandex`, 85% on `cmd`/`device`/`thermostat`/`homeassistant`/`storage`, and 80% default on all other packages.
+- **Coverage Floors:** `scripts/check-coverage.sh` enforces 90% on `config`/`climate`/`oauth`/`yandex`, 85% on `cmd/*`/`broker`/`device`/`thermostat`/`homeassistant`/`storage`, and 80% default on all other packages.
 
 ## 6. Build and Independent Review Workflow
 
@@ -99,11 +100,6 @@ Reproduce each finding before accepting it. Add regressions for confirmed defect
 
 - [ ] `make check` passes locally with `0 issues.` from `golangci-lint` and all coverage floors green.
 - [ ] `make fuzz FUZZTIME=5s` passes with zero panics or corpus regressions.
-- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults`, and `make integration-selftest` pass.
+- [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=broker,smoke,simulator,bootstrap,subscription,recovery,tls,storage,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults`, and `make integration-selftest` pass.
 - [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
 - [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.
-
-<!-- entire-agent:begin -->
-Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
-@.entire/agent-guide.md
-<!-- entire-agent:end -->

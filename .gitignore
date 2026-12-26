@@ -36,6 +36,10 @@ config.yaml
 config.yml
 /adapter.yaml
 /adapter.yml
+/adapter-broker.yaml
+/adapter-broker.yml
+/broker.yaml
+/broker.yml
 *.local.yaml
 *.local.yml
 /local/
@@ -46,19 +50,22 @@ secrets/
 .secrets/
 *.key
 *.pem
+*.crt
 *.p12
 *.pfx
 ha_token
 notify_token
 oauth_client_secret
 
-# Local adapter state, recovery records and backups
+# Local adapter and broker state, recovery records and backups
 /state/
 /runtime/
 /installation/
 /data/
 /var/lib/alisa-ha-adapter/
 /var/lib/alisa-ha-installation/
+/var/lib/alisa-ha-broker/
+/var/lib/alisa-ha-broker-installation/
 backups/
 *.bak
 *.backup
@@ -68,6 +75,7 @@ backups/
 *.vma.zst
 
 .DS_Store
+/.entire/
 
 # Editor/IDE
 # .idea/

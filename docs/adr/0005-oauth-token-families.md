@@ -1,6 +1,6 @@
 # 5. Commit each OAuth exchange before releasing credentials
 
-**Status** — Proposed · [MIR-41](https://linear.app/miron4dev/issue/MIR-41)
+**Status** — Accepted
 
 ## Context
 
