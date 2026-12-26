@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -1262,6 +1263,29 @@ func TestBrokerTLSReloadRetainsLastGoodPair(t *testing.T) {
 	env := startE2EBroker(t, nil)
 	b := env.broker
 	original := b.serverCert.Load().Leaf
+	roots := maps.Clone(b.trust.Snapshot().RootDigests)
+	// Let the production maintenance loop own reloads. A second manual
+	// reload can race publication of an earlier tick's status.
+	waitReload := func(failed bool) {
+		t.Helper()
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		deadline := time.After(3 * time.Second)
+		for {
+			h := b.Health()
+			if !h.Ready || !b.serverCert.Load().Leaf.Equal(original) || !maps.Equal(roots, b.trust.Snapshot().RootDigests) {
+				t.Fatal("lost readiness or last valid TLS credentials")
+			}
+			if h.TLSReloadFailed == failed && h.ClientCAReloadFailed == failed {
+				return
+			}
+			select {
+			case <-tick.C:
+			case <-deadline:
+				t.Fatalf("reload flags: server=%t client CA=%t, want both %t", h.TLSReloadFailed, h.ClientCAReloadFailed, failed)
+			}
+		}
+	}
 	files := map[string][]byte{}
 	for _, path := range []string{env.files.serverCert, env.files.clientCAFile} {
 		data, err := os.ReadFile(path)
@@ -1271,18 +1295,11 @@ func TestBrokerTLSReloadRetainsLastGoodPair(t *testing.T) {
 		files[path] = data
 		writePrivateFile(t, path, []byte("invalid"), 0644)
 	}
-	b.reloadTLS()
-	h := b.Health()
-	if !h.TLSReloadFailed || !h.ClientCAReloadFailed || !h.Ready || !b.serverCert.Load().Leaf.Equal(original) || len(b.trust.Snapshot().RootDigests) != 1 {
-		t.Fatal("invalid reload status or lost credentials")
-	}
+	waitReload(true)
 	for path, data := range files {
 		writePrivateFile(t, path, data, 0644)
 	}
-	b.reloadTLS()
-	if h := b.Health(); h.TLSReloadFailed || h.ClientCAReloadFailed {
-		t.Fatal("reload failure did not clear")
-	}
+	waitReload(false)
 	srv := b.NewHTTPServer()
 	if srv.Protocols.HTTP2() || !srv.Protocols.HTTP1() || !slices.Equal(srv.TLSConfig.NextProtos, []string{"http/1.1"}) {
 		t.Fatal("unexpected application protocols")
