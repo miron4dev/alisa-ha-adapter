@@ -190,7 +190,7 @@ func runCheck(c *broker.Config, reg *device.Registry, stdout, stderr io.Writer) 
 			return 1
 		}
 		if unit != device.Temperature.Unit().HA {
-			_, _ = fmt.Fprintf(stderr, "Incompatible HA temperature unit: %s\n", unit)
+			_, _ = fmt.Fprintf(stderr, "Incompatible HA temperature unit: %q\n", unit)
 			return 1
 		}
 	}

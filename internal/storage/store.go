@@ -231,8 +231,28 @@ func (s *Store) update(ctx context.Context, change func(*Snapshot) error) error 
 // The caller must serialize this check and transport handoff with revocation.
 // Never reuse a previous result after waiting or scheduling a retry.
 func (s *Store) PendingNotifications(ctx context.Context, binding, generation Digest, registry *device.Registry) ([]Notification, error) {
+	if registry == nil {
+		return nil, ErrData
+	}
+	return s.PendingNotificationsFor(ctx, binding, generation, func(id string) (string, bool) {
+		d, err := registry.Lookup(id)
+		if err != nil {
+			return "", false
+		}
+		return d.Fingerprint(), true
+	})
+}
+
+// PendingNotificationsFor checks the active link and validates each queued or
+// accepted notification against mappingFor(deviceID). Use this directly in
+// Broker mode where mapping fingerprints come from the Broker rather than
+// device.Registry.Fingerprint.
+func (s *Store) PendingNotificationsFor(ctx context.Context, binding, generation Digest, mappingFor func(deviceID string) (string, bool)) ([]Notification, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if mappingFor == nil {
+		return nil, ErrData
 	}
 	if err := s.admit(); err != nil {
 		return nil, err
@@ -248,14 +268,11 @@ func (s *Store) PendingNotifications(ctx context.Context, binding, generation Di
 	if g == nil || g.Binding != binding || g.Generation != generation {
 		return nil, nil
 	}
-	if registry == nil {
-		return nil, ErrData
-	}
 	n := &v.Data.Notifications
 	queued, accepted := len(n.Queue), len(n.Accepted)
 	obsolete := func(id string, p MappedProjection) bool {
-		d, err := registry.Lookup(id)
-		return err != nil || d.Fingerprint() != p.Mapping
+		want, ok := mappingFor(id)
+		return !ok || want == "" || want != p.Mapping
 	}
 	maps.DeleteFunc(n.Accepted, obsolete)
 	n.Queue = slices.DeleteFunc(n.Queue, func(event Notification) bool {

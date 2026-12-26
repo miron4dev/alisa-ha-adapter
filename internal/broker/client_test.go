@@ -448,12 +448,31 @@ func TestBrokerClientEdgeCasesCancelDrainAndTLS(t *testing.T) {
 	if _, err := cli.Check(context.Background()); !errors.Is(err, ErrBrokerUnavailable) {
 		t.Fatalf("302 redirect check: got %v want ErrBrokerUnavailable", err)
 	}
-	// RunStream handles 401/409/429 and stops cleanly on context cancel.
-	for _, st := range []int32{http.StatusUnauthorized, http.StatusConflict, http.StatusTooManyRequests} {
-		checkStatus.Store(st)
-		sctx, scancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-		_ = cli.RunStream(sctx, func(StreamEvent) {})
+	// RunStream handles 401/409/429 with exact fault classifications and stops cleanly on context cancel.
+	for _, tc := range []struct {
+		status    int32
+		wantFault string
+	}{
+		{http.StatusUnauthorized, "broker_unauthorized"},
+		{http.StatusConflict, "broker_stream_conflict"},
+		{http.StatusTooManyRequests, "broker_rate_limited"},
+	} {
+		checkStatus.Store(tc.status)
+		sctx, scancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		var gotFault string
+		err := cli.RunStream(sctx, func(ev StreamEvent) {
+			if ev.Fault != "" && gotFault == "" {
+				gotFault = ev.Fault
+				scancel()
+			}
+		})
 		scancel()
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunStream status %d unexpected err: %v", tc.status, err)
+		}
+		if gotFault != tc.wantFault {
+			t.Fatalf("RunStream status %d: fault=%q want %q", tc.status, gotFault, tc.wantFault)
+		}
 	}
 
 	// PermitTracker active Cancel & Drain scoping (by generation and access digest) + still-active uncertain timeout!

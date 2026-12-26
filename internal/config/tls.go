@@ -52,6 +52,10 @@ func readRoots(path string) (*x509.CertPool, error) {
 }
 
 func readRootsField(field, path string) (*x509.CertPool, error) {
+	return readRootsFieldAt(field, path, time.Now())
+}
+
+func readRootsFieldAt(field, path string, now time.Time) (*x509.CertPool, error) {
 	data, err := readFile(field, path, false)
 	if err != nil {
 		return nil, err
@@ -61,7 +65,6 @@ func readRootsField(field, path string) (*x509.CertPool, error) {
 		return nil, err
 	}
 	pool := x509.NewCertPool()
-	now := time.Now()
 	for _, cert := range certs {
 		if !cert.IsCA || now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
 			return nil, fmt.Errorf("%s: expected currently valid CA certificates", field)
@@ -69,6 +72,11 @@ func readRootsField(field, path string) (*x509.CertPool, error) {
 		pool.AddCert(cert)
 	}
 	return pool, nil
+}
+
+// LoadRoots reads and validates the Broker CA bundle at the given timestamp.
+func (b Broker) LoadRoots(now time.Time) (*x509.CertPool, error) {
+	return readRootsFieldAt("broker.ca_file", b.CAFile, now)
 }
 
 // LoadClientCertificate validates the Adapter's mTLS client certificate and

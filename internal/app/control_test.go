@@ -202,3 +202,75 @@ func TestLinkRefusesNonTerminals(t *testing.T) {
 		}
 	}
 }
+
+type fakeListener struct {
+	conns chan net.Conn
+}
+
+func (f *fakeListener) Accept() (net.Conn, error) {
+	c, ok := <-f.conns
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+
+func (f *fakeListener) Close() error   { return nil }
+func (f *fakeListener) Addr() net.Addr { return &net.UnixAddr{Name: "fake", Net: "unix"} }
+
+func TestControlListenerRejectsOverflowIteratively(t *testing.T) {
+	raw := &fakeListener{conns: make(chan net.Conn, 64)}
+	ln := &controlListener{Listener: raw, sem: make(chan struct{}, 2)}
+
+	// Fill both slots.
+	var held []net.Conn
+	for range 2 {
+		s, c := net.Pipe()
+		t.Cleanup(func() { _ = c.Close() })
+		raw.conns <- s
+		conn, err := ln.Accept()
+		if err != nil {
+			t.Fatalf("Accept held: %v", err)
+		}
+		held = append(held, conn)
+	}
+
+	// Queue a burst of overflow connections, then close the listener; Accept
+	// must drain and reject all of them in a loop without recursing, and admit
+	// the next connection once a slot opens.
+	const burst = 50
+	clients := make([]net.Conn, 0, burst)
+	for range burst {
+		s, c := net.Pipe()
+		clients = append(clients, c)
+		t.Cleanup(func() { _ = c.Close() })
+		raw.conns <- s
+	}
+	sNext, cNext := net.Pipe()
+	t.Cleanup(func() { _ = cNext.Close() })
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	// Verify every overflow connection was closed by Accept before releasing a slot.
+	buf := make([]byte, 1)
+	for i, c := range clients {
+		if _, err := c.Read(buf); err == nil {
+			t.Fatalf("overflow client %d was not closed", i)
+		}
+	}
+
+	// Release one slot and deliver one more connection; Accept must return it.
+	if err := held[0].Close(); err != nil {
+		t.Fatalf("close held[0]: %v", err)
+	}
+	raw.conns <- sNext
+	got := <-accepted
+	_ = got.Close()
+	_ = held[1].Close()
+}

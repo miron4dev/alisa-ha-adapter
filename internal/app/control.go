@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 
@@ -108,17 +110,48 @@ func lockControl() (*controlDir, error) {
 }
 
 // controlListener unlinks the socket through the original os.Root directory
-// descriptor on Close, so replacing the directory path never unlinks another
-// directory's file.
+// descriptor on Close, verifying os.SameFile so replacing the directory path or
+// socket never unlinks another listener's file, and bounds concurrent clients.
 type controlListener struct {
 	net.Listener
 	root *os.Root
+	info os.FileInfo
+	sem  chan struct{}
+}
+
+type controlConn struct {
+	net.Conn
+	once sync.Once
+	sem  chan struct{}
+}
+
+func (c *controlConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.sem })
+	return err
+}
+
+func (l *controlListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &controlConn{Conn: conn, sem: l.sem}, nil
+		default:
+			_ = conn.Close()
+		}
+	}
 }
 
 func (l *controlListener) Close() error {
 	err := l.Listener.Close()
-	if removeErr := l.root.Remove(controlSocketName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-		err = errors.Join(err, removeErr)
+	if cur, statErr := l.root.Lstat(controlSocketName); statErr == nil && os.SameFile(l.info, cur) {
+		if removeErr := l.root.Remove(controlSocketName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
 	}
 	return err
 }
@@ -143,12 +176,18 @@ func (d *controlDir) listen(ctx context.Context) (net.Listener, error) {
 	if ul, ok := ln.(*net.UnixListener); ok {
 		ul.SetUnlinkOnClose(false)
 	}
-	if os.Chmod(path, 0o600) != nil || !d.valid() {
+	if d.root.Chmod(controlSocketName, 0o600) != nil || !d.valid() {
 		_ = ln.Close()
 		_ = d.root.Remove(controlSocketName)
 		return nil, errSocket
 	}
-	return &controlListener{Listener: ln, root: d.root}, nil
+	sockInfo, err := d.root.Lstat(controlSocketName)
+	if err != nil || sockInfo.Mode()&os.ModeSocket == 0 {
+		_ = ln.Close()
+		_ = d.root.Remove(controlSocketName)
+		return nil, errSocket
+	}
+	return &controlListener{Listener: ln, root: d.root, info: sockInfo, sem: make(chan struct{}, 16)}, nil
 }
 
 func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -169,7 +208,8 @@ func dialControl(ctx context.Context, _, _ string) (net.Conn, error) {
 	if err != nil {
 		return nil, errSocket
 	}
-	if !d.valid() {
+	after, err := d.root.Lstat(controlSocketName)
+	if err != nil || !os.SameFile(info, after) || !d.valid() {
 		_ = conn.Close()
 		return nil, errRuntime
 	}
@@ -293,7 +333,7 @@ func RevokeWithReport() (RevokeReport, int, error) {
 	}
 	if status == http.StatusOK {
 		var rep RevokeReport
-		if json.Unmarshal(body, &rep) == nil && rep.Revoked && (rep.HandedOff > 0 || rep.Uncertain > 0) {
+		if jsonv2.Unmarshal(body, &rep, jsonv2.RejectUnknownMembers(true)) == nil && rep.Revoked && (rep.HandedOff > 0 || rep.Uncertain > 0) {
 			return rep, 3, nil
 		}
 	}
@@ -307,7 +347,7 @@ func Health(out io.Writer) (bool, error) {
 		return false, err
 	}
 	var h report
-	if json.Unmarshal(body, &h) != nil || !h.Live || (h.Ready && status != 200) || (!h.Ready && status != 503) {
+	if jsonv2.Unmarshal(body, &h, jsonv2.RejectUnknownMembers(true)) != nil || !h.Live || (h.Ready && status != 200) || (!h.Ready && status != 503) {
 		return false, errSocket
 	}
 	return h.Ready, json.NewEncoder(out).Encode(h)

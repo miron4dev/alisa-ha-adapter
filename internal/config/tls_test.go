@@ -250,4 +250,48 @@ func TestServerChainThreeCertsAndKeyTypes(t *testing.T) {
 	if _, err := pair.LoadCertificate(); err == nil {
 		t.Fatal("encrypted/headered PEM key accepted")
 	}
+
+	// Client mTLS multi-cert chain ordering & leaf EKU/KeyUsage checks (regression for validClientChain).
+	makeClientLeaf := func(pub crypto.PublicKey, ekus []x509.ExtKeyUsage, ku x509.KeyUsage, isCA bool) []byte {
+		t.Helper()
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(10), DNSNames: []string{"adapter.example.local"},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+			ExtKeyUsage: ekus, KeyUsage: ku, IsCA: isCA, BasicConstraintsValid: isCA,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, leafTmpl, interCert, pub, interKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	clientLeafPEM := makeClientLeaf(edPub, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, x509.KeyUsageDigitalSignature, false)
+	bpair := Broker{ClientCertFile: filepath.Join(dir, "client-chain.pem"), ClientKeyFile: filepath.Join(dir, "client-key.pem")}
+	writeFile(t, bpair.ClientKeyFile, edKeyPEM)
+
+	writeFile(t, bpair.ClientCertFile, bytes.Join([][]byte{clientLeafPEM, interPEM, rootPEM}, nil))
+	if _, err := bpair.LoadClientCertificate(); err != nil {
+		t.Fatalf("valid 3-cert client chain rejected: %v", err)
+	}
+	writeFile(t, bpair.ClientCertFile, bytes.Join([][]byte{clientLeafPEM, rootPEM, interPEM}, nil))
+	if _, err := bpair.LoadClientCertificate(); err == nil {
+		t.Fatal("out-of-order 3-cert client chain accepted")
+	}
+	writeFile(t, bpair.ClientCertFile, bytes.Join([][]byte{clientLeafPEM, rootPEM}, nil))
+	if _, err := bpair.LoadClientCertificate(); err == nil {
+		t.Fatal("broken client chain missing intermediate accepted")
+	}
+	// Leaf missing KeyUsageDigitalSignature or ExtKeyUsageClientAuth or marked IsCA must be rejected.
+	writeFile(t, bpair.ClientCertFile, makeClientLeaf(edPub, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, x509.KeyUsageKeyEncipherment, false))
+	if _, err := bpair.LoadClientCertificate(); err == nil {
+		t.Fatal("client leaf without KeyUsageDigitalSignature accepted")
+	}
+	writeFile(t, bpair.ClientCertFile, makeClientLeaf(edPub, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, x509.KeyUsageDigitalSignature, false))
+	if _, err := bpair.LoadClientCertificate(); err == nil {
+		t.Fatal("client leaf without ExtKeyUsageClientAuth accepted")
+	}
+	writeFile(t, bpair.ClientCertFile, makeClientLeaf(edPub, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, x509.KeyUsageDigitalSignature, true))
+	if _, err := bpair.LoadClientCertificate(); err == nil {
+		t.Fatal("CA client leaf accepted")
+	}
 }

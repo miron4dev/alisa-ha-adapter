@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -255,7 +256,7 @@ func TestAcceptedWithoutQueuedEvents(t *testing.T) {
 			hall, err := current.Lookup("hall")
 			must(t, err)
 			data.Notifications.Accepted = map[string]MappedProjection{
-				"heater": NewNotification(heater, 10, Projection{Online: true, Target: new(21.5)}).MappedProjection,
+				"heater": NewNotification(heater, 10, Projection{Online: true, Target: json.Number("21.5")}).MappedProjection,
 				"hall":   NewNotification(hall, 11, Projection{Online: true}).MappedProjection,
 			}
 			must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
@@ -474,5 +475,68 @@ func TestGrantTransactionHistory(t *testing.T) {
 	data.Grant.Access, data.Grant.Refresh = Digest{31}, Digest{32}
 	if !reflect.DeepEqual(read(t, s).Data, data) {
 		t.Fatal("rotation lost evidence or linked work")
+	}
+}
+
+func TestPendingNotificationsForBrokerMappingAndProjectionValidation(t *testing.T) {
+	c := dirs(t)
+	must(t, Init(c))
+	s := openStore(t, c)
+	defer s.Close()
+
+	brokerFP := strings.Repeat("b", 64)
+	staleFP := strings.Repeat("c", 64)
+	data := linked()
+	keep := NewNotificationWithMapping("heater", brokerFP, 10, Projection{Online: true, Target: json.Number("21.5")})
+	drop := NewNotificationWithMapping("hall", staleFP, 11, Projection{Online: true, Temperature: json.Number("20.0")})
+	data.Notifications.Queue = []Notification{keep, drop}
+	data.Notifications.Accepted = map[string]MappedProjection{
+		"heater": keep.MappedProjection,
+		"hall":   drop.MappedProjection,
+	}
+	must(t, s.Update(t.Context(), func(d *Data) error { *d = data; return nil }))
+
+	// Broker-mode mapping resolver preserves Broker-HMAC-tagged notifications
+	// while pruning stale ones (unlike Registry.Fingerprint which only has logical FPs).
+	got, err := s.PendingNotificationsFor(t.Context(), data.Grant.Binding, data.Grant.Generation, func(id string) (string, bool) {
+		if id == "heater" {
+			return brokerFP, true
+		}
+		return strings.Repeat("d", 64), true
+	})
+	if err != nil {
+		t.Fatalf("PendingNotificationsFor: %v", err)
+	}
+	if !reflect.DeepEqual(got, []Notification{keep}) {
+		t.Fatalf("PendingNotificationsFor queue = %+v, want [%+v]", got, keep)
+	}
+	snap := read(t, s)
+	if len(snap.Data.Notifications.Accepted) != 1 || snap.Data.Notifications.Accepted["heater"].Projection.Target != json.Number("21.5") {
+		t.Fatalf("PendingNotificationsFor accepted = %+v", snap.Data.Notifications.Accepted)
+	}
+
+	// Non-finite, non-RFC-8259, or oversized json.Number in Projection must be rejected fail-closed.
+	for _, bad := range []json.Number{
+		"NaN", "Inf", "-Inf", "1e999",
+		"+5", "0x1p3", "1_000", ".5", "5.", "01",
+		"not-a-number", json.Number(strings.Repeat("9", 65)),
+	} {
+		err := s.Update(t.Context(), func(d *Data) error {
+			d.Notifications.Queue = []Notification{NewNotificationWithMapping("heater", brokerFP, 12, Projection{Online: true, Target: bad})}
+			return nil
+		})
+		if !errors.Is(err, ErrData) {
+			t.Fatalf("Projection Target=%q: got %v, want ErrData", bad, err)
+		}
+	}
+
+	// Valid RFC 8259 finite JSON numbers (zero, negative, exponent) must be accepted.
+	for _, good := range []json.Number{"0", "-0", "-12.5", "1.5e2"} {
+		if err := s.Update(t.Context(), func(d *Data) error {
+			d.Notifications.Queue = []Notification{NewNotificationWithMapping("heater", brokerFP, 13, Projection{Online: true, Target: good})}
+			return nil
+		}); err != nil {
+			t.Fatalf("Projection Target=%q: unexpected error %v", good, err)
+		}
 	}
 }

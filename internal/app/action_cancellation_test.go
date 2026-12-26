@@ -3,15 +3,19 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
@@ -232,6 +236,115 @@ func TestMixedActionInterruptedHandoff(t *testing.T) {
 					}
 				})
 			})
+		})
+	}
+}
+
+func TestReserveActionRejectsRotatedBearer(t *testing.T) {
+	withActionIdentity(t, func(a *adapter, ctx context.Context, id oauth.Identity) {
+		// Simulate refresh-token rotation: access digest changes in storage
+		// without canceling ctx (direct mode keeps ctx live until AllowsUser check).
+		if err := a.store.UpdateGrant(t.Context(), func(tx *storage.GrantTransaction) error {
+			tx.Grant.Access = sha256.Sum256([]byte("rotated-access-token"))
+			tx.Grant.Refresh = sha256.Sum256([]byte("rotated-refresh-token"))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		record := newReservation(a)
+		err := a.reserveAction(ctx, id, &record)
+		if !errors.Is(err, oauth.ErrDenied) {
+			t.Fatalf("reserveAction after bearer rotation: got %v, want oauth.ErrDenied", err)
+		}
+		v, err := a.store.Read(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(v.Data.Requests) != 0 {
+			t.Fatalf("rotated bearer reserved durable request: %+v", v.Data.Requests)
+		}
+	})
+}
+
+func TestBrokerRestoreRevokesStaleOrExpiredGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		wrongBinding   bool
+		expiredRefresh bool
+	}{
+		{name: "mismatched_binding", wrongBinding: true},
+		{name: "expired_refresh", expiredRefresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			brokerCfg := &config.Config{
+				Broker: config.Broker{URL: "https://broker.local:8443"},
+				Yandex: config.Yandex{SkillID: "skill-1", OAuthClientID: "client-1"},
+			}
+			dir := t.TempDir()
+			stateDir := dir + "/state"
+			instDir := dir + "/inst"
+			if err := os.MkdirAll(stateDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(instDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			c := &config.Config{
+				StateDir:        stateDir,
+				InstallationDir: instDir,
+				Broker:          brokerCfg.Broker,
+				Yandex:          brokerCfg.Yandex,
+			}
+			if err := storage.Init(c); err != nil {
+				t.Fatal(err)
+			}
+			store, err := storage.Open(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			snap, err := store.Read(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			installFP := sha256.Sum256([]byte("broker-install-1"))
+			expectedBind := brokerBinding(c, snap.InstallationID, installFP)
+			grantBind := expectedBind
+			if tc.wrongBinding {
+				grantBind = sha256.Sum256([]byte("wrong-binding"))
+			}
+			refreshExp := time.Now().Add(time.Hour).Unix()
+			if tc.expiredRefresh {
+				refreshExp = time.Now().Add(-time.Minute).Unix()
+			}
+			if err := store.Update(t.Context(), func(d *storage.Data) error {
+				d.BrokerInstallationFP = installFP
+				d.Grant = &storage.Grant{
+					Binding:        grantBind,
+					Generation:     sha256.Sum256([]byte("gen-1")),
+					Access:         sha256.Sum256([]byte("acc-1")),
+					Refresh:        sha256.Sum256([]byte("ref-1")),
+					ConsumedCode:   sha256.Sum256([]byte("code-1")),
+					AccessExpires:  time.Now().Add(time.Hour).Unix(),
+					RefreshExpires: refreshExp,
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			a := &adapter{store: store}
+			if err := a.restore(t.Context(), c); err != nil {
+				t.Fatalf("restore: %v", err)
+			}
+			after, err := store.Read(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Data.Grant != nil {
+				t.Fatalf("broker restore kept %s grant on disk", tc.name)
+			}
 		})
 	}
 }

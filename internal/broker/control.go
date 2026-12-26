@@ -851,34 +851,43 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 	workerCtx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWorkers()
 
-	done := make(chan error, 4)
-	go func() {
-		err := httpSrv.Serve(mtlsLn)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	go func() {
-		err := ctrlSrv.Serve(newLimitedListener(ctrlLn, 16, nil, nil))
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	go func() {
-		err := b.RunMonitor(workerCtx)
-		if errors.Is(err, context.Canceled) {
-			err = nil
-		}
-		done <- err
-	}()
-	go func() {
-		b.RunMaintenance(workerCtx)
-		done <- nil
-	}()
+	workers := []func() error{
+		func() error {
+			err := httpSrv.Serve(mtlsLn)
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		},
+		func() error {
+			err := ctrlSrv.Serve(newLimitedListener(ctrlLn, 16, nil, nil))
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		},
+		func() error {
+			err := b.RunMonitor(workerCtx)
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
+		},
+		func() error {
+			b.RunMaintenance(workerCtx)
+			return nil
+		},
+	}
+
+	done := make(chan error, len(workers))
+	for _, worker := range workers {
+		go func() {
+			done <- worker()
+		}()
+	}
 
 	var fatalErr error
+	remaining := len(workers)
 	select {
 	case <-ctx.Done():
 	case <-b.fatalCh:
@@ -887,6 +896,7 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 		b.triggerFatal("store_failed")
 		fatalErr = errors.New("broker terminal failure: store_failed")
 	case err := <-done:
+		remaining--
 		if err != nil {
 			b.triggerFatal("worker_failed")
 			fatalErr = err
@@ -910,6 +920,17 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 	}
 	b.trust.CloseAllConnections()
 	_ = ctrlSrv.Shutdown(drainCtx)
+	for remaining > 0 {
+		select {
+		case err := <-done:
+			remaining--
+			if fatalErr == nil && err != nil {
+				fatalErr = err
+			}
+		case <-drainCtx.Done():
+			remaining = 0
+		}
+	}
 	b.audit.Close(drainCtx)
 	return fatalErr
 }

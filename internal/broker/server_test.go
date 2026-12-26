@@ -1407,3 +1407,114 @@ func TestAuditBinaryActionFrame(t *testing.T) {
 		t.Fatal("missing sanitized invalid frame summary")
 	}
 }
+
+func TestBrokerPreWriteGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		trigger     func(env *e2eBrokerEnv) func()
+		wantErrKind string
+	}{
+		{
+			name: "peer_revoked_before_prewrite",
+			trigger: func(env *e2eBrokerEnv) func() {
+				env.broker.trust.controlMu.Lock()
+				cur := env.broker.trust.Snapshot()
+				env.broker.trust.trust.Store(&TrustSnapshot{
+					Epoch:       cur.Epoch + 1,
+					Allowed:     nil,
+					Roots:       cur.Roots,
+					RootDigests: cur.RootDigests,
+				})
+				return func() { env.broker.trust.controlMu.Unlock() }
+			},
+			wantErrKind: ErrKindDenied,
+		},
+		{
+			name: "write_budget_exhausted_before_prewrite",
+			trigger: func(env *e2eBrokerEnv) func() {
+				drained := false
+				for i := 0; i < 64; i++ {
+					if _, ok := env.broker.limits.ConsumeWrite("living-thermostat"); !ok {
+						drained = true
+						break
+					}
+				}
+				if !drained {
+					t.Error("expected ConsumeWrite loop to exhaust write budget")
+				}
+				return func() {}
+			},
+			wantErrKind: ErrKindRateLimited,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := startE2EBroker(t, nil)
+			if err := ControlAdmitClient(env.files.clientLeaf.spkiHex, 0); err != nil {
+				t.Fatal(err)
+			}
+			view, _ := env.broker.ConfirmLimitsSnapshot()
+			if _, err := env.broker.ConfirmLimits(t.Context(), ConfirmLimitsRequest{LimitsDigest: view.LimitsDigest}); err != nil {
+				t.Fatal(err)
+			}
+			env.clk.Advance(2 * time.Minute)
+			var mapFP [32]byte
+			for _, d := range env.broker.latestSnap.Load().Devices {
+				if d.ID == "living-thermostat" {
+					mapFP = d.MappingFP
+					break
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ws, _, err := env.dialWS(t, ctx, "/v1/actions", env.files.clientLeaf.tlsCert)
+			if err != nil {
+				t.Fatalf("dial /v1/actions: %v", err)
+			}
+			defer ws.CloseNow()
+			startRaw, _ := jsonv2.Marshal(ActionStart{
+				ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+				InstallationFP: env.broker.InstallationFP(), MappingFP: mapFP,
+				Capability: "devices.capabilities.range", Instance: "temperature",
+				Value: json.Number("22"), BudgetMS: 1500,
+			})
+			if err := ws.Write(ctx, websocket.MessageText, startRaw); err != nil {
+				t.Fatal(err)
+			}
+			var release func()
+			defer func() {
+				if release != nil {
+					release()
+				}
+			}()
+			var result *ActionResultFrame
+			for {
+				_, raw, err := ws.Read(ctx)
+				if err != nil {
+					t.Fatalf("ws.Read: %v", err)
+				}
+				frame, err := DecodeServerActionFrame(raw)
+				if err != nil {
+					t.Fatalf("DecodeServerActionFrame: %v", err)
+				}
+				if frame.Result != nil {
+					result = frame.Result
+					break
+				}
+				if frame.Permit.Stage == homeassistant.StagePostWrite {
+					release = tc.trigger(env)
+				}
+				rep, _ := jsonv2.Marshal(PermitReply{Type: "permit_reply", Seq: frame.Permit.Seq, Allow: true})
+				if err := ws.Write(ctx, websocket.MessageText, rep); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if result.HandedOff || result.ErrKind != tc.wantErrKind {
+				t.Fatalf("%s: result=%+v, want HandedOff=false ErrKind=%q", tc.name, result, tc.wantErrKind)
+			}
+			if len(env.sim.Posts()) != 0 {
+				t.Fatalf("%s: PreWrite allowed HA POST despite denial (posts=%d)", tc.name, len(env.sim.Posts()))
+			}
+		})
+	}
+}

@@ -245,8 +245,13 @@ func (tm *TrustManager) untrackConn(raw net.Conn) {
 	ac := tm.active[raw]
 	delete(tm.active, raw)
 	tm.admissionMu.Unlock()
-	if ac != nil && ac.timer != nil {
-		ac.timer.Stop()
+	if ac != nil {
+		if ac.timer != nil {
+			ac.timer.Stop()
+		}
+		if ac.cancel != nil {
+			ac.cancel()
+		}
 	}
 }
 

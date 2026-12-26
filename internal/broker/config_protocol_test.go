@@ -130,6 +130,9 @@ func TestParseAndLoadConfig(t *testing.T) {
 }
 
 func FuzzBrokerConfig(f *testing.F) {
+	if data, err := os.ReadFile("../../examples/broker.yaml"); err == nil {
+		f.Add(data)
+	}
 	f.Add([]byte("listen: \"127.0.0.1:8443\"\n"))
 	f.Add([]byte("listen: \":0\"\nallowed_client_dns: \"*.example\"\n"))
 	f.Add([]byte(""))

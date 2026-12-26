@@ -337,7 +337,7 @@ func DecodeClientActionFrame(data []byte) (ClientActionFrame, error) {
 	var head struct {
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal(data, &head); err != nil {
+	if err := jsonv2.Unmarshal(data, &head); err != nil {
 		return ClientActionFrame{}, ErrProtocol
 	}
 	switch head.Type {
