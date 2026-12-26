@@ -183,11 +183,13 @@ type Projection struct {
 	CO2         json.Number `json:"co2,omitzero"`
 }
 
+var jsonNumberPattern = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
+
 func validOptionalNumber(n json.Number) bool {
 	if n == "" {
 		return true
 	}
-	if len(n) > 64 {
+	if len(n) > 64 || !jsonNumberPattern.MatchString(string(n)) {
 		return false
 	}
 	f, err := strconv.ParseFloat(string(n), 64)
@@ -322,10 +324,6 @@ func (n Notifications) valid() bool {
 	return fitsJSON(n.Queue, 4<<20)
 }
 
-func cloneProjection(p Projection) Projection {
-	return p
-}
-
 func cloneGrant(g *Grant) *Grant {
 	if g == nil {
 		return nil
@@ -357,19 +355,7 @@ func cloneSnapshot(v Snapshot) Snapshot {
 			out.Data.Requests[i] = req
 		}
 	}
-	if v.Data.Notifications.Accepted != nil {
-		out.Data.Notifications.Accepted = make(map[string]MappedProjection, len(v.Data.Notifications.Accepted))
-		for k, mp := range v.Data.Notifications.Accepted {
-			mp.Projection = cloneProjection(mp.Projection)
-			out.Data.Notifications.Accepted[k] = mp
-		}
-	}
-	if v.Data.Notifications.Queue != nil {
-		out.Data.Notifications.Queue = make([]Notification, len(v.Data.Notifications.Queue))
-		for i, n := range v.Data.Notifications.Queue {
-			n.Projection = cloneProjection(n.Projection)
-			out.Data.Notifications.Queue[i] = n
-		}
-	}
+	out.Data.Notifications.Accepted = maps.Clone(v.Data.Notifications.Accepted)
+	out.Data.Notifications.Queue = slices.Clone(v.Data.Notifications.Queue)
 	return out
 }

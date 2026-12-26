@@ -515,14 +515,28 @@ func TestPendingNotificationsForBrokerMappingAndProjectionValidation(t *testing.
 		t.Fatalf("PendingNotificationsFor accepted = %+v", snap.Data.Notifications.Accepted)
 	}
 
-	// Non-finite or malformed json.Number in Projection must be rejected fail-closed.
-	for _, bad := range []json.Number{"NaN", "Inf", "not-a-number", json.Number(strings.Repeat("9", 65))} {
+	// Non-finite, non-RFC-8259, or oversized json.Number in Projection must be rejected fail-closed.
+	for _, bad := range []json.Number{
+		"NaN", "Inf", "-Inf", "1e999",
+		"+5", "0x1p3", "1_000", ".5", "5.", "01",
+		"not-a-number", json.Number(strings.Repeat("9", 65)),
+	} {
 		err := s.Update(t.Context(), func(d *Data) error {
 			d.Notifications.Queue = []Notification{NewNotificationWithMapping("heater", brokerFP, 12, Projection{Online: true, Target: bad})}
 			return nil
 		})
 		if !errors.Is(err, ErrData) {
 			t.Fatalf("Projection Target=%q: got %v, want ErrData", bad, err)
+		}
+	}
+
+	// Valid RFC 8259 finite JSON numbers (zero, negative, exponent) must be accepted.
+	for _, good := range []json.Number{"0", "-0", "-12.5", "1.5e2"} {
+		if err := s.Update(t.Context(), func(d *Data) error {
+			d.Notifications.Queue = []Notification{NewNotificationWithMapping("heater", brokerFP, 13, Projection{Online: true, Target: good})}
+			return nil
+		}); err != nil {
+			t.Fatalf("Projection Target=%q: unexpected error %v", good, err)
 		}
 	}
 }

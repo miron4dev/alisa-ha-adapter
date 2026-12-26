@@ -132,16 +132,17 @@ func (c *controlConn) Close() error {
 }
 
 func (l *controlListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case l.sem <- struct{}{}:
-		return &controlConn{Conn: conn, sem: l.sem}, nil
-	default:
-		_ = conn.Close()
-		return l.Accept()
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &controlConn{Conn: conn, sem: l.sem}, nil
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 

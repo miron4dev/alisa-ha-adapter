@@ -851,35 +851,43 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 	workerCtx, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWorkers()
 
-	done := make(chan error, 4)
-	go func() {
-		err := httpSrv.Serve(mtlsLn)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	go func() {
-		err := ctrlSrv.Serve(newLimitedListener(ctrlLn, 16, nil, nil))
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-		done <- err
-	}()
-	go func() {
-		err := b.RunMonitor(workerCtx)
-		if errors.Is(err, context.Canceled) {
-			err = nil
-		}
-		done <- err
-	}()
-	go func() {
-		b.RunMaintenance(workerCtx)
-		done <- nil
-	}()
+	workers := []func() error{
+		func() error {
+			err := httpSrv.Serve(mtlsLn)
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		},
+		func() error {
+			err := ctrlSrv.Serve(newLimitedListener(ctrlLn, 16, nil, nil))
+			if errors.Is(err, http.ErrServerClosed) {
+				return nil
+			}
+			return err
+		},
+		func() error {
+			err := b.RunMonitor(workerCtx)
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
+		},
+		func() error {
+			b.RunMaintenance(workerCtx)
+			return nil
+		},
+	}
+
+	done := make(chan error, len(workers))
+	for _, worker := range workers {
+		go func() {
+			done <- worker()
+		}()
+	}
 
 	var fatalErr error
-	remaining := 4
+	remaining := len(workers)
 	select {
 	case <-ctx.Done():
 	case <-b.fatalCh:
