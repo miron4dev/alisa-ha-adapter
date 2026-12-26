@@ -1,9 +1,13 @@
-package broker
+// Package brokerproto defines the versioned wire DTOs and strict encoding/json/v2
+// codecs shared between the DMZ Adapter client (internal/brokerclient) and the
+// private HA Broker server (internal/broker). It performs no I/O.
+package brokerproto
 
 import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,6 +39,8 @@ const (
 var (
 	// ErrProtocol indicates a malformed, oversized, or unsupported wire frame.
 	ErrProtocol = errors.New("invalid broker wire frame")
+
+	identRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
 
 // WireLimits is the explicit lowercase JSON encoding of device.Limits.
@@ -227,7 +233,8 @@ const (
 	PermitReasonAdapterStorageInvalid = "adapter_storage_invalid"
 )
 
-func outcomeToWire(o homeassistant.ActionOutcome) string {
+// OutcomeToWire maps an internal homeassistant.ActionOutcome to its wire token.
+func OutcomeToWire(o homeassistant.ActionOutcome) string {
 	switch o {
 	case homeassistant.OutcomeDone:
 		return OutcomeDone
@@ -237,6 +244,20 @@ func outcomeToWire(o homeassistant.ActionOutcome) string {
 		return OutcomeRejected
 	default:
 		return OutcomeUncertain
+	}
+}
+
+// WireToOutcome maps a wire outcome token to homeassistant.ActionOutcome.
+func WireToOutcome(s string) homeassistant.ActionOutcome {
+	switch s {
+	case OutcomeDone:
+		return homeassistant.OutcomeDone
+	case OutcomeNotSent:
+		return homeassistant.OutcomeNotSent
+	case OutcomeRejected:
+		return homeassistant.OutcomeRejected
+	default:
+		return homeassistant.OutcomeUncertain
 	}
 }
 

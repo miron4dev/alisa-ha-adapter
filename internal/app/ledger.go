@@ -40,7 +40,7 @@ func (a *adapter) actionMappingWith(results map[string]storage.Outcome, bindings
 		key := deviceKey(d.ID())
 		if _, ok := results[key]; ok {
 			fp := d.Fingerprint()
-			if a.broker != nil {
+			if a.backend.UsesBrokerMappings() {
 				if bfp, ok := bindings[d.ID()]; ok {
 					fp += ":" + hex.EncodeToString(bfp[:])
 				}
@@ -76,7 +76,7 @@ func (a *adapter) restoreActions(ctx context.Context) error {
 			// In Broker mode before Broker confirms mapping_fp on /v1/stream,
 			// defer mapping-change discard until reconcileBrokerSnapshot runs,
 			// while still closing any crash-interrupted Pending entries.
-			if a.broker == nil && (len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results)) {
+			if !a.backend.UsesBrokerMappings() && (len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results)) {
 				d.Requests[i] = storage.Request{ID: r.ID, Expires: r.Expires, ExpiresNanos: r.ExpiresNanos, Discarded: true}
 				changed = true
 			} else if r.Pending {
@@ -107,10 +107,8 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 		if !id.AllowsUser(d.Grant, now.Unix()) {
 			return oauth.ErrDenied
 		}
-		if a.broker != nil {
-			if err := a.checkActionMapping(*req); err != nil {
-				return err
-			}
+		if err := a.backend.CheckActionMapping(*req); err != nil {
+			return err
 		}
 		d.Requests = slices.DeleteFunc(d.Requests, func(r storage.Request) bool {
 			if !expired(r, now) {

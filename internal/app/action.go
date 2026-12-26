@@ -130,14 +130,12 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 	}
 	record.Payload = sha256.Sum256(data)
 	start := time.Now()
-	// In Broker mode, fail closed with DEVICE_UNREACHABLE (including cached
-	// action replays) while installation_fp is unconfirmed (ADR-0007 §4).
-	if a.broker != nil {
-		if _, confirmed := a.brokerConfirmed(); !confirmed {
-			a.logAction(ctx, start, reply, false)
-			a.writeAuthorizedJSON(ctx, w, id, unavailable)
-			return
-		}
+	// Fail closed with DEVICE_UNREACHABLE (including cached action replays)
+	// whenever the upstream installation binding is unconfirmed.
+	if _, confirmed := a.backend.Confirmed(); !confirmed {
+		a.logAction(ctx, start, reply, false)
+		a.writeAuthorizedJSON(ctx, w, id, unavailable)
+		return
 	}
 	err = a.runAction(ctx, id, commands, &record)
 	if errors.Is(err, errUnconfirmedMapping) {
@@ -170,28 +168,24 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	if a.broker != nil {
-		err = a.grants.Dispatch(ctx, id, func() error {
-			return a.checkActionMapping(record)
-		})
-		if errors.Is(err, errUnconfirmedMapping) {
-			// Dispatch verified the bearer. Suppress every dynamic result,
-			// including cached successes, while the stream is unconfirmed.
-			writeJSONBody(w, unavailable)
-			return
-		}
-		if errors.Is(err, errConflict) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if err != nil {
-			writeAuthError(ctx, w, err)
-			return
-		}
-		writeJSONBody(w, body)
+	err = a.grants.Dispatch(ctx, id, func() error {
+		return a.backend.CheckActionMapping(record)
+	})
+	if errors.Is(err, errUnconfirmedMapping) {
+		// Dispatch verified the bearer. Suppress every dynamic result,
+		// including cached successes, while the stream is unconfirmed.
+		writeJSONBody(w, unavailable)
 		return
 	}
-	a.writeAuthorizedJSON(ctx, w, id, body)
+	if errors.Is(err, errConflict) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		writeAuthError(ctx, w, err)
+		return
+	}
+	writeJSONBody(w, body)
 }
 
 type actionLog struct {
@@ -266,16 +260,7 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeUncertain, Code: string(uncertain), Err: storage.ErrInvalid}
 				}
 			}()
-			if a.broker != nil {
-				installFP, bindings := a.actionBindings()
-				if installFP != cmd.installFP || bindings[cmd.deviceID] != cmd.mappingFP {
-					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: string(uncertain)}
-					return
-				}
-				cmd.result = a.broker.ExecuteThermostatAction(budget, id, authorize, cmd.deviceID, cmd.installFP, cmd.mappingFP, cmd.req)
-			} else {
-				cmd.result = a.ha.ExecuteThermostatAction(budget, authorize, cmd.deviceID, cmd.req)
-			}
+			cmd.result = a.backend.ExecuteThermostatAction(budget, id, authorize, cmd)
 		})
 	}
 	group.Wait()

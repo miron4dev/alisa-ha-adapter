@@ -39,7 +39,9 @@ func newTestAdapter(t *testing.T) (*adapter, *config.Config) {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	return &adapter{ha: ha, reg: reg, store: store, log: slog.New(slog.DiscardHandler)}, c
+	a := &adapter{ha: ha, reg: reg, store: store, log: slog.New(slog.DiscardHandler)}
+	a.initBackend()
+	return a, c
 }
 
 func TestRestoreLink(t *testing.T) {

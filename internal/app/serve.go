@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerclient"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
@@ -53,14 +53,14 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	var (
 		reg *device.Registry
 		ha  *homeassistant.Client
-		bc  *broker.Client
+		bc  *brokerclient.Client
 	)
 	if c.UsesBroker() {
 		reg, err = device.CompileLogical(c.Devices)
 		if err != nil {
 			return err
 		}
-		bc, err = broker.NewClient(c.Broker, broker.ClientOptions{})
+		bc, err = brokerclient.New(c.Broker, brokerclient.ClientOptions{})
 		if err != nil {
 			return err
 		}
@@ -85,9 +85,7 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	}
 	defer store.Close()
 	a := &adapter{cfg: c, reg: reg, ha: ha, broker: bc, store: store}
-	if bc != nil {
-		a.brokerState = newBrokerRuntimeState()
-	}
+	a.initBackend()
 	if err := a.restore(ctx, c); err != nil {
 		return a.abandonStartup(ctx, err)
 	}
@@ -122,13 +120,8 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
 	pairing := oauth.NewPairing(c.Yandex.OAuthClientID, a.identity)
 	grants := oauth.NewService(pairing, c.Yandex, a.store)
-	if a.broker != nil {
-		grants.SetBrokerHooks(oauth.BrokerHooks{
-			Confirm:  a.brokerConfirmed,
-			OnCancel: a.broker.CancelActions,
-			OnDrain:  a.broker.DrainActions,
-			OnWarn:   a.logDrainWarning,
-		})
+	if hooks, ok := a.backend.OAuthHooks(); ok {
+		grants.SetBrokerHooks(hooks)
 	}
 	a.grants = grants
 	mux := http.NewServeMux()
@@ -160,12 +153,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	go func() { done <- listenerResult(control.Serve(private), controlFailure) }()
 	go func() {
 		// The monitor can stop unexpectedly or fail to persist approvals.
-		var err error
-		if a.broker != nil {
-			err = a.monitorBroker(worker)
-		} else {
-			err = a.monitor(worker)
-		}
+		err := a.backend.Run(worker)
 		switch {
 		case err == nil:
 			done <- ""

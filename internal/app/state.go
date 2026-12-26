@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerclient"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -22,8 +22,9 @@ import (
 type adapter struct {
 	cfg                *config.Config
 	reg                *device.Registry
+	backend            deviceBackend
 	ha                 *homeassistant.Client
-	broker             *broker.Client
+	broker             *brokerclient.Client
 	brokerState        *brokerRuntimeState
 	store              *storage.Store
 	adapterInstallID   storage.Digest
@@ -84,10 +85,7 @@ func (a *adapter) restore(ctx context.Context, c *config.Config) error {
 		a.saved = maps.Clone(v.Data.Approvals)
 		restored := maps.Clone(a.saved)
 		a.savedMu.Unlock()
-		if a.broker != nil {
-			a.broker.RestoreApprovals(restored)
-		}
-		return nil
+		return a.backend.RestoreApprovals(restored)
 	}
 	a.identity = binding(c, v.InstallationID)
 	if g := v.Data.Grant; g != nil {
@@ -108,7 +106,7 @@ func (a *adapter) restore(ctx context.Context, c *config.Config) error {
 	a.saved = maps.Clone(v.Data.Approvals)
 	restored := maps.Clone(a.saved)
 	a.savedMu.Unlock()
-	if err := a.ha.RestoreApprovals(restored); err != nil {
+	if err := a.backend.RestoreApprovals(restored); err != nil {
 		return err
 	}
 	_, _, err = a.syncLimits(ctx)
@@ -123,14 +121,7 @@ func (a *adapter) syncLimits(ctx context.Context) (map[string]thermostat.Approva
 	defer a.savedMu.Unlock()
 	next := make(map[string]thermostat.Approval)
 	for _, d := range a.reg.Devices() {
-		var approval thermostat.Approval
-		var ok bool
-		if a.broker != nil {
-			approval, ok = a.broker.ThermostatApproval(d.ID())
-		} else if a.ha != nil {
-			approval, ok = a.ha.ThermostatApproval(d.ID())
-		}
-		if ok {
+		if approval, ok := a.backend.ThermostatApproval(d.ID()); ok {
 			next[d.ID()] = approval
 		}
 	}

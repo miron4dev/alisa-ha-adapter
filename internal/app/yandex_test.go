@@ -236,6 +236,7 @@ func newYandexHarness(t *testing.T, devices []config.Device, stateDir, instDir s
 			}
 		},
 	}
+	h.a.initBackend()
 	if err := h.a.restore(t.Context(), c); err != nil {
 		store.Close()
 		t.Fatal(err)
@@ -988,6 +989,7 @@ func TestRestartPreservesLinkNarrowedRangeAndSignalsVisibleEdits(t *testing.T) {
 			reg: reg, ha: haClient, store: store,
 			onDiscoveryChange: func(fp storage.Digest) { signals <- fp },
 		}
+		a.initBackend()
 		if err := a.restore(t.Context(), c); err != nil {
 			store.Close()
 			t.Fatal(err)

@@ -4,10 +4,7 @@ package broker
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
-	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
@@ -21,11 +18,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerproto"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
-	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
 
@@ -74,7 +71,7 @@ type Broker struct {
 	haUnitGen    int64
 	haUnit       string
 	haFault      string
-	latestSnap   atomic.Pointer[SnapshotFrame]
+	latestSnap   atomic.Pointer[brokerproto.SnapshotFrame]
 	snapNotify   chan struct{}
 	streamActive atomic.Bool
 
@@ -552,9 +549,9 @@ func (b *Broker) publishSnapshot(snap homeassistant.Snapshot, unit, fault string
 	if fault != "unit_pending" {
 		live = snap.Climate(unit)
 	}
-	devices := make([]SnapshotDevice, 0, len(b.reg.Devices()))
+	devices := make([]brokerproto.SnapshotDevice, 0, len(b.reg.Devices()))
 	for _, d := range b.reg.Devices() {
-		sd := SnapshotDevice{
+		sd := brokerproto.SnapshotDevice{
 			ID:        d.ID(),
 			Type:      d.Type(),
 			MappingFP: b.mappingFPs[d.ID()],
@@ -562,9 +559,9 @@ func (b *Broker) publishSnapshot(snap homeassistant.Snapshot, unit, fault string
 		switch d.Type() {
 		case device.Thermostat:
 			entity, limits, _ := d.Thermostat()
-			tv := &ThermostatView{}
+			tv := &brokerproto.ThermostatView{}
 			if appr, hasAppr := b.ha.ThermostatApproval(d.ID()); hasAppr {
-				tv.Approval = ToWireApproval(appr)
+				tv.Approval = brokerproto.ToWireApproval(appr)
 			}
 			if live == nil {
 				tv.ErrorCode = "DEVICE_UNREACHABLE"
@@ -595,15 +592,15 @@ func (b *Broker) publishSnapshot(snap homeassistant.Snapshot, unit, fault string
 			st, _ := climate.Map(d, live)
 			if st.Online() {
 				sd.Online = true
-				sd.Properties = ToWireProperties(st.Measurements)
+				sd.Properties = brokerproto.ToWireProperties(st.Measurements)
 			} else {
 				sd.Fault = "unavailable"
 			}
 		}
 		devices = append(devices, sd)
 	}
-	frame := &SnapshotFrame{
-		ProtocolVersion: ProtocolVersion,
+	frame := &brokerproto.SnapshotFrame{
+		ProtocolVersion: brokerproto.ProtocolVersion,
 		Type:            "snapshot",
 		InstallationFP:  b.installationFP,
 		Generation:      snap.Generation(),
@@ -703,7 +700,7 @@ func (b *Broker) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := jsonv2.Marshal(snap)
-	if err != nil || len(body) > MaxSnapshotBytes {
+	if err != nil || len(body) > brokerproto.MaxSnapshotBytes {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -772,7 +769,7 @@ func (b *Broker) handleStream(w http.ResponseWriter, r *http.Request) {
 				cancelConn()
 			}
 		}()
-		writeSnapshot := func(frame *SnapshotFrame) bool {
+		writeSnapshot := func(frame *brokerproto.SnapshotFrame) bool {
 			if frame == nil {
 				return true
 			}
@@ -782,7 +779,7 @@ func (b *Broker) handleStream(w http.ResponseWriter, r *http.Request) {
 				return false
 			}
 			raw, merr := jsonv2.Marshal(frame)
-			if merr != nil || len(raw) > MaxSnapshotBytes {
+			if merr != nil || len(raw) > brokerproto.MaxSnapshotBytes {
 				cancelConn()
 				return false
 			}
@@ -845,424 +842,6 @@ func (b *Broker) handleStream(w http.ResponseWriter, r *http.Request) {
 	<-readDone
 }
 
-func randomActionID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
-	peer, _ := r.Context().Value(peerInfoKey{}).(PeerIdentity)
-	if reason := b.trust.CheckPeerAuthorized(peer); reason != ReasonOK {
-		b.audit.Refusal(reason)
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	select {
-	case b.actionSlots <- struct{}{}:
-		defer func() { <-b.actionSlots }()
-	default:
-		b.audit.Refusal(ReasonRateLimited)
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
-	b.actionWG.Add(1)
-	defer b.actionWG.Done()
-	if !b.limits.AllowActionStart() {
-		b.audit.Refusal(ReasonRateLimited)
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
-
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-	if err != nil {
-		return
-	}
-	defer func() { _ = conn.CloseNow() }()
-	conn.SetReadLimit(MaxActionFrameBytes)
-
-	connCtx, cancelConn := context.WithCancel(r.Context())
-	defer cancelConn()
-
-	startCtx, cancelStart := context.WithTimeout(connCtx, actionStartReadLimit)
-	msgType, rawStart, err := conn.Read(startCtx)
-	cancelStart()
-	if err != nil {
-		return
-	}
-	if msgType != websocket.MessageText {
-		b.audit.Refusal(ReasonInvalidFrame)
-		return
-	}
-	start, err := DecodeActionStart(rawStart)
-	if err != nil {
-		b.audit.Refusal(ReasonInvalidFrame)
-		return
-	}
-	actionID := randomActionID()
-
-	writeResult := func(frame ActionResultFrame) {
-		frame.Type = "action_result"
-		frame.ActionID = actionID
-		frame.InstallationFP = b.installationFP
-		if fp, ok := b.mappingFPs[start.DeviceID]; ok {
-			frame.MappingFP = fp
-		}
-		raw, merr := jsonv2.Marshal(frame)
-		if merr != nil {
-			return
-		}
-		wctx, wcancel := context.WithTimeout(connCtx, actionResultWriteMax)
-		_ = conn.Write(wctx, websocket.MessageText, raw)
-		wcancel()
-	}
-
-	if start.InstallationFP != b.installationFP {
-		b.audit.ActionEvent("rejected", actionID, "<unknown>", peer.SPKI, false, OutcomeNotSent, "DEVICE_UNREACHABLE", ErrKindInstallationChanged)
-		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", ErrKind: ErrKindInstallationChanged})
-		return
-	}
-	d, err := b.reg.Lookup(start.DeviceID)
-	if err != nil {
-		b.audit.ActionEvent("rejected", actionID, "<unknown>", peer.SPKI, false, OutcomeNotSent, "DEVICE_NOT_FOUND", "")
-		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: "DEVICE_NOT_FOUND"})
-		return
-	}
-	if _, _, isThermo := d.Thermostat(); !isThermo {
-		b.audit.ActionEvent("rejected", actionID, start.DeviceID, peer.SPKI, false, OutcomeNotSent, "INVALID_ACTION", "")
-		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: "INVALID_ACTION"})
-		return
-	}
-	wantMapFP := b.mappingFPs[start.DeviceID]
-	if start.MappingFP != wantMapFP {
-		b.audit.ActionEvent("rejected", actionID, start.DeviceID, peer.SPKI, false, OutcomeNotSent, "DEVICE_UNREACHABLE", ErrKindStaleMapping)
-		writeResult(ActionResultFrame{
-			Outcome:  OutcomeNotSent,
-			Code:     "DEVICE_UNREACHABLE",
-			ErrKind:  ErrKindStaleMapping,
-			Approval: ToWireApproval(b.currentApproval(start.DeviceID)),
-		})
-		return
-	}
-	if _, err := d.Resolve(start.Capability, start.Instance); err != nil {
-		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: "INVALID_ACTION", Approval: ToWireApproval(b.currentApproval(start.DeviceID))})
-		return
-	}
-	var relRaw json.RawMessage
-	if start.Relative != nil {
-		if *start.Relative {
-			relRaw = json.RawMessage("true")
-		} else {
-			relRaw = json.RawMessage("false")
-		}
-	}
-	req := thermostat.Request{
-		Capability: start.Capability,
-		Instance:   start.Instance,
-		Value:      json.RawMessage(start.Value),
-		Relative:   relRaw,
-	}
-	if err := thermostat.ValidateRequest(req); err != nil {
-		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: thermostat.Code(err), Approval: ToWireApproval(b.currentApproval(start.DeviceID))})
-		return
-	}
-
-	b.audit.ActionEvent("action_start", actionID, start.DeviceID, peer.SPKI, false, "", "", "")
-
-	budget := time.Duration(min(start.BudgetMS, MaxActionBudgetMS)) * time.Millisecond
-	gwCtx, cancelGW := context.WithTimeout(context.WithoutCancel(connCtx), budget)
-	defer cancelGW()
-
-	replyCh := make(chan PermitReply, 1)
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		defer func() {
-			if recover() != nil {
-				b.audit.ConnPanic("action_reader")
-				cancelGW()
-				cancelConn()
-			}
-		}()
-		for {
-			mtype, data, rerr := conn.Read(connCtx)
-			if rerr != nil {
-				cancelGW()
-				return
-			}
-			if mtype != websocket.MessageText {
-				b.audit.Refusal(ReasonInvalidFrame)
-				cancelGW()
-				cancelConn()
-				return
-			}
-			frame, perr := DecodeClientActionFrame(data)
-			if perr != nil {
-				b.audit.Refusal(ReasonInvalidFrame)
-				cancelGW()
-				cancelConn()
-				return
-			}
-			if frame.Cancel {
-				cancelGW()
-				continue
-			}
-			if frame.Reply != nil {
-				select {
-				case replyCh <- *frame.Reply:
-				case <-connCtx.Done():
-					return
-				}
-			}
-		}
-	}()
-
-	permitTTL := time.Duration(b.cfg.Limits.PermitTTLMS) * time.Millisecond
-	var (
-		seq             uint32
-		stateMu         sync.Mutex
-		errKind         string
-		stageSentAt     = make(map[homeassistant.DispatchStage]time.Time)
-		stageTTL        = make(map[homeassistant.DispatchStage]time.Duration)
-		gReservation    *DialReservation
-		reserved, spent int64
-	)
-	setErrKind := func(k string) {
-		stateMu.Lock()
-		if errKind == "" {
-			errKind = k
-		}
-		stateMu.Unlock()
-	}
-	getErrKind := func() string {
-		stateMu.Lock()
-		defer stateMu.Unlock()
-		return errKind
-	}
-
-	defer func() {
-		stateMu.Lock()
-		resv := gReservation
-		gReservation = nil
-		stateMu.Unlock()
-		resv.Release()
-	}()
-
-	authorize := func(stageCtx context.Context, stage homeassistant.DispatchStage, check func() error) error {
-		if reason := b.trust.CheckPeerAuthorized(peer); reason != ReasonOK {
-			b.audit.Refusal(reason)
-			setErrKind(ErrKindDenied)
-			return oauth.ErrDenied
-		}
-		if err := stageCtx.Err(); err != nil {
-			return err
-		}
-		switch stage {
-		case homeassistant.StageG0Dial:
-			if !b.limits.ConsumeDial(start.DeviceID) {
-				b.audit.Refusal(ReasonRateLimited)
-				setErrKind(ErrKindRateLimited)
-				return thermostat.ErrUnavailable
-			}
-		case homeassistant.StagePostDial:
-			if !b.isConfirmed(start.DeviceID) {
-				setErrKind(ErrKindWritesLocked)
-				return thermostat.ErrUnavailable
-			}
-			resv, ok := b.limits.ConsumePostDialAndReserveG(start.DeviceID)
-			if !ok {
-				b.audit.Refusal(ReasonRateLimited)
-				setErrKind(ErrKindRateLimited)
-				return thermostat.ErrUnavailable
-			}
-			stateMu.Lock()
-			gReservation = resv
-			stateMu.Unlock()
-		case homeassistant.StageGDial:
-			stateMu.Lock()
-			resv := gReservation
-			stateMu.Unlock()
-			resv.Use()
-		case homeassistant.StagePostWrite:
-			stamp, err := b.reserveDailyWrite(stageCtx, start.DeviceID)
-			if err != nil {
-				if errors.Is(err, thermostat.ErrUnavailable) {
-					b.audit.Refusal(ReasonRateLimited)
-					setErrKind(ErrKindRateLimited)
-				} else if errors.Is(err, ErrStoreInvalid) {
-					setErrKind(ErrKindBrokerStorageInvalid)
-				}
-				return err
-			}
-			stateMu.Lock()
-			reserved = stamp
-			stateMu.Unlock()
-		case homeassistant.StageQueued, homeassistant.StageG0Write, homeassistant.StageNoOp, homeassistant.StageGWrite:
-		}
-
-		ttl := permitTTL
-		if dl, ok := stageCtx.Deadline(); ok {
-			if rem := time.Until(dl); rem < ttl {
-				ttl = rem
-			}
-		}
-		ms := int64(ttl / time.Millisecond)
-		if ms <= 0 || ms > int64(MaxPermitTTL/time.Millisecond) {
-			return context.DeadlineExceeded
-		}
-		ttlMS := uint32(ms)
-		seq++
-		curSeq := seq
-		reqFrame := PermitRequest{
-			Type:     "permit_request",
-			ActionID: actionID,
-			Seq:      curSeq,
-			Stage:    stage,
-			TTLMS:    ttlMS,
-		}
-		rawReq, merr := jsonv2.Marshal(reqFrame)
-		if merr != nil {
-			return oauth.ErrDenied
-		}
-		t0 := b.nowFn()
-		wctx, wcancel := context.WithTimeout(connCtx, ttl)
-		werr := conn.Write(wctx, websocket.MessageText, rawReq)
-		wcancel()
-		if werr != nil {
-			return werr
-		}
-
-		timer := time.NewTimer(ttl)
-		defer timer.Stop()
-		var reply PermitReply
-		select {
-		case reply = <-replyCh:
-		case <-stageCtx.Done():
-			return stageCtx.Err()
-		case <-b.fatalCh:
-			setErrKind(ErrKindBrokerStorageInvalid)
-			return thermostat.ErrUnavailable
-		case <-timer.C:
-			setErrKind(ErrKindDenied)
-			return oauth.ErrDenied
-		}
-		if reply.Seq != curSeq {
-			cancelConn()
-			setErrKind(ErrKindDenied)
-			return oauth.ErrDenied
-		}
-		if !reply.Allow {
-			if reply.Reason == PermitReasonAdapterStorageInvalid {
-				setErrKind(ErrKindAdapterStorageInvalid)
-				return storage.ErrInvalid
-			}
-			setErrKind(ErrKindDenied)
-			return oauth.ErrDenied
-		}
-		stateMu.Lock()
-		stageSentAt[stage] = t0
-		stageTTL[stage] = ttl
-		stateMu.Unlock()
-		return check()
-	}
-
-	var handed atomic.Bool
-
-	hooks := homeassistant.ActionHooks{
-		AuthorizeStage: authorize,
-		PreWrite: func(stage homeassistant.DispatchStage) error {
-			if reason := b.trust.CheckPeerAuthorized(peer); reason != ReasonOK {
-				b.audit.Refusal(reason)
-				setErrKind(ErrKindDenied)
-				return oauth.ErrDenied
-			}
-			if stage == homeassistant.StagePostWrite {
-				if !b.isConfirmed(start.DeviceID) {
-					setErrKind(ErrKindWritesLocked)
-					return thermostat.ErrUnavailable
-				}
-				if b.mappingFPs[start.DeviceID] != wantMapFP {
-					setErrKind(ErrKindStaleMapping)
-					return thermostat.ErrUnavailable
-				}
-			}
-			stateMu.Lock()
-			t0 := stageSentAt[stage]
-			ttl := stageTTL[stage]
-			stateMu.Unlock()
-			if elapsed := b.nowFn().Sub(t0); t0.IsZero() || ttl <= 0 || elapsed < 0 || elapsed >= ttl {
-				setErrKind(ErrKindDenied)
-				return oauth.ErrDenied
-			}
-			if stage == homeassistant.StagePostWrite {
-				win, ok := b.limits.ConsumeWrite(start.DeviceID)
-				if !ok {
-					b.audit.Refusal(ReasonRateLimited)
-					setErrKind(ErrKindRateLimited)
-					return thermostat.ErrUnavailable
-				}
-				stateMu.Lock()
-				spent = win[len(win)-1]
-				stateMu.Unlock()
-			}
-			return nil
-		},
-		OnHandoff: func() {
-			handed.Store(true)
-			// ActionEvent only enqueues in memory under the dispatch lock.
-			b.audit.ActionEvent("handed_off", actionID, start.DeviceID, peer.SPKI, true, "", "", "")
-		},
-	}
-
-	res := func() homeassistant.ActionResult {
-		defer b.trust.trackAction(peer.SPKI, &handed)()
-		return b.ha.ExecuteThermostatActionWithHooks(gwCtx, nil, hooks, start.DeviceID, req)
-	}()
-
-	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
-	stateMu.Lock()
-	reservation, actual := reserved, spent
-	stateMu.Unlock()
-	storeErr := b.persistActionState(saveCtx, start.DeviceID, reservation, actual)
-	stopSave()
-
-	kind := getErrKind()
-	outcome := outcomeToWire(res.Outcome)
-	code := res.Code
-	switch {
-	case kind == ErrKindRateLimited && !res.HandedOff:
-		code = "DEVICE_BUSY"
-	case (kind == ErrKindWritesLocked || kind == ErrKindStaleMapping) && !res.HandedOff:
-		code = "DEVICE_UNREACHABLE"
-	case kind == ErrKindBrokerStorageInvalid:
-		outcome = OutcomeUncertain
-		code = "DEVICE_UNREACHABLE"
-	case outcome != OutcomeDone && code == "":
-		code = "DEVICE_UNREACHABLE"
-	}
-	if storeErr != nil {
-		kind = ErrKindBrokerStorageInvalid
-		outcome = OutcomeUncertain
-		code = "DEVICE_UNREACHABLE"
-	}
-
-	b.audit.ActionEvent("action_result", actionID, start.DeviceID, peer.SPKI, res.HandedOff, outcome, code, kind)
-	writeResult(ActionResultFrame{
-		HandedOff: res.HandedOff,
-		Outcome:   outcome,
-		Code:      code,
-		ErrKind:   kind,
-		Target:    res.Target,
-		Approval:  ToWireApproval(res.Approval),
-	})
-	cancelConn()
-	_ = conn.Close(websocket.StatusNormalClosure, "")
-	<-readerDone
-	if storeErr != nil {
-		b.triggerFatal("broker_store_failed")
-	}
-}
-
 // reserveDailyWrite makes the debit restart-safe before asking for the
 // post_write permit. A crash leaves a conservative charge covering the
 // entire action budget. No disk I/O occurs under stream.dispatch.
@@ -1278,7 +857,7 @@ func (b *Broker) reserveDailyWrite(ctx context.Context, id string) (int64, error
 		if d.WriteWindows == nil {
 			d.WriteWindows = map[string][]int64{}
 		}
-		stamp = now.Add(MaxActionBudgetMS*time.Millisecond + time.Second).Unix()
+		stamp = now.Add(brokerproto.MaxActionBudgetMS*time.Millisecond + time.Second).Unix()
 		d.WriteWindows[id] = append(window, stamp)
 		return nil
 	})

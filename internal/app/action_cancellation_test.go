@@ -335,6 +335,7 @@ func TestBrokerRestoreRevokesStaleOrExpiredGrant(t *testing.T) {
 			}
 
 			a := &adapter{store: store}
+			a.initBackend()
 			if err := a.restore(t.Context(), c); err != nil {
 				t.Fatalf("restore: %v", err)
 			}

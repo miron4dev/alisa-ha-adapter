@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerproto"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
@@ -116,7 +117,7 @@ func (r *RateLimitConfig) applyDefaults() error {
 		{&r.WritePerMin, 6, 120, "write_per_min"},
 		{&r.WriteBurst, 2, 16, "write_burst"},
 		{&r.DailyWrites, 100, 2000, "daily_writes"},
-		{&r.PermitTTLMS, 100, int(MaxPermitTTL / time.Millisecond), "permit_ttl_ms"},
+		{&r.PermitTTLMS, 100, int(brokerproto.MaxPermitTTL / time.Millisecond), "permit_ttl_ms"},
 	}
 	for _, c := range checks {
 		if err := set(c.dst, c.def, c.ceiling, c.name); err != nil {

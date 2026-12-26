@@ -12,7 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerclient"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerproto"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
@@ -45,7 +46,7 @@ type brokerRuntimeState struct {
 	installFP  storage.Digest
 	binding    storage.Digest
 	mappingFPs map[string]storage.Digest
-	latestSnap *broker.SnapshotFrame
+	latestSnap *brokerproto.SnapshotFrame
 }
 
 func newBrokerRuntimeState() *brokerRuntimeState {
@@ -75,7 +76,7 @@ func (a *adapter) actionBindings() (storage.Digest, map[string]storage.Digest) {
 	return a.brokerState.installFP, a.brokerState.mappingFPs
 }
 
-func (a *adapter) brokerSnapshot() (*broker.SnapshotFrame, bool) {
+func (a *adapter) brokerSnapshot() (*brokerproto.SnapshotFrame, bool) {
 	if a.brokerState == nil {
 		return nil, false
 	}
@@ -101,10 +102,10 @@ func (a *adapter) logDrainWarning(reason string, rep oauth.DrainReport) {
 func (a *adapter) monitorBroker(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
-	events := make(chan broker.StreamEvent, 1)
+	events := make(chan brokerclient.StreamEvent, 1)
 
 	workers.Go(func() {
-		err := a.broker.RunStream(ctx, func(ev broker.StreamEvent) {
+		err := a.broker.RunStream(ctx, func(ev brokerclient.StreamEvent) {
 			select {
 			case events <- ev:
 			case <-ctx.Done():
@@ -169,7 +170,7 @@ func (a *adapter) handleBrokerDisconnect(fault string) {
 	a.publishBrokerStatus(0, false, fault)
 }
 
-func (a *adapter) reconcileBrokerSnapshot(ctx context.Context, frame *broker.SnapshotFrame) error {
+func (a *adapter) reconcileBrokerSnapshot(ctx context.Context, frame *brokerproto.SnapshotFrame) error {
 	newFP := frame.InstallationFP
 	newBind := brokerBinding(a.cfg, a.adapterInstallID, newFP)
 
@@ -338,7 +339,7 @@ func (a *adapter) publishBrokerStatus(gen int64, ready bool, fault string) {
 	a.status.Store(next)
 }
 
-func (a *adapter) mapBrokerQueryDevice(id string, frame *broker.SnapshotFrame) queryDevice {
+func (a *adapter) mapBrokerQueryDevice(id string, frame *brokerproto.SnapshotFrame) queryDevice {
 	d, err := a.reg.Lookup(id)
 	if err != nil {
 		return queryDevice{ID: id, ErrorCode: "DEVICE_NOT_FOUND"}
@@ -346,7 +347,7 @@ func (a *adapter) mapBrokerQueryDevice(id string, frame *broker.SnapshotFrame) q
 	if frame == nil || !frame.Ready {
 		return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 	}
-	var match *broker.SnapshotDevice
+	var match *brokerproto.SnapshotDevice
 	for i := range frame.Devices {
 		if frame.Devices[i].ID == id {
 			match = &frame.Devices[i]
@@ -381,7 +382,7 @@ func (a *adapter) mapBrokerQueryDevice(id string, frame *broker.SnapshotFrame) q
 		if !match.Online {
 			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 		}
-		wireProps, err := broker.FromWireProperties(match.Properties)
+		wireProps, err := brokerproto.FromWireProperties(match.Properties)
 		if err != nil {
 			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 		}

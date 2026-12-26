@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerproto"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -217,13 +218,13 @@ type SourceStatus struct {
 
 // ConfirmLimitEntry describes one thermostat for operator GET /confirm-limits review.
 type ConfirmLimitEntry struct {
-	DeviceID         string         `json:"device_id"`
-	Entity           string         `json:"entity"`
-	MappingFP        storage.Digest `json:"mapping_fp"`
-	ConfiguredLimits WireLimits     `json:"configured_limits"`
-	EffectiveRange   *WireRange     `json:"effective_range,omitempty"`
-	Online           bool           `json:"online"`
-	Confirmed        bool           `json:"confirmed"`
+	DeviceID         string                 `json:"device_id"`
+	Entity           string                 `json:"entity"`
+	MappingFP        storage.Digest         `json:"mapping_fp"`
+	ConfiguredLimits brokerproto.WireLimits `json:"configured_limits"`
+	EffectiveRange   *brokerproto.WireRange `json:"effective_range,omitempty"`
+	Online           bool                   `json:"online"`
+	Confirmed        bool                   `json:"confirmed"`
 }
 
 // ConfirmLimitsView is returned by GET /confirm-limits.
@@ -359,7 +360,7 @@ func (b *Broker) ConfirmLimitsSnapshot() (ConfirmLimitsView, map[string]thermost
 			DeviceID:         d.ID(),
 			Entity:           entity,
 			MappingFP:        b.mappingFPs[d.ID()],
-			ConfiguredLimits: WireLimits{Min: limits.Min, Max: limits.Max, Step: limits.Step},
+			ConfiguredLimits: brokerproto.WireLimits{Min: limits.Min, Max: limits.Max, Step: limits.Step},
 			Confirmed:        b.isConfirmed(d.ID()),
 		}
 		if live != nil {
@@ -368,7 +369,7 @@ func (b *Broker) ConfirmLimitsSnapshot() (ConfirmLimitsView, map[string]thermost
 				if _, evalErr := thermostat.Evaluate(limits, b.currentApproval(d.ID()), view); evalErr == nil {
 					if appr, hasAppr := b.ha.ThermostatApproval(d.ID()); hasAppr {
 						entry.Online = true
-						entry.EffectiveRange = &WireRange{
+						entry.EffectiveRange = &brokerproto.WireRange{
 							Min:       appr.Range.Min,
 							Max:       appr.Range.Max,
 							Precision: appr.Range.Precision,
@@ -390,11 +391,11 @@ func (b *Broker) ConfirmLimitsSnapshot() (ConfirmLimitsView, map[string]thermost
 
 func computeLimitsDigest(installFP storage.Digest, entries []ConfirmLimitEntry) storage.Digest {
 	type digestItem struct {
-		DeviceID         string         `json:"device_id"`
-		Entity           string         `json:"entity"`
-		MappingFP        storage.Digest `json:"mapping_fp"`
-		ConfiguredLimits WireLimits     `json:"configured_limits"`
-		EffectiveRange   WireRange      `json:"effective_range"`
+		DeviceID         string                 `json:"device_id"`
+		Entity           string                 `json:"entity"`
+		MappingFP        storage.Digest         `json:"mapping_fp"`
+		ConfiguredLimits brokerproto.WireLimits `json:"configured_limits"`
+		EffectiveRange   brokerproto.WireRange  `json:"effective_range"`
 	}
 	items := make([]digestItem, 0, len(entries))
 	for _, e := range entries {
