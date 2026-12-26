@@ -17,6 +17,50 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
 
+// DispatchStage identifies which checkpoint of a thermostat action is being
+// authorized. Direct v1 callers ignore it; the HA Broker maps it to wire
+// permit_request stages.
+type DispatchStage string
+
+const (
+	StageQueued    DispatchStage = "queued"
+	StageG0Dial    DispatchStage = "g0_dial"
+	StageG0Write   DispatchStage = "g0_write"
+	StageNoOp      DispatchStage = "noop"
+	StagePostDial  DispatchStage = "post_dial"
+	StagePostWrite DispatchStage = "post_write"
+	StageGDial     DispatchStage = "g_dial"
+	StageGWrite    DispatchStage = "g_write"
+)
+
+type stageKey struct{}
+
+func withStage(ctx context.Context, stage DispatchStage) context.Context {
+	if stage == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stageKey{}, stage)
+}
+
+// StageFromContext returns the DispatchStage associated with an Authorize call,
+// or empty when invoked outside a staged thermostat action.
+func StageFromContext(ctx context.Context) DispatchStage {
+	stage, _ := ctx.Value(stageKey{}).(DispatchStage)
+	return stage
+}
+
+// ActionHooks supplies optional cross-process guard callbacks used by the HA
+// Broker. Zero-value ActionHooks preserves direct v1 behavior identically.
+type ActionHooks struct {
+	// PreWrite runs while stream.dispatch.RLock() is held, after HA currency
+	// and thermostat preWire checks and immediately before marking POST handoff.
+	// It must not perform I/O or acquire locks that can conflict with dispatch.
+	PreWrite func(DispatchStage) error
+	// OnHandoff runs under stream.dispatch.RLock() right when StagePostWrite
+	// commits handoff immediately prior to releasing the lock for socket write.
+	OnHandoff func()
+}
+
 // Authorize orders a single in-memory handoff with grant changes. The
 // caller binds it to the request's original bearer through oauth.Service.Dispatch.
 type Authorize func(context.Context, func() error) error
@@ -70,6 +114,10 @@ type ServiceResult struct {
 // negotiation) without holding stream.dispatch across network I/O.
 // It never retries or reads back. Only ExecuteThermostatAction calls it.
 func (c *Client) setTemperature(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, authorize Authorize, preWire func() error) (ServiceResult, error) {
+	return c.setTemperatureWithHooks(ctx, deviceID, plan, basis, authorize, preWire, ActionHooks{})
+}
+
+func (c *Client) setTemperatureWithHooks(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, authorize Authorize, preWire func() error, hooks ActionHooks) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
 	if err != nil || authorize == nil {
 		return ServiceResult{}, ErrDenied
@@ -83,7 +131,17 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 		return ServiceResult{}, ErrDenied
 	}
 
-	guard := &actionGuard{client: c, basis: basis, entity: write.EntityID, authorize: authorize, preWire: preWire}
+	guard := &actionGuard{
+		client:     c,
+		basis:      basis,
+		entity:     write.EntityID,
+		authorize:  authorize,
+		preWire:    preWire,
+		dialStage:  StagePostDial,
+		writeStage: StagePostWrite,
+		hook:       hooks.PreWrite,
+		onHandoff:  hooks.OnHandoff,
+	}
 	// A completed POST can narrow the range even on cancellation. The action
 	// checks its shared deadline when finalizing the result.
 	ctx, cancel := WithBudget(ctx)
@@ -113,20 +171,25 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 }
 
 type actionGuard struct {
-	client    *Client
-	basis     Snapshot
-	entity    string
-	authorize Authorize
-	preWire   func() error
-	handedOff atomic.Bool
-	rejected  bool
+	client     *Client
+	basis      Snapshot
+	entity     string
+	authorize  Authorize
+	preWire    func() error
+	dialStage  DispatchStage
+	writeStage DispatchStage
+	hook       func(DispatchStage) error
+	onHandoff  func()
+	handedOff  atomic.Bool
+	refusal    atomic.Pointer[error]
+	rejected   bool
 }
 
 // Run once before dialing and again at the first HTTP write. Only POST
 // depends on a planned snapshot. Reads validate the returned evidence
 // against the live stream, retaining even late bounds that narrow approval.
-func (g *actionGuard) check(ctx context.Context, handoff bool) error {
-	return g.authorize.check(ctx, func() error {
+func (g *actionGuard) check(ctx context.Context, stage DispatchStage, handoff bool) error {
+	return g.authorize.check(withStage(ctx, stage), func() error {
 		g.client.stream.dispatch.RLock()
 		defer g.client.stream.dispatch.RUnlock()
 		if err := ctx.Err(); err != nil {
@@ -143,12 +206,20 @@ func (g *actionGuard) check(ctx context.Context, handoff bool) error {
 				return err
 			}
 		}
-		// Cancellation can arrive while preWire waits for the thermostat lock.
+		if g.hook != nil {
+			if err := g.hook(stage); err != nil {
+				return err
+			}
+		}
+		// Cancellation can arrive while preWire or hook runs.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if handoff {
 			g.handedOff.Store(true)
+			if g.onHandoff != nil {
+				g.onHandoff()
+			}
 		}
 		return nil
 	})
@@ -165,7 +236,7 @@ func (g *actionGuard) transport(base *http.Transport, req *http.Request) *http.T
 	t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		// net/http detaches the dial context from request cancellation.
 		// Check the original request after waiting for a connection slot.
-		if err := g.check(requestCtx, false); err != nil {
+		if err := g.check(requestCtx, g.dialStage, false); err != nil {
 			return nil, err
 		}
 		raw, err := t.DialContext(ctx, network, addr)
@@ -183,8 +254,15 @@ func (g *actionGuard) transport(base *http.Transport, req *http.Request) *http.T
 				return nil, err
 			}
 		}
+		postWrite := g.writeStage == StagePostWrite || g.entity != ""
 		return &serviceConn{Conn: conn, begin: func() error {
-			return g.check(requestCtx, true)
+			if err := g.check(requestCtx, g.writeStage, postWrite); err != nil {
+				// net/http may report a concurrent read error instead of
+				// this refusal. Keep the decision on the request's guard.
+				g.refusal.Store(&err)
+				return err
+			}
+			return nil
 		}}, nil
 	}
 	return t

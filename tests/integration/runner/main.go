@@ -188,6 +188,9 @@ func run(action string) error {
 	if rest, ok := strings.CutPrefix(action, "store-"); ok {
 		return offlineStore(rest)
 	}
+	if strings.HasPrefix(action, "broker-") {
+		return runBrokerAction(action)
+	}
 	if action == "wait-simulator" {
 		return waitSimulator()
 	}

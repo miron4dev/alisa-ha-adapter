@@ -83,11 +83,16 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			}
 			return 0
 		case "revoke":
-			if err := app.Revoke(); err != nil {
+			rep, code, err := app.RevokeWithReport()
+			if err != nil {
 				fmt.Fprintln(stderr, err)
-				return 1
+				return code
 			}
-			return 0
+			if code == 3 {
+				fmt.Fprintf(stderr, "WARNING: local link revoked, but %d handed-off and %d uncertain thermostat write(s) may still be in flight; verify Home Assistant heating state directly.\n",
+					rep.HandedOff, rep.Uncertain)
+			}
+			return code
 		case "health":
 			ready, err := app.Health(stdout)
 			if err != nil {
@@ -119,13 +124,21 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		registry, err := device.Compile(c.Devices)
+		var registry *device.Registry
+		if c.UsesBroker() {
+			registry, err = device.CompileLogical(c.Devices)
+		} else {
+			registry, err = device.Compile(c.Devices)
+		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		switch args[0] {
 		case "check":
+			if c.UsesBroker() {
+				return checkBroker(c.Broker, registry, stdout, stderr)
+			}
 			return check(c.HomeAssistant, registry, stdout, stderr)
 		case "recover":
 			return recoverOffline(c, stdin, stdout, stderr)

@@ -1,0 +1,114 @@
+# Isolated 3-network black-box Compose overlay for Adapter <-> HA Broker <-> HA Simulator.
+# No host files, sockets, or ports.
+# Network isolation:
+#   - dmz:         runner <-> adapter ONLY
+#   - broker_link: adapter <-> broker ONLY
+#   - home:        broker <-> ha-sim (+ runner test controller) ONLY
+# Adapter has ZERO network path to ha-sim and ZERO HA credentials mounted.
+networks:
+  dmz:
+    internal: true
+  broker_link:
+    internal: true
+  home:
+    internal: true
+
+volumes:
+  tools:
+  a_config:
+  a_secrets:
+  a_tls:
+  a_state:
+  a_installation:
+  b_config:
+  b_secrets:
+  b_tls:
+  b_state:
+  b_installation:
+  ha_sim:
+  probe:
+
+x-isolation: &isolation
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  user: "10001:10001"
+  dns: [127.0.0.1]
+  logging:
+    driver: none
+
+x-go: &go
+  <<: *isolation
+  platform: linux/amd64
+  image: golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
+
+services:
+  adapter:
+    volumes: !override
+      - a_config:/etc/alisa-ha-adapter:ro
+      - a_secrets:/run/secrets:ro
+      - a_tls:/run/tls:ro
+      - a_state:/var/lib/alisa-ha-adapter
+      - a_installation:/var/lib/alisa-ha-installation
+    dns: [127.0.0.1]
+    networks:
+      dmz:
+        aliases: [adapter.test]
+      broker_link:
+
+  broker:
+    volumes: !override
+      - b_config:/etc/alisa-ha-broker:ro
+      - b_secrets:/run/secrets:ro
+      - b_tls:/run/tls:ro
+      - b_state:/var/lib/alisa-ha-broker
+      - b_installation:/var/lib/alisa-ha-broker-installation
+    dns: [127.0.0.1]
+    networks:
+      broker_link:
+        aliases: [broker.internal]
+      home:
+
+  broker-fixtures:
+    <<: *go
+    command: [sh, -ec, "cat > /tools/runner && chmod 755 /tools/runner && exec /tools/runner broker-fixtures"]
+    network_mode: none
+    user: "0:0"
+    cap_add: [CHOWN]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    volumes:
+      - tools:/tools
+      - a_config:/a_config
+      - a_secrets:/a_secrets
+      - a_tls:/a_tls
+      - a_state:/a_state
+      - a_installation:/a_installation
+      - b_config:/b_config
+      - b_secrets:/b_secrets
+      - b_tls:/b_tls
+      - b_state:/b_state
+      - b_installation:/b_installation
+      - ha_sim:/ha_sim
+      - probe:/probe
+
+  ha-sim:
+    <<: *go
+    entrypoint: [/tools/runner, broker-sim]
+    networks:
+      home:
+        aliases: [ha-sim.home]
+    volumes:
+      - tools:/tools:ro
+      - ha_sim:/ha-sim:ro
+
+  runner:
+    <<: *go
+    entrypoint: [/tools/runner]
+    networks: [dmz, home]
+    environment:
+      BROKER_PROBE_MODE: ${BROKER_PROBE_MODE:-}
+      BROKER_PROBE_PIN: ${BROKER_PROBE_PIN:-}
+    volumes:
+      - tools:/tools:ro
+      - probe:/probe:rw

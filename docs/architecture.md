@@ -6,7 +6,9 @@ This document describes the package architecture, trust boundaries, runtime subs
 
 ## 1. High-Level System Overview
 
-The adapter runs as a single static Go binary (`cmd/alisa-ha-adapter`) inside a hardened non-root container (`10001:10001`) on a private network that can reach Home Assistant while exposing only its public HTTPS routes to Yandex Smart Home and the linking browser.
+> The diagram shows private direct HA mode. In [segmented mode](network.md), the adapter sends logical requests over mTLS to a separate `alisa-ha-broker` on BACKEND. The Broker owns HA credentials, transport, mappings and thermostat limits. [ADR-0007](adr/0007-ha-broker-protocol-and-handoff.md) specifies how it coordinates handoff and revocation with the adapter.
+
+In direct mode the adapter runs as a single static Go binary (`cmd/alisa-ha-adapter`) inside a hardened non-root container (`10001:10001`) on a private network that can reach Home Assistant while exposing only its public HTTPS routes to Yandex Smart Home and the linking browser.
 
 ```mermaid
 flowchart LR

@@ -50,6 +50,7 @@ var scenarios = map[string]scenario{
 	"recovery":        recovery,
 	"tls":             rotation,
 	"smoke":           smoke,
+	"broker":          brokerScenario,
 	"simulator":       func(ctx context.Context, p *project) error { return p.runner(ctx, "simulate") },
 }
 

@@ -1,0 +1,54 @@
+# Synthetic example configuration for alisa-ha-broker (BACKEND VM).
+# Replace placeholder paths, origins, and entities outside the repository.
+listen: ":8443"
+
+tls:
+  cert_file: /run/tls/broker.crt
+  key_file: /run/tls/broker.key
+
+client_ca_file: /run/tls/client-ca.crt
+allowed_client_dns: adapter.internal.example
+
+state_dir: /var/lib/alisa-ha-broker
+installation_dir: /var/lib/alisa-ha-broker-installation
+
+home_assistant:
+  url: https://ha.home.example:8123
+  # Operator-provisioned installation identifier; change when replacing HA behind the same URL.
+  installation_id: home-primary-1
+  token_file: /run/secrets/ha_token
+  ca_file: /run/tls/ha-ca.crt
+
+limits:
+  # Provisional initial default; calibrate on the target Proxmox VM before enabling production writes.
+  permit_ttl_ms: 100
+  write_per_min: 6
+  write_burst: 2
+  daily_writes: 100
+
+devices:
+  - id: living-room-climate
+    type: sensor.climate
+    name: Living Room Climate
+    room: Living Room
+    properties:
+      temperature:
+        primary:
+          entity: sensor.living_room_temperature
+        fallback:
+          entity: climate.living_room
+          attribute: current_temperature
+      humidity:
+        primary:
+          entity: sensor.living_room_humidity
+      co2_level:
+        primary:
+          entity: sensor.living_room_co2
+  - id: living-room-thermostat
+    type: thermostat
+    name: Living Room Thermostat
+    room: Living Room
+    entity: climate.living_room
+    min: 16
+    max: 24
+    step: 0.5

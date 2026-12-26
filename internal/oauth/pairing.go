@@ -64,6 +64,7 @@ type Pairing struct {
 	clientID string
 	binding  [32]byte
 	now      func() time.Time
+	confirm  func() ([32]byte, bool)
 
 	mu      sync.Mutex
 	stopped bool
@@ -76,6 +77,41 @@ type Pairing struct {
 // NewPairing starts closed for the installation and configured client.
 func NewPairing(clientID string, binding [32]byte) *Pairing {
 	return &Pairing{clientID: clientID, binding: binding, now: time.Now}
+}
+
+// SetConfirmCheck installs an optional Broker installation confirmation check.
+// When set, pairing cannot open or issue codes unless Broker has confirmed the
+// current installation fingerprint.
+func (p *Pairing) SetConfirmCheck(fn func() ([32]byte, bool)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.confirm = fn
+}
+
+// SetBinding updates the installation binding under lock, discarding any open
+// window or pending code bound to a previous installation.
+func (p *Pairing) SetBinding(binding [32]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.binding != binding {
+		p.binding = binding
+		p.clearLocked()
+	}
+}
+
+// Binding returns the current installation binding.
+func (p *Pairing) Binding() [32]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.binding
+}
+
+// CloseWindow discards any active pairing window or pending code without
+// permanently stopping future pairing attempts.
+func (p *Pairing) CloseWindow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clearLocked()
 }
 
 func (*Pairing) String() string { return "[redacted]" }
@@ -125,6 +161,14 @@ func (p *Pairing) Open() string {
 	if p.stopped {
 		return ""
 	}
+	if p.confirm != nil {
+		b, ok := p.confirm()
+		if !ok {
+			p.clearLocked()
+			return ""
+		}
+		p.binding = b
+	}
 	pin, err := rand.Int(rand.Reader, big.NewInt(100_000_000))
 	if err != nil {
 		return ""
@@ -148,6 +192,12 @@ func (p *Pairing) begin(tx transaction, previous [32]byte) (remaining time.Durat
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.expireLocked()
+	if p.confirm != nil {
+		if b, ok := p.confirm(); !ok || b != p.binding {
+			p.clearLocked()
+			return 0, false
+		}
+	}
 	if p.window == nil {
 		return 0, false
 	}
@@ -179,6 +229,12 @@ func (p *Pairing) approve(cookie, csrf, pin string) (code string, tx transaction
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.expireLocked()
+	if p.confirm != nil {
+		if b, ok := p.confirm(); !ok || b != p.binding {
+			p.clearLocked()
+			return "", transaction{}, false
+		}
+	}
 	w := p.window
 	if w == nil {
 		return "", transaction{}, false

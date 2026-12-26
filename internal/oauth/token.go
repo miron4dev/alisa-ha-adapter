@@ -3,6 +3,7 @@ package oauth
 import (
 	"crypto/sha256"
 	"encoding/json/v2"
+	"errors"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -104,6 +105,8 @@ func (s *Service) Token(w http.ResponseWriter, r *http.Request) {
 	if failure == "" {
 		issued, err := s.exchange(r.Context(), r.PostForm)
 		switch {
+		case errors.Is(err, errTemporarilyUnavailable):
+			status, failure = http.StatusServiceUnavailable, "temporarily_unavailable"
 		case err != nil:
 			status, failure = http.StatusInternalServerError, "server_error"
 		case issued.Access == "":

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,12 +25,31 @@ type Config struct {
 	StateDir        string        `yaml:"state_dir"`
 	InstallationDir string        `yaml:"installation_dir"`
 	HomeAssistant   HomeAssistant `yaml:"home_assistant"`
+	Broker          Broker        `yaml:"broker"`
 	Yandex          Yandex
 	Devices         []Device
 }
 
+// UsesBroker reports whether this adapter is configured for private HA Broker
+// mode instead of direct Home Assistant mode.
+func (c *Config) UsesBroker() bool {
+	return c != nil && c.Broker.URL != ""
+}
+
+// Broker holds the private HA Broker mTLS client configuration (ADR-0007).
+type Broker struct {
+	roles          *keyRoles
+	URL            string          `yaml:"url"`
+	CAFile         string          `yaml:"ca_file"`
+	ClientCertFile string          `yaml:"client_cert_file"`
+	ClientKeyFile  string          `yaml:"client_key_file"`
+	Roots          *x509.CertPool  `yaml:"-" json:"-"`
+	Certificate    tls.Certificate `yaml:"-" json:"-"`
+}
+
 // TLS holds the public HTTPS server certificate paths and loaded key pair.
 type TLS struct {
+	roles       *keyRoles
 	CertFile    string          `yaml:"cert_file"`
 	KeyFile     string          `yaml:"key_file"`
 	Certificate tls.Certificate `yaml:"-" json:"-"`
@@ -88,6 +108,15 @@ func (HomeAssistant) GoString() string { return redacted }
 // LogValue redacts HomeAssistant values in structured logs.
 func (HomeAssistant) LogValue() slog.Value { return slog.StringValue(redacted) }
 
+// String redacts Broker values.
+func (Broker) String() string { return redacted }
+
+// GoString redacts Broker values.
+func (Broker) GoString() string { return redacted }
+
+// LogValue redacts Broker values in structured logs.
+func (Broker) LogValue() slog.Value { return slog.StringValue(redacted) }
+
 // String redacts Yandex values.
 func (Yandex) String() string { return redacted }
 
@@ -132,10 +161,31 @@ func parse(data []byte) (*Config, error) {
 
 	// Decode into the schema only after rejecting YAML coercions and aliases.
 	// Parser diagnostics may contain literal credentials or unknown key names.
-	var c Config
+	type rawDevice struct {
+		ID         string      `yaml:"id"`
+		Type       string      `yaml:"type"`
+		Name       string      `yaml:"name"`
+		Room       string      `yaml:"room"`
+		Entity     string      `yaml:"entity"`
+		Min        json.Number `yaml:"min"`
+		Max        json.Number `yaml:"max"`
+		Step       json.Number `yaml:"step"`
+		Properties yaml.Node   `yaml:"properties"`
+	}
+	type rawConfig struct {
+		Listen          string        `yaml:"listen"`
+		TLS             TLS           `yaml:"tls"`
+		StateDir        string        `yaml:"state_dir"`
+		InstallationDir string        `yaml:"installation_dir"`
+		HomeAssistant   HomeAssistant `yaml:"home_assistant"`
+		Broker          Broker        `yaml:"broker"`
+		Yandex          Yandex        `yaml:"yandex"`
+		Devices         []rawDevice   `yaml:"devices"`
+	}
+	var rc rawConfig
 	dec = yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
-	if err := dec.Decode(&c); err != nil {
+	if err := dec.Decode(&rc); err != nil {
 		var typeErr *yaml.TypeError
 		if errors.As(err, &typeErr) && len(typeErr.Errors) > 0 {
 			if line, _, ok := strings.Cut(typeErr.Errors[0], ":"); ok && lineNumber.MatchString(line) {
@@ -143,6 +193,15 @@ func parse(data []byte) (*Config, error) {
 			}
 		}
 		return nil, errors.New("unknown field or incorrect YAML type")
+	}
+	c := Config{
+		Listen:          rc.Listen,
+		TLS:             rc.TLS,
+		StateDir:        rc.StateDir,
+		InstallationDir: rc.InstallationDir,
+		HomeAssistant:   rc.HomeAssistant,
+		Broker:          rc.Broker,
+		Yandex:          rc.Yandex,
 	}
 	if !validListen(c.Listen) {
 		return nil, errors.New("listen: expected host:port or :port")
@@ -155,10 +214,28 @@ func parse(data []byte) (*Config, error) {
 	if within(c.StateDir, c.InstallationDir) || within(c.InstallationDir, c.StateDir) {
 		return nil, errStorageOverlap
 	}
+	hasHA := c.HomeAssistant.URL != "" || c.HomeAssistant.TokenFile != "" || c.HomeAssistant.CAFile != ""
+	hasBroker := c.Broker.URL != "" || c.Broker.CAFile != "" || c.Broker.ClientCertFile != "" || c.Broker.ClientKeyFile != ""
+	if hasHA && hasBroker {
+		return nil, errors.New("home_assistant and broker are mutually exclusive")
+	}
+	if !hasHA && !hasBroker {
+		return nil, errors.New("either home_assistant or broker configuration is required")
+	}
 	var err error
-	c.HomeAssistant.URL, err = c.HomeAssistant.Origin()
-	if err != nil {
-		return nil, err
+	if hasBroker {
+		c.Broker.URL, err = c.Broker.Origin()
+		if err != nil {
+			return nil, err
+		}
+		if c.Broker.CAFile == "" || c.Broker.ClientCertFile == "" || c.Broker.ClientKeyFile == "" {
+			return nil, errors.New("broker.ca_file, broker.client_cert_file and broker.client_key_file are required")
+		}
+	} else {
+		c.HomeAssistant.URL, err = c.HomeAssistant.Origin()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !identifier.MatchString(c.Yandex.SkillID) {
 		return nil, errors.New("yandex.skill_id: invalid or missing identifier")
@@ -166,8 +243,51 @@ func parse(data []byte) (*Config, error) {
 	if !identifier.MatchString(c.Yandex.OAuthClientID) {
 		return nil, errors.New("yandex.oauth_client_id: invalid or missing identifier")
 	}
-	if err := validateDevices(c.Devices); err != nil {
-		return nil, err
+	c.Devices = make([]Device, len(rc.Devices))
+	for i, rd := range rc.Devices {
+		dev := Device{
+			ID:     rd.ID,
+			Type:   rd.Type,
+			Name:   rd.Name,
+			Room:   rd.Room,
+			Entity: rd.Entity,
+			Min:    rd.Min,
+			Max:    rd.Max,
+			Step:   rd.Step,
+		}
+		switch rd.Properties.Kind {
+		case 0:
+		case yaml.MappingNode:
+			if hasBroker {
+				return nil, fmt.Errorf("device %s: broker mode forbids HA selector mappings under properties", rd.ID)
+			}
+			var props map[string]Reading
+			if err := rd.Properties.Decode(&props); err != nil {
+				return nil, errors.New("unknown field or incorrect YAML type")
+			}
+			dev.Properties = props
+		case yaml.SequenceNode:
+			if !hasBroker {
+				return nil, fmt.Errorf("device %s: properties sequence is only valid in broker mode", rd.ID)
+			}
+			var list []string
+			if err := rd.Properties.Decode(&list); err != nil {
+				return nil, errors.New("unknown field or incorrect YAML type")
+			}
+			dev.LogicalProperties = list
+		default:
+			return nil, errors.New("unknown field or incorrect YAML type")
+		}
+		c.Devices[i] = dev
+	}
+	if hasBroker {
+		if err := validateBrokerDevices(c.Devices); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := validateDevices(c.Devices); err != nil {
+			return nil, err
+		}
 	}
 	return &c, nil
 }
@@ -223,10 +343,12 @@ func checkNode(n *yaml.Node, path string) error {
 		case "config.listen", "config.state_dir", "config.installation_dir",
 			"config.tls.cert_file", "config.tls.key_file",
 			"config.home_assistant.url", "config.home_assistant.token_file", "config.home_assistant.ca_file",
+			"config.broker.url", "config.broker.ca_file", "config.broker.client_cert_file", "config.broker.client_key_file",
 			"config.yandex.skill_id", "config.yandex.notify_token_file",
 			"config.yandex.oauth_client_id", "config.yandex.oauth_client_secret_file",
 			"config.devices[].id", "config.devices[].type", "config.devices[].name",
 			"config.devices[].room", "config.devices[].entity",
+			"config.devices[].properties[]",
 			"config.devices[].properties.*.primary.entity",
 			"config.devices[].properties.*.primary.attribute",
 			"config.devices[].properties.*.fallback.entity",

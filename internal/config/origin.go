@@ -11,7 +11,11 @@ import (
 )
 
 func origin(raw string) (string, error) {
-	invalid := errors.New("home_assistant.url: expected a bare HTTPS origin with an unambiguous host and optional port")
+	return originField("home_assistant.url", raw)
+}
+
+func originField(field, raw string) (string, error) {
+	invalid := errors.New(field + ": expected a bare HTTPS origin with an unambiguous host and optional port")
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" || strings.ContainsAny(raw, "?#%") || (u.Path != "" && u.Path != "/") {
 		return "", invalid
@@ -78,5 +82,10 @@ func canonicalHost(host string) (string, bool) {
 
 // Origin validates and normalizes the bare HTTPS origin before use by a transport.
 func (h HomeAssistant) Origin() (string, error) {
-	return origin(h.URL)
+	return originField("home_assistant.url", h.URL)
+}
+
+// Origin validates and normalizes the private HA Broker HTTPS origin.
+func (b Broker) Origin() (string, error) {
+	return originField("broker.url", b.URL)
 }

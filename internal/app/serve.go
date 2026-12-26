@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
@@ -49,13 +50,29 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	reg, err := device.Compile(c.Devices)
-	if err != nil {
-		return err
-	}
-	ha, err := homeassistant.New(c.HomeAssistant, reg)
-	if err != nil {
-		return err
+	var (
+		reg *device.Registry
+		ha  *homeassistant.Client
+		bc  *broker.Client
+	)
+	if c.UsesBroker() {
+		reg, err = device.CompileLogical(c.Devices)
+		if err != nil {
+			return err
+		}
+		bc, err = broker.NewClient(c.Broker, broker.ClientOptions{})
+		if err != nil {
+			return err
+		}
+	} else {
+		reg, err = device.Compile(c.Devices)
+		if err != nil {
+			return err
+		}
+		ha, err = homeassistant.New(c.HomeAssistant, reg)
+		if err != nil {
+			return err
+		}
 	}
 	lock, err := lockControl()
 	if err != nil {
@@ -67,7 +84,10 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 		return err
 	}
 	defer store.Close()
-	a := &adapter{reg: reg, ha: ha, store: store}
+	a := &adapter{cfg: c, reg: reg, ha: ha, broker: bc, store: store}
+	if bc != nil {
+		a.brokerState = newBrokerRuntimeState()
+	}
 	if err := a.restore(ctx, c); err != nil {
 		return a.abandonStartup(ctx, err)
 	}
@@ -102,6 +122,14 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
 	pairing := oauth.NewPairing(c.Yandex.OAuthClientID, a.identity)
 	grants := oauth.NewService(pairing, c.Yandex, a.store)
+	if a.broker != nil {
+		grants.SetBrokerHooks(oauth.BrokerHooks{
+			Confirm:  a.brokerConfirmed,
+			OnCancel: a.broker.CancelActions,
+			OnDrain:  a.broker.DrainActions,
+			OnWarn:   a.logDrainWarning,
+		})
+	}
 	a.grants = grants
 	mux := http.NewServeMux()
 	mux.HandleFunc("/oauth/authorize", pairing.Authorize)
@@ -114,7 +142,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 		http.NotFound(w, r)
 	}))
 	a.public = yandex.NewServer(c, mux, a.log)
-	control := controlServer(a.health, grants.OpenPairing, grants.RevokeLocal)
+	control := controlServer(a.health, grants.OpenPairing, grants.RevokeLocalWithReport)
 	worker, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	a.checkDiscoveryChange(worker, a.savedApprovals())
@@ -132,7 +160,13 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	go func() { done <- listenerResult(control.Serve(private), controlFailure) }()
 	go func() {
 		// The monitor can stop unexpectedly or fail to persist approvals.
-		switch err := a.monitor(worker); {
+		var err error
+		if a.broker != nil {
+			err = a.monitorBroker(worker)
+		} else {
+			err = a.monitor(worker)
+		}
+		switch {
 		case err == nil:
 			done <- ""
 		case errors.Is(err, errStopped):

@@ -1,0 +1,52 @@
+services:
+  broker:
+    image: "sha256:${BROKER_IMAGE_ID:?Set BROKER_IMAGE_ID to the local image ID without the sha256 prefix}"
+    platform: linux/amd64
+    pull_policy: never
+    command: [serve, --config, /etc/alisa-ha-broker/broker.yaml]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ipc: none
+    # Mandatory per ADR-0007 §2: never auto-restart after an unpersisted revoke or storage fault.
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    tmpfs:
+      - /run/alisa-ha-broker:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=10001,gid=10001
+    volumes:
+      - type: bind
+        source: ${BROKER_HOME:?Set BROKER_HOME to an absolute directory outside the checkout}/config
+        target: /etc/alisa-ha-broker
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BROKER_HOME}/secrets
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BROKER_HOME}/tls
+        target: /run/tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BROKER_HOME}/state
+        target: /var/lib/alisa-ha-broker
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BROKER_HOME}/installation
+        target: /var/lib/alisa-ha-broker-installation
+        bind:
+          create_host_path: false

@@ -13,8 +13,10 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 
 | Package | Responsibility | Status |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) | Implemented |
-| `internal/config` | Strict YAML parsing, secret/TLS loading (`0600`/`0640` private checks), storage isolation | Implemented |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) supporting direct HA and Broker modes | Implemented |
+| `cmd/alisa-ha-broker` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, `confirm-limits`) | Implemented |
+| `internal/broker` | Private HA Broker (`alisa-ha-broker`) mTLS 1.3 server & Adapter client, wire protocol `v1`, paired `0700` store, `TrustManager`, cold-start limiters, 3-tier non-blocking audit log, Unix control socket | Implemented |
+| `internal/config` | Strict YAML parsing (`home_assistant:` or mutually exclusive `broker:` logical-only mode), secret/TLS loading (`0600`/`0640` private checks), storage isolation | Implemented |
 | `internal/device` | Closed immutable device registry, Yandex discovery descriptors & 5,000-byte preflight | Implemented |
 | `internal/device/climate` | Pure room sensor mapping (`temperature`, `humidity`, `co2_level`), fallback priority & tracker | Implemented |
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner, monotonic approval limits, preview | Implemented |
@@ -25,7 +27,7 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 | `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection, authenticated unlink, descriptor baseline commits and final dispatch authorization | Implemented |
 | Actions | `POST /v1.0/user/devices/action`, durable deduplication and bounded thermostat confirmation | Implemented |
 | Callbacks | Yandex Dialogs state & discovery callbacks | **Pending (next milestone)** |
-| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (19 focused scenarios; 33 release families B01–B33 gated for v1) |
+| `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (20 focused scenarios including `broker`; 33 release families B01–B33 gated for v1) |
 
 ## 3. Non-Negotiable Invariants
 

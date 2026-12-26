@@ -16,6 +16,7 @@ GREMLINS_VERSION      := v0.9.2
 build: toolchain
 	@mkdir -p bin
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/alisa-ha-adapter ./cmd/alisa-ha-adapter
+	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/alisa-ha-broker ./cmd/alisa-ha-broker
 
 check: toolchain modules fmt-check vet lint staticcheck govulncheck test build
 

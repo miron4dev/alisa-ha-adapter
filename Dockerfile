@@ -11,9 +11,20 @@ ARG VERSION=dev
 ARG COMMIT=none
 RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath \
     -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
-    -o /out/alisa-ha-adapter ./cmd/alisa-ha-adapter
+    -o /out/alisa-ha-adapter ./cmd/alisa-ha-adapter && \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath \
+    -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
+    -o /out/alisa-ha-broker ./cmd/alisa-ha-broker
 
-FROM scratch
+FROM scratch AS broker
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=build /out/alisa-ha-broker /usr/local/bin/
+USER 10001:10001
+EXPOSE 8443
+ENTRYPOINT ["/usr/local/bin/alisa-ha-broker"]
+CMD ["--help"]
+
+FROM scratch AS adapter
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/alisa-ha-adapter /usr/local/bin/
 USER 10001:10001

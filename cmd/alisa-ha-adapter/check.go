@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"time"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
@@ -122,6 +124,51 @@ func check(ha config.HomeAssistant, reg *device.Registry, stdout, stderr io.Writ
 				}
 				report(fmt.Sprintf("%s %s %s %s", d.ID(), sel.Property, role, name), err)
 			}
+		}
+	}
+	return code
+}
+
+func checkBroker(cfg config.Broker, reg *device.Registry, stdout, stderr io.Writer) int {
+	client, err := broker.NewClient(cfg, broker.ClientOptions{})
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), checkBudget)
+	defer cancel()
+	snap, err := client.Check(ctx)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: broker check failed: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "OK broker installation_fp=%s generation=%d ready=%v\n",
+		hex.EncodeToString(snap.InstallationFP[:6]), snap.Generation, snap.Ready)
+	byID := make(map[string]broker.SnapshotDevice, len(snap.Devices))
+	for _, sd := range snap.Devices {
+		byID[sd.ID] = sd
+	}
+	code := 0
+	if !snap.Ready {
+		_, _ = fmt.Fprintf(stderr, "error: broker snapshot not ready (fault=%s)\n", snap.Fault)
+		code = 1
+	}
+	for _, d := range reg.Devices() {
+		sd, ok := byID[d.ID()]
+		if !ok {
+			_, _ = fmt.Fprintf(stderr, "error: %s missing from broker catalog\n", d.ID())
+			code = 1
+			continue
+		}
+		if sd.Type != d.Type() {
+			_, _ = fmt.Fprintf(stderr, "error: %s type mismatch (adapter=%s broker=%s)\n", d.ID(), d.Type(), sd.Type)
+			code = 1
+			continue
+		}
+		if sd.Online {
+			_, _ = fmt.Fprintf(stdout, "OK %s (%s)\n", d.ID(), d.Type())
+		} else {
+			_, _ = fmt.Fprintf(stderr, "warning: %s temporarily unavailable (%s)\n", d.ID(), sd.Fault)
 		}
 	}
 	return code

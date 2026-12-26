@@ -61,6 +61,10 @@ func (a *adapter) writeAuthorizedJSON(ctx context.Context, w http.ResponseWriter
 		writeAuthError(ctx, w, err)
 		return
 	}
+	writeJSONBody(w, body)
+}
+
+func writeJSONBody(w http.ResponseWriter, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body) //nolint:gosec // JSON-encoded API response with Content-Type: application/json and X-Content-Type-Options: nosniff.
 }
@@ -90,6 +94,12 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 	if err := a.authorizeUser(r.Context(), id); err != nil {
 		writeAuthError(r.Context(), w, err)
 		return
+	}
+	if a.broker != nil {
+		if _, confirmed := a.brokerConfirmed(); !confirmed {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 	}
 	a.descriptorMu.Lock()
 	approvals, changed, err := a.syncLimits(r.Context())
@@ -164,11 +174,18 @@ func (a *adapter) query(w http.ResponseWriter, r *http.Request, id oauth.Identit
 			return
 		}
 	}
-	snap, unit := a.ha.LiveSnapshot()
-	live := snap.Climate(unit)
 	results := make([]queryDevice, 0, len(req.Devices))
-	for _, item := range req.Devices {
-		results = append(results, a.mapQueryDevice(item.ID, live))
+	if a.broker != nil {
+		snap, _ := a.brokerSnapshot()
+		for _, item := range req.Devices {
+			results = append(results, a.mapBrokerQueryDevice(item.ID, snap))
+		}
+	} else {
+		snap, unit := a.ha.LiveSnapshot()
+		live := snap.Climate(unit)
+		for _, item := range req.Devices {
+			results = append(results, a.mapQueryDevice(item.ID, live))
+		}
 	}
 	body, err := encodeQueryResponse(reqID, results)
 	if errors.Is(err, device.ErrTooLarge) {

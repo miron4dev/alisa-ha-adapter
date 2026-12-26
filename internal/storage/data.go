@@ -37,10 +37,11 @@ func (d *Digest) UnmarshalText(text []byte) error {
 // belong to the single active grant and are removed with it. Times are Unix
 // seconds except for fractional event timestamps.
 type Data struct {
-	Grant         *Grant                         `json:"grant,omitempty"`
-	Approvals     map[string]thermostat.Approval `json:"approvals,omitempty"`
-	Requests      []Request                      `json:"requests,omitempty"`
-	Notifications Notifications                  `json:"notifications"`
+	Grant                *Grant                         `json:"grant,omitempty"`
+	Approvals            map[string]thermostat.Approval `json:"approvals,omitempty"`
+	Requests             []Request                      `json:"requests,omitempty"`
+	Notifications        Notifications                  `json:"notifications"`
+	BrokerInstallationFP Digest                         `json:"broker_installation_fp,omitzero"`
 }
 
 // MaxSpent is the per-family refresh replay limit. Never evict older entries.
@@ -325,8 +326,9 @@ func cloneSnapshot(v Snapshot) Snapshot {
 		InstallationID: v.InstallationID,
 		Revision:       v.Revision,
 		Data: Data{
-			Grant:     cloneGrant(v.Data.Grant),
-			Approvals: maps.Clone(v.Data.Approvals),
+			Grant:                cloneGrant(v.Data.Grant),
+			Approvals:            maps.Clone(v.Data.Approvals),
+			BrokerInstallationFP: v.Data.BrokerInstallationFP,
 			Notifications: Notifications{
 				Descriptor: v.Data.Notifications.Descriptor,
 				Lost:       v.Data.Notifications.Lost,

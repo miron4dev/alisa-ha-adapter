@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	errConflict         = errors.New("action request conflict")
-	errReplay           = errors.New("action already reserved")
-	errUnchangedActions = errors.New("no action changes")
+	errUnconfirmedMapping = errors.New("broker mapping unconfirmed")
+	errConflict           = errors.New("action request conflict")
+	errReplay             = errors.New("action already reserved")
+	errUnchangedActions   = errors.New("no action changes")
 )
 
 type actionKey struct{ generation, request storage.Digest }
@@ -29,11 +30,22 @@ func deviceKey(id string) string {
 }
 
 func (a *adapter) actionMapping(results map[string]storage.Outcome) storage.Digest {
+	_, bindings := a.actionBindings()
+	return a.actionMappingWith(results, bindings)
+}
+
+func (a *adapter) actionMappingWith(results map[string]storage.Outcome, bindings map[string]storage.Digest) storage.Digest {
 	fingerprints := make(map[string]string, len(results))
 	for _, d := range a.reg.Devices() {
 		key := deviceKey(d.ID())
 		if _, ok := results[key]; ok {
-			fingerprints[key] = d.Fingerprint()
+			fp := d.Fingerprint()
+			if a.broker != nil {
+				if bfp, ok := bindings[d.ID()]; ok {
+					fp += ":" + hex.EncodeToString(bfp[:])
+				}
+			}
+			fingerprints[key] = fp
 		}
 	}
 	h := sha256.New()
@@ -61,7 +73,10 @@ func (a *adapter) restoreActions(ctx context.Context) error {
 			if r.Discarded {
 				continue
 			}
-			if len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results) {
+			// In Broker mode before Broker confirms mapping_fp on /v1/stream,
+			// defer mapping-change discard until reconcileBrokerSnapshot runs,
+			// while still closing any crash-interrupted Pending entries.
+			if a.broker == nil && (len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results)) {
 				d.Requests[i] = storage.Request{ID: r.ID, Expires: r.Expires, ExpiresNanos: r.ExpiresNanos, Discarded: true}
 				changed = true
 			} else if r.Pending {
@@ -91,6 +106,11 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 		now := time.Now()
 		if !id.AllowsUser(d.Grant, now.Unix()) {
 			return oauth.ErrDenied
+		}
+		if a.broker != nil {
+			if err := a.checkActionMapping(*req); err != nil {
+				return err
+			}
 		}
 		d.Requests = slices.DeleteFunc(d.Requests, func(r storage.Request) bool {
 			if !expired(r, now) {
@@ -123,12 +143,28 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 	})
 }
 
+// A lost stream suspends the current result. Only a confirmed mapping
+// mismatch proves the request belongs to a different device.
+func (a *adapter) checkActionMapping(req storage.Request) error {
+	_, bindings := a.actionBindings()
+	if bindings == nil {
+		return errUnconfirmedMapping
+	}
+	if req.Mapping != a.actionMappingWith(req.Results, bindings) {
+		return errConflict
+	}
+	return nil
+}
+
 func (a *adapter) finishAction(ctx context.Context, id oauth.Identity, req storage.Request) error {
 	return a.store.Update(ctx, func(d *storage.Data) error {
 		if !id.AllowsUser(d.Grant, time.Now().Unix()) {
 			return oauth.ErrDenied
 		}
 		for i, r := range d.Requests {
+			if r.ID == req.ID && r.Discarded {
+				return errConflict
+			}
 			if r.ID == req.ID && r.Pending && r.Expires == req.Expires && r.ExpiresNanos == req.ExpiresNanos && r.Mapping == req.Mapping && r.Payload == req.Payload {
 				req.Pending = false
 				d.Requests[i] = req

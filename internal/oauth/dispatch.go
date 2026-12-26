@@ -86,7 +86,7 @@ func (s *Service) WithCallback(ctx context.Context, binding, generation storage.
 // transport. Only the verified endpoint for this skill may end the family.
 // A late response is scoped to the generation that actually sent the request.
 func (s *Service) CallbackResult(ctx context.Context, id Identity, res *http.Response, body []byte) error {
-	if s.skillID == "" || !id.callback || id.Binding != s.pairing.binding || res == nil || res.StatusCode != http.StatusBadRequest ||
+	if s.skillID == "" || !id.callback || id.Binding != storage.Digest(s.pairing.Binding()) || res == nil || res.StatusCode != http.StatusBadRequest ||
 		res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || len(res.TLS.VerifiedChains[0]) == 0 || res.TLS.ServerName != "dialogs.yandex.net" ||
 		res.Request == nil || (res.Request.Host != "" && res.Request.Host != "dialogs.yandex.net") || res.Request.Method != http.MethodPost || res.Request.URL == nil {
 		return nil

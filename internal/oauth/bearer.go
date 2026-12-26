@@ -26,6 +26,10 @@ func (id Identity) AllowsUser(g *storage.Grant, now int64) bool {
 		now < g.AccessExpires && now < g.RefreshExpires && equal(id.access, g.Access)
 }
 
+// AccessDigest returns the SHA-256 digest of the original bearer token for
+// scoping in-flight Broker action cancellation during refresh rotation.
+func (id Identity) AccessDigest() storage.Digest { return id.access }
+
 func (Identity) String() string { return "[redacted]" }
 
 // GoString hides credential digests in diagnostics.
@@ -119,11 +123,18 @@ func (s *Service) Unlink(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	var revokedGen storage.Digest
 	if !s.authenticateBearer(w, r, func(tx *storage.GrantTransaction) error {
+		if tx.Grant != nil {
+			revokedGen = tx.Grant.Generation
+		}
 		s.invalidate(tx)
 		return nil
 	}) {
 		return
+	}
+	if rep := s.drainAfter(r.Context(), revokedGen, storage.Digest{}); rep.HandedOff > 0 || rep.Uncertain > 0 {
+		s.warnDrain("unlink", rep)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body)

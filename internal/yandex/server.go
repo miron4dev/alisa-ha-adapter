@@ -40,12 +40,13 @@ func NewServer(cfg *config.Config, next http.Handler, logger *slog.Logger) *Serv
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &Server{
-		files:       config.TLS{CertFile: cfg.TLS.CertFile, KeyFile: cfg.TLS.KeyFile},
+		files:       cfg.TLS,
 		log:         logger,
 		connections: newBudget(64),
 		handler:     newHandler(next, logger),
 	}
 	initial := cfg.TLS.Certificate
+	s.files.Certificate = tls.Certificate{}
 	s.current.Store(&initial)
 	// Go 1.27.5 clears the read deadline for HTTP/2 before the preface.
 	// Keep h2 disabled until the header budget also covers that protocol.
@@ -83,12 +84,16 @@ func (s *Server) ReloadCertificate() error {
 		time.Sleep(reloadRetryDelay)
 		pair, err = s.files.LoadCertificate()
 	}
+	var prev *tls.Certificate
+	if err == nil {
+		prev, err = s.files.PublishServerCertificate(&s.current, &pair)
+	}
 	if err != nil {
 		s.reloadFailed.Store(true)
 		s.log.Error("tls_reload_failed", "reason", err.Error())
 		return err
 	}
-	prev := s.current.Swap(&pair)
+
 	wasFailed := s.reloadFailed.Swap(false)
 	changed := prev == nil || prev.Leaf == nil || !bytes.Equal(prev.Leaf.Raw, pair.Leaf.Raw)
 	if changed || wasFailed {

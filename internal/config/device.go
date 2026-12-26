@@ -21,8 +21,9 @@ type Device struct {
 	ID, Type, Name, Room string
 	Entity               string
 	// Keep the original decimals for exact grid arithmetic. Empty Step means use HA metadata.
-	Min, Max, Step json.Number
-	Properties     map[string]Reading
+	Min, Max, Step    json.Number
+	Properties        map[string]Reading
+	LogicalProperties []string `yaml:"-"`
 }
 
 // Reading pairs a primary Home Assistant source with an optional fallback source.
@@ -131,6 +132,56 @@ func (s Selector) valid(property string) bool {
 		return s.Attribute == ""
 	}
 	return property != "co2_level" && s.Attribute == "current_"+property
+}
+
+// MaxBrokerDeviceID bounds logical identifiers on the private wire.
+const MaxBrokerDeviceID = 128
+
+// validateBrokerDevices enforces logical-only device declarations in DMZ
+// Broker mode (zero HA entities, selectors, or thermostat limits).
+func validateBrokerDevices(devices []Device) error {
+	if len(devices) < 1 || len(devices) > 301 {
+		return errors.New("devices: expected 1 to 301 devices")
+	}
+	ids := make(map[string]bool)
+	for i, d := range devices {
+		if len(d.ID) > MaxBrokerDeviceID || !identifier.MatchString(d.ID) {
+			return fmt.Errorf("devices[%d].id: invalid or missing identifier", i)
+		}
+		if ids[d.ID] {
+			return fmt.Errorf("duplicate device id %s", d.ID)
+		}
+		ids[d.ID] = true
+		if d.Name == "" || d.Room == "" {
+			return fmt.Errorf("device %s: name and room are required", d.ID)
+		}
+		if d.Entity != "" || d.Min != "" || d.Max != "" || d.Step != "" || d.Properties != nil {
+			return fmt.Errorf("device %s: broker mode forbids HA entity, limits, and selector mappings", d.ID)
+		}
+		switch d.Type {
+		case Thermostat:
+			if len(d.LogicalProperties) != 0 {
+				return fmt.Errorf("device %s: thermostat cannot have properties", d.ID)
+			}
+		case ClimateSensor:
+			if len(d.LogicalProperties) == 0 {
+				return fmt.Errorf("device %s: sensor.climate requires nonempty properties", d.ID)
+			}
+			seen := make(map[string]bool, len(d.LogicalProperties))
+			for _, p := range d.LogicalProperties {
+				if p != "temperature" && p != "humidity" && p != "co2_level" {
+					return fmt.Errorf("device %s: properties allow only temperature, humidity and co2_level", d.ID)
+				}
+				if seen[p] {
+					return fmt.Errorf("device %s: duplicate property %s", d.ID, p)
+				}
+				seen[p] = true
+			}
+		default:
+			return fmt.Errorf("device %s: type must be thermostat or sensor.climate", d.ID)
+		}
+	}
+	return nil
 }
 
 // ValidEntityID reports whether id is a supported HA entity and a single safe path segment.
