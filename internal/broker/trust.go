@@ -121,6 +121,7 @@ type TrustManager struct {
 	admissionMu sync.Mutex
 	handshaking map[net.Conn]struct{}
 	active      map[net.Conn]*activeConn
+	actions     map[*atomic.Bool]storage.Digest
 }
 
 // NewTrustManager builds a TrustManager initialized from verified store state.
@@ -136,6 +137,7 @@ func NewTrustManager(c *Config, store *Store, initial map[string]SPKIEntry, audi
 		onFatal:     onFatal,
 		handshaking: make(map[net.Conn]struct{}),
 		active:      make(map[net.Conn]*activeConn),
+		actions:     make(map[*atomic.Bool]storage.Digest),
 	}
 	snap := &TrustSnapshot{
 		Epoch:       1,
@@ -201,6 +203,11 @@ func (tm *TrustManager) ExtractPeer(cs tls.ConnectionState) (PeerIdentity, Autho
 		SPKI:       SPKIDigest(leaf),
 		RootDigest: sha256.Sum256(root.Raw),
 		NotAfter:   leaf.NotAfter,
+	}
+	for _, cert := range chain[1:] {
+		if cert.NotAfter.Before(peer.NotAfter) {
+			peer.NotAfter = cert.NotAfter
+		}
 	}
 	if reason := tm.CheckPeerAuthorized(peer); reason != ReasonOK {
 		return peer, reason
@@ -313,13 +320,22 @@ type RevokeResult struct {
 	ActionRequired         string `json:"action_required,omitempty"`
 }
 
+// trackAction registers before authorization. The handoff itself runs under
+// stream.dispatch and can only set the atomic flag, never take admissionMu.
+func (tm *TrustManager) trackAction(key storage.Digest, handed *atomic.Bool) func() {
+	tm.admissionMu.Lock()
+	tm.actions[handed] = key
+	tm.admissionMu.Unlock()
+	return func() { tm.admissionMu.Lock(); delete(tm.actions, handed); tm.admissionMu.Unlock() }
+}
+
 // RevokeClient executes ADR-0007 §2 memory-first containment:
 //  1. Without controlMu, under admissionMu: remove SPKI(s), Epoch++, publish, collect raw conns.
 //  2. With all locks released (and before stream.dispatch): cancel contexts & sever raw TCP conns.
 //  3. Without controlMu: call dispatchBarrier() and snapshot writesAlreadyHandedOff.
 //  4. Acquire controlMu and persist trust.Load().Allowed via two-phase "revoking" commit.
 //     Return ErrNotFound ONLY after step 4 if explicit --spki matched nothing in memory, conns, or disk.
-func (tm *TrustManager) RevokeClient(ctx context.Context, target string, dispatchBarrier func(), handedOffCount func() int64) (RevokeResult, error) {
+func (tm *TrustManager) RevokeClient(ctx context.Context, target string, dispatchBarrier func()) (RevokeResult, error) {
 	var targetDig storage.Digest
 	var targetKey string
 	isAll := target == "" || target == "all"
@@ -359,6 +375,12 @@ func (tm *TrustManager) RevokeClient(ctx context.Context, target string, dispatc
 	}
 	tm.trust.Store(nextSnap)
 	admittedRem = len(nextAllowed)
+	var inFlight []*atomic.Bool
+	for flag, key := range tm.actions {
+		if isAll || key == targetDig {
+			inFlight = append(inFlight, flag)
+		}
+	}
 
 	for raw, ac := range tm.active {
 		if isAll || ac.peer.SPKI == targetDig {
@@ -387,14 +409,16 @@ func (tm *TrustManager) RevokeClient(ctx context.Context, target string, dispatc
 		dispatchBarrier()
 	}
 	var handedOff int64
-	if handedOffCount != nil {
-		handedOff = handedOffCount()
+	for _, flag := range inFlight {
+		if flag.Load() {
+			handedOff++
+		}
 	}
 
 	// Step 4: Acquire controlMu and persist the authoritative post-revocation Allowed map.
 	tm.controlMu.Lock()
 	removedDisk := 0
-	_, persistErr := tm.store.Update(ctx, true, func(d *StoreData) error {
+	_, persistErr := tm.store.Update(context.WithoutCancel(ctx), true, func(d *StoreData) error {
 		if !isAll {
 			if _, ok := d.AllowedSPKIs[targetKey]; ok {
 				removedDisk = 1
@@ -447,100 +471,70 @@ func (tm *TrustManager) AdmitClient(ctx context.Context, spkiHex string, rotateT
 	if err := tm.pruneExpiredLocked(ctx); err != nil {
 		return err
 	}
-	now := tm.nowFn()
-	epoch0 := tm.trust.Load().Epoch
-
-	var nextAllowed map[storage.Digest]SPKIEntry
-	_, err := tm.store.Update(ctx, false, func(d *StoreData) error {
-		if err := applyAdmitMutation(d, spkiHex, rotateTTL, now); err != nil {
-			return err
-		}
-		nextAllowed = allowedMapFromStore(d.AllowedSPKIs)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	tm.admissionMu.Lock()
-	cur := tm.trust.Load()
-	if cur.Epoch != epoch0 {
-		authAllowed := maps.Clone(cur.Allowed)
-		tm.admissionMu.Unlock()
-		// Restore disk to authoritative in-memory state before returning 409.
-		_, _ = tm.store.Update(context.WithoutCancel(ctx), true, func(d *StoreData) error {
-			d.AllowedSPKIs = allowedMapToStore(authAllowed)
-			return nil
-		})
-		return ErrConflict
-	}
-	nextSnap := &TrustSnapshot{
-		Epoch:       cur.Epoch,
-		Allowed:     nextAllowed,
-		Roots:       cur.Roots,
-		RootDigests: cur.RootDigests,
-	}
-	tm.trust.Store(nextSnap)
-	// Update timers on active connections for any old key that gained a rotation expiry.
-	for _, ac := range tm.active {
-		if e, ok := nextAllowed[ac.peer.SPKI]; ok {
-			ac.timer = tm.armConnTimerLocked(ac, e.Expiry)
-		}
-	}
-	tm.admissionMu.Unlock()
-
-	if tm.audit != nil {
-		tm.audit.Operator("admit_client", spkiHex, 0, 0, 0, true)
-	}
-	return nil
+	return tm.changeTrustLocked(ctx, "admit_client", spkiHex, rotateTTL, applyAdmitMutation)
 }
 
 // ExtendRotation extends an active expiring rotation key up to RotationStarted + 72h.
 func (tm *TrustManager) ExtendRotation(ctx context.Context, spkiHex string, ttl time.Duration) error {
 	tm.controlMu.Lock()
 	defer tm.controlMu.Unlock()
+	return tm.changeTrustLocked(ctx, "extend_rotation", spkiHex, ttl, applyExtendMutation)
+}
 
-	now := tm.nowFn()
-	epoch0 := tm.trust.Load().Epoch
-	var nextAllowed map[storage.Digest]SPKIEntry
-	_, err := tm.store.Update(ctx, false, func(d *StoreData) error {
-		if err := applyExtendMutation(d, spkiHex, ttl, now); err != nil {
-			return err
-		}
-		nextAllowed = allowedMapFromStore(d.AllowedSPKIs)
-		return nil
+// changeTrustLocked stages the change durably before publishing it. A crash or
+// failed rollback must never turn an unverified candidate into clean trust.
+func (tm *TrustManager) changeTrustLocked(ctx context.Context, op, key string, ttl time.Duration, mutate func(*StoreData, string, time.Duration, time.Time) error) error {
+	base := tm.trust.Load()
+	staged, err := tm.store.Update(ctx, false, func(d *StoreData) error {
+		// Revoke can already have cut off a peer while waiting for controlMu.
+		d.AllowedSPKIs = allowedMapToStore(base.Allowed)
+		d.PendingTrust = true
+		return mutate(d, key, ttl, tm.nowFn())
 	})
 	if err != nil {
 		return err
 	}
-
+	nextAllowed := allowedMapFromStore(staged.Data.AllowedSPKIs)
 	tm.admissionMu.Lock()
 	cur := tm.trust.Load()
-	if cur.Epoch != epoch0 {
-		authAllowed := maps.Clone(cur.Allowed)
-		tm.admissionMu.Unlock()
-		_, _ = tm.store.Update(context.WithoutCancel(ctx), true, func(d *StoreData) error {
-			d.AllowedSPKIs = allowedMapToStore(authAllowed)
-			return nil
-		})
-		return ErrConflict
+	conflict := cur.Epoch != base.Epoch
+	// Expiration can pass during staging without a timer or pruning changing
+	// the epoch. An extension must still be valid at publication.
+	now := tm.nowFn().Unix()
+	for dig, previous := range base.Allowed {
+		if previous.Expiry > 0 && previous.Expiry <= now && nextAllowed[dig].Expiry > previous.Expiry {
+			conflict = true
+			break
+		}
 	}
-	nextSnap := &TrustSnapshot{
-		Epoch:       cur.Epoch,
-		Allowed:     nextAllowed,
-		Roots:       cur.Roots,
-		RootDigests: cur.RootDigests,
-	}
-	tm.trust.Store(nextSnap)
-	for _, ac := range tm.active {
-		if e, ok := nextAllowed[ac.peer.SPKI]; ok {
-			ac.timer = tm.armConnTimerLocked(ac, e.Expiry)
+	if !conflict {
+		next := *cur
+		next.Allowed = nextAllowed
+		tm.trust.Store(&next)
+		for _, ac := range tm.active {
+			if e, ok := nextAllowed[ac.peer.SPKI]; ok {
+				ac.timer = tm.armConnTimerLocked(ac, e.Expiry)
+			}
 		}
 	}
 	tm.admissionMu.Unlock()
 
+	_, err = tm.store.Update(context.WithoutCancel(ctx), true, func(d *StoreData) error {
+		d.AllowedSPKIs = allowedMapToStore(tm.trust.Load().Allowed)
+		d.PendingTrust = false
+		return nil
+	})
 	if tm.audit != nil {
-		tm.audit.Operator("extend_rotation", spkiHex, 0, 0, 0, true)
+		tm.audit.Operator(op, key, 0, 0, 0, err == nil && !conflict)
+	}
+	if err != nil {
+		if tm.onFatal != nil {
+			tm.onFatal("trust_finalize_failed")
+		}
+		return ErrStoreInvalid
+	}
+	if conflict {
+		return ErrConflict
 	}
 	return nil
 }
@@ -714,11 +708,15 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 			}
 			continue
 		}
-		l.trust.trackHandshaking(c)
+		if l.trust != nil {
+			l.trust.trackHandshaking(c)
+		}
 		tc := &trackedRawConn{
 			Conn: c,
 			release: sync.OnceFunc(func() {
-				l.trust.untrackConn(c)
+				if l.trust != nil {
+					l.trust.untrackConn(c)
+				}
 				<-l.slots
 			}),
 		}

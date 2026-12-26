@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -237,7 +238,7 @@ func TestTrustConcurrentRevokeVsAdmitExtendPruneAndCAReload(t *testing.T) {
 			default:
 			}
 			close(barrierHit)
-		}, func() int64 { return 0 })
+		})
 		revokeDone <- struct {
 			res RevokeResult
 			err error
@@ -350,7 +351,7 @@ func TestTrustConcurrentRevokeVsAdmitExtendPruneAndCAReload(t *testing.T) {
 	// Revoke all while PruneExpired is mid-write!
 	rvAllDone := make(chan error, 1)
 	go func() {
-		_, err := tm.RevokeClient(ctx, "all", nil, nil)
+		_, err := tm.RevokeClient(ctx, "all", nil)
 		rvAllDone <- err
 	}()
 	// Wait until RevokeClient has cleared memory (step 1 runs without controlMu!).
@@ -390,7 +391,11 @@ func TestTrustRevokeOnReadOnlyDiskLatchesFatalAndRequiresRecover(t *testing.T) {
 
 	// Simulate read-only / failing disk during revocation persist.
 	st.syncFile = func(*os.File) error { return errors.New("disk I/O error") }
-	res, err := tm.RevokeClient(ctx, "all", nil, func() int64 { return 2 })
+	var first, second atomic.Bool
+	defer tm.trackAction(f.clientLeaf.spki, &first)()
+	defer tm.trackAction(f.clientLeaf.spki, &second)()
+	first.Store(true)
+	res, err := tm.RevokeClient(ctx, "all", func() { second.Store(true) })
 	if !errors.Is(err, ErrStoreInvalid) || res.Persisted || res.WritesAlreadyHandedOff != 2 || res.ActionRequired == "" {
 		t.Fatalf("expected unpersisted revoke with ErrStoreInvalid: res=%+v err=%v", res, err)
 	}
@@ -563,7 +568,7 @@ func TestMTLSHardeningReencodedSigEKUSANVersionAndNoSessionTickets(t *testing.T)
 
 	// 7. Revoke clientLeaf -> BOTH original AND signature-re-encoded certificate MUST be rejected (Round 1 Finding #1)!
 	reencoded := reencodeECDSACertSignature(t, f.clientLeaf)
-	if _, err := b.Trust().RevokeClient(context.Background(), f.clientLeaf.spkiHex, nil, nil); err != nil {
+	if _, err := b.Trust().RevokeClient(context.Background(), f.clientLeaf.spkiHex, nil); err != nil {
 		t.Fatalf("RevokeClient: %v", err)
 	}
 	if status, err := doCheck(f.clientLeaf.tlsCert, tls.VersionTLS13); err == nil {
@@ -648,7 +653,7 @@ func TestTrustConcurrentExtendVsRevokeAndPreAuthConnCap(t *testing.T) {
 	<-stalled
 	revDone := make(chan error, 1)
 	go func() {
-		_, err := tm.RevokeClient(ctx, f.clientLeaf.spkiHex, nil, nil)
+		_, err := tm.RevokeClient(ctx, f.clientLeaf.spkiHex, nil)
 		revDone <- err
 	}()
 	// Wait until step 1 removes key1 from memory without waiting on controlMu.
@@ -715,4 +720,219 @@ func TestTrustConcurrentExtendVsRevokeAndPreAuthConnCap(t *testing.T) {
 	}
 	_ = s1.Close()
 	_ = s2.Close()
+}
+
+func TestTrustMutationAfterRevocationCutoff(t *testing.T) {
+	for _, mode := range []string{"admit", "extend", "extend-other"} {
+		for _, all := range []bool{false, true} {
+			f, cfg, st, tm, _, _, _ := setupTrustFixture(t)
+			ctx := context.Background()
+			a, b := f.clientLeaf.spkiHex, strings.Repeat("12", 32)
+			if err := tm.AdmitClient(ctx, a, 0); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "admit" {
+				if err := tm.AdmitClient(ctx, b, time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := a
+			if mode == "extend-other" {
+				old = b
+			}
+			target := old
+			if all {
+				target = "all"
+			}
+			var opErr error
+			res, err := tm.RevokeClient(ctx, target, func() {
+				if mode == "admit" {
+					opErr = tm.AdmitClient(ctx, b, 0)
+				} else {
+					opErr = tm.ExtendRotation(ctx, a, 2*time.Hour)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.Persisted || (opErr == nil) != (mode == "admit" || (mode == "extend-other" && !all)) {
+				t.Fatalf("mode=%s all=%v: mutation=%v revoke=%+v", mode, all, opErr, res)
+			}
+			key, err := parseSPKIHex(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, present := tm.Snapshot().Allowed[key]; present {
+				t.Fatal("revoked client present in memory")
+			}
+			st.Close()
+			for i := 1; i <= 2; i++ {
+				st2, e := OpenStore(cfg)
+				if e != nil {
+					t.Fatal(e)
+				}
+				snap, e := st2.Snapshot()
+				if e != nil {
+					t.Fatal(e)
+				}
+				entry, present := snap.Data.AllowedSPKIs[old]
+				if present {
+					t.Errorf("old key restored on reopen %d (permanent=%v)", i, entry.Expiry == 0)
+				}
+				st2.Close()
+			}
+		}
+	}
+}
+
+func TestRevokeCompletesAfterDisconnect(t *testing.T) {
+	f, cfg, st, tm, _, _, fatal := setupTrustFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if err := tm.AdmitClient(ctx, f.clientLeaf.spkiHex, 0); err != nil {
+		t.Fatal(err)
+	}
+	res, err := tm.RevokeClient(ctx, "all", cancel)
+	if err != nil || !res.Persisted || fatal.Load() {
+		t.Fatalf("revoke %+v %v", res, err)
+	}
+	st.Close()
+	for range 2 {
+		reopened, err := OpenStore(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := reopened.Snapshot()
+		reopened.Close()
+		if err != nil || len(snap.Data.AllowedSPKIs) != 0 {
+			t.Fatal("revoke lost")
+		}
+	}
+}
+
+func TestTrustEpochConflictRecovery(t *testing.T) {
+	for _, op := range []string{"admit", "extend"} {
+		for _, failure := range []string{"none", "before-marker", "marker-sync"} {
+			t.Run(op+"/"+failure, func(t *testing.T) {
+				f, cfg, st, tm, clk, _, fatal := setupTrustFixture(t)
+				ctx := t.Context()
+				key := f.clientLeaf.spkiHex
+				if op == "extend" {
+					if err := tm.AdmitClient(ctx, key, 0); err != nil {
+						t.Fatal(err)
+					}
+					if err := tm.AdmitClient(ctx, strings.Repeat("12", 32), time.Hour); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before := tm.Snapshot().Allowed
+				extra := newTestCA(t, "second-ca", clk.Now())
+				pool := x509.NewCertPool()
+				pool.AddCert(f.clientCA.cert)
+				pool.AddCert(extra.cert)
+				tm.ReloadClientCAs(pool, map[storage.Digest]struct{}{f.clientCA.digest: {}, extra.digest: {}})
+				staged := false
+				st.syncFile = func(file *os.File) error {
+					if staged && failure == "marker-sync" {
+						return io.ErrShortWrite
+					}
+					err := file.Sync()
+					if file == st.installation.lock && !staged {
+						staged = true
+						tm.ReloadClientCAs(cfg.ClientRoots, cfg.ClientRootIDs)
+						// Prevent even the creation of a temporary marker file. The clean
+						// installation pair alone must be sufficient to reject the candidate.
+						if failure == "before-marker" {
+							return os.Chmod(cfg.InstallationDir, 0500)
+						}
+					}
+					return err
+				}
+				var err error
+				if op == "extend" {
+					err = tm.ExtendRotation(ctx, key, 2*time.Hour)
+				} else {
+					err = tm.AdmitClient(ctx, key, 0)
+				}
+				if e := os.Chmod(cfg.InstallationDir, 0700); e != nil {
+					t.Fatal(e)
+				}
+				fail := failure != "none"
+				want := ErrConflict
+				if fail {
+					want = ErrStoreInvalid
+				}
+				if !errors.Is(err, want) || fatal.Load() != fail {
+					t.Fatalf("restore got %v fatal=%v", err, fatal.Load())
+				}
+				if !maps.Equal(tm.Snapshot().Allowed, before) {
+					t.Fatal("rejected mutation published")
+				}
+				st.Close()
+				for range 2 {
+					reopened, err := OpenStore(cfg)
+					if fail && errors.Is(err, ErrStoreInvalid) {
+						continue
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					snap, err := reopened.Snapshot()
+					reopened.Close()
+					if fail || err != nil || !maps.Equal(snap.Data.AllowedSPKIs, allowedMapToStore(before)) {
+						t.Fatal("invalid recovery")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPeerAuthorizationEndsAtEarliestChainExpiry(t *testing.T) {
+	f, _, _, tm, clock, _, _ := setupTrustFixture(t)
+	if err := tm.AdmitClient(t.Context(), f.clientLeaf.spkiHex, 0); err != nil {
+		t.Fatal(err)
+	}
+	root := *f.clientCA.cert
+	root.NotAfter = clock.Now().Add(time.Minute)
+	peer, reason := tm.ExtractPeer(tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{f.clientLeaf.cert, &root}}})
+	if reason != ReasonOK || !peer.NotAfter.Equal(root.NotAfter) {
+		t.Fatalf("chain expiry not applied: %v", reason)
+	}
+	clock.Advance(time.Minute)
+	if tm.CheckPeerAuthorized(peer) != ReasonExpired {
+		t.Fatal("peer outlived its CA")
+	}
+}
+
+func TestExtendRotationChecksOriginalExpiryAtPublication(t *testing.T) {
+	f, cfg, st, tm, clk, _, _ := setupTrustFixture(t)
+	key := f.clientLeaf.spkiHex
+	if err := tm.AdmitClient(t.Context(), key, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tm.AdmitClient(t.Context(), strings.Repeat("a", 64), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	original := tm.Snapshot().Allowed[f.clientLeaf.spki]
+	advance := sync.OnceFunc(func() { clk.Advance(time.Second) })
+	st.syncFile = func(file *os.File) error { advance(); return file.Sync() }
+	if err := tm.ExtendRotation(t.Context(), key, time.Hour); !errors.Is(err, ErrConflict) {
+		t.Fatalf("extension at original expiry: %v", err)
+	}
+	if tm.Snapshot().Allowed[f.clientLeaf.spki] != original {
+		t.Fatal("expired rotation extended in memory")
+	}
+	st.Close()
+	for range 2 {
+		reopened, err := OpenStore(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := reopened.Snapshot()
+		reopened.Close()
+		if err != nil || snap.Data.AllowedSPKIs[key] != original {
+			t.Fatal("expired rotation extended on disk")
+		}
+	}
 }

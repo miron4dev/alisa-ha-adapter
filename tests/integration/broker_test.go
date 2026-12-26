@@ -51,7 +51,7 @@ func brokerImageID(ctx context.Context) (string, error) {
 //   - Zero host files, zero HA credentials/entities & zero HA network route in DMZ Adapter
 //   - Fail-closed broker init & client admission (admit-client)
 //   - Discovery, query, write-blocked pre-confirmation, confirm-limits, confirmed action + replay
-//   - Key rotation (admit-client --rotate-ttl + extend-rotation) + online revoke-client exit code 3
+//   - Key rotation (admit-client --rotate-ttl + extend-rotation) + clean online revoke-client after a completed action
 //   - Offline broker recover rotating fp_key -> Adapter B28 durable revocation (401 on old bearer)
 func brokerScenario(ctx context.Context, p *project) error {
 	p.stage = "broker-image"
@@ -290,7 +290,12 @@ func brokerScenario(ctx context.Context, p *project) error {
 
 	// 8. Confirm thermostat limits on Broker -> confirmed action + cached replay (1 HA POST).
 	p.stage = "broker-confirm-limits"
-	if out, code, err := composeRun(nil, []byte("CONFIRM\n"), "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "confirm-limits"); err != nil || code != 0 {
+	preview, previewCode, _ := composeRun(nil, []byte("CONFIRM\n"), "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "confirm-limits")
+	digest := regexp.MustCompile(`Limits digest: +([0-9a-f]{64})`).FindStringSubmatch(preview)
+	if previewCode != 1 || len(digest) != 2 || !strings.Contains(preview, "--expect-digest") {
+		return fmt.Errorf("noninteractive confirmation: code=%d %s", previewCode, preview)
+	}
+	if out, code, err := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "confirm-limits", "--expect-digest", digest[1]); err != nil || code != 0 {
 		return fmt.Errorf("broker confirm-limits (code=%d): %w: %s", code, err, out)
 	}
 	p.stage = "probe-confirmed-action"
@@ -299,7 +304,7 @@ func brokerScenario(ctx context.Context, p *project) error {
 		return fmt.Errorf("probe confirmed-action (code=%d): %w: %s", code, err, out)
 	}
 
-	// 9. Key rotation + extend-rotation + online revoke-client (MUST exit code 3).
+	// 9. Key rotation + extend-rotation + online revoke-client after the completed write.
 	p.stage = "broker-rotate-admit"
 	if out, code, err := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "admit-client", "--spki", spki2, "--rotate-ttl", "12h"); err != nil || code != 0 {
 		return fmt.Errorf("admit-client rotate spki2 (code=%d): %w: %s", code, err, out)
@@ -308,9 +313,9 @@ func brokerScenario(ctx context.Context, p *project) error {
 	if out, code, err := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "extend-rotation", "--spki", spki1, "--ttl", "24h"); err != nil || code != 0 {
 		return fmt.Errorf("extend-rotation spki1 (code=%d): %w: %s", code, err, out)
 	}
-	p.stage = "broker-revoke-exit3"
-	if out, code, _ := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "revoke-client", "--spki", spki1); code != 3 {
-		return fmt.Errorf("revoke-client after handed-off write expected exit 3, got %d: %s", code, out)
+	p.stage = "broker-revoke-completed"
+	if out, code, _ := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "revoke-client", "--spki", spki1); code != 0 {
+		return fmt.Errorf("revoke-client after completed write expected exit 0, got %d: %s", code, out)
 	}
 
 	// 10. Stop Broker, run offline revoke-client + offline recover (rotates fp_key -> new installation_fp),

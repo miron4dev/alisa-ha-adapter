@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -444,6 +445,9 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 	var seenStages []homeassistant.DispatchStage
 	resOK := runAction("21", func(p PermitRequest) (bool, string, bool, func()) {
 		seenStages = append(seenStages, p.Stage)
+		if p.Stage == homeassistant.StageGDial {
+			assertCrashWriteCharge(t, env.cfg, env.clk.Now())
+		}
 		return true, "", false, nil
 	})
 	wantStages := []homeassistant.DispatchStage{
@@ -495,10 +499,14 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 		t.Fatalf("Broker must remain healthy after adapter_storage_invalid")
 	}
 
-	// 7. Revoke after a handed-off write MUST return CLI exit code 3 with writes_already_handed_off == 1!
+	snap, err := env.store.Snapshot()
+	if err != nil || len(snap.Data.WriteWindows["living-thermostat"]) != 1 {
+		t.Fatal("cancelled or late permits spent daily quota")
+	}
+	// 7. A completed write no longer contributes to the in-flight warning.
 	revRes, revCode, err := ControlRevokeClient("all")
-	if err != nil || revCode != 3 || revRes.WritesAlreadyHandedOff != 1 {
-		t.Fatalf("expected exit code 3 with 1 handed-off write: res=%+v code=%d err=%v", revRes, revCode, err)
+	if err != nil || revCode != 0 || revRes.WritesAlreadyHandedOff != 0 {
+		t.Fatalf("expected clean revoke after completed write: res=%+v code=%d err=%v", revRes, revCode, err)
 	}
 }
 
@@ -763,7 +771,7 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 
 	// Unknown device -> DEVICE_NOT_FOUND.
 	if res := sendOneStart(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "unknown-dev",
+		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "synthetic-unknown-device-marker",
 		InstallationFP: instFP, MappingFP: mapFP, Capability: "devices.capabilities.range",
 		Instance: "temperature", Value: "21", BudgetMS: 1500,
 	}); res.Code != "DEVICE_NOT_FOUND" {
@@ -838,6 +846,11 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 	if errEOF == nil || codeEOF != 1 || resEOF.Persisted || resEOF.ActionRequired == "" {
 		t.Fatalf("control socket EOF must return persisted=false code=1: res=%+v code=%d err=%v", resEOF, codeEOF, errEOF)
 	}
+	env.broker.Audit().Close(ctx)
+	if strings.Contains(env.auditLog.String(), "synthetic-unknown-device-marker") {
+		t.Error("audit contains caller-supplied ID")
+	}
+
 }
 
 func TestBrokerServeDirectEntrypoint(t *testing.T) {
@@ -1103,5 +1116,196 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 	}
 	if h := env.broker.Health(); h.Ready || h.Fault != "incompatible_unit" {
 		t.Fatalf("expected unready with incompatible_unit fault, got %+v", h)
+	}
+}
+
+func assertCrashWriteCharge(t *testing.T, cfg *Config, now time.Time) {
+	t.Helper()
+	crash := *cfg
+	crash.StateDir = t.TempDir()
+	crash.InstallationDir = t.TempDir()
+	mkdirPrivate(t, crash.StateDir)
+	mkdirPrivate(t, crash.InstallationDir)
+	for src, dst := range map[string]string{cfg.StateDir + "/state.json": crash.StateDir + "/state.json", cfg.InstallationDir + "/installation.json": crash.InstallationDir + "/installation.json"} {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writePrivateFile(t, dst, data, 0600)
+	}
+	crash.Limits.DailyWrites = 1
+	const id = "living-thermostat"
+	for range 2 {
+		st, err := OpenStore(&crash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := st.Snapshot()
+		st.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		clk := newFakeClock(now)
+		ls := NewLimiterSet(crash.Limits, []string{id}, snap.Data.WriteWindows, clk.Now)
+		clk.Advance(time.Minute)
+		if ls.CanWrite(id) {
+			t.Fatal("daily charge missing between POST and confirming GET")
+		}
+	}
+}
+
+func TestBrokerControlPathsAndCancellation(t *testing.T) {
+	env := startE2EBroker(t, nil)
+	for _, path := range []string{"/healthz?x=1", "/confirm-limits?"} {
+		_, status, err := brokerControlDo(http.MethodGet, path, nil)
+		if err != nil || status != http.StatusBadRequest {
+			t.Fatalf("GET %s: %v %d", path, err, status)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	view, _ := env.broker.ConfirmLimitsSnapshot()
+	cancel()
+	if _, err := env.broker.ConfirmLimits(ctx, ConfirmLimitsRequest{LimitsDigest: view.LimitsDigest}); !errors.Is(err, context.Canceled) || env.broker.FatalReason() != "" {
+		t.Fatalf("cancelled confirmation: %v", err)
+	}
+	if err := ControlAdmitClient(env.files.clientLeaf.spkiHex, 0); err != nil {
+		t.Fatal(err)
+	}
+	var other, active atomic.Bool
+	other.Store(true)
+	active.Store(true)
+	defer env.broker.trust.trackAction(env.files.serverLeaf.spki, &other)()
+	defer env.broker.trust.trackAction(env.files.clientLeaf.spki, &active)()
+	res, code, err := ControlRevokeClient(env.files.clientLeaf.spkiHex)
+	if err != nil || code != 3 || res.WritesAlreadyHandedOff != 1 {
+		t.Fatalf("scoped warning: %+v %d %v", res, code, err)
+	}
+}
+
+func TestControlDirPreservesReplacements(t *testing.T) {
+	dir := newBrokerTestFiles(t, "", nil, time.Now()).runtimeDir
+	t.Setenv("ALISA_HA_BROKER_RUNTIME_DIR", dir)
+	d, err := LockControl()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	path := filepath.Join(dir, controlSocketName)
+	writePrivateFile(t, path, []byte("keep"), 0600)
+	if _, err := d.Listen(t.Context()); !errors.Is(err, errControl) {
+		t.Fatalf("overwrote a regular file: %v", err)
+	}
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := d.Listen(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	if err := os.Chmod(path, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dialBrokerControl(t.Context(), "", ""); !errors.Is(err, errControl) {
+		t.Fatalf("accepted unsafe socket: %v", err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	writePrivateFile(t, path, []byte("keep"), 0600)
+	_ = ln.Close()
+	if data, err := os.ReadFile(path); err != nil || string(data) != "keep" {
+		t.Fatal("listener deleted replacement")
+	}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Listen(t.Context()); !errors.Is(err, errRuntimeDir) {
+		t.Fatal("accepted changed directory")
+	}
+}
+
+func TestBrokerTLSReloadRetainsLastGoodPair(t *testing.T) {
+	env := startE2EBroker(t, nil)
+	b := env.broker
+	original := b.serverCert.Load().Leaf
+	files := map[string][]byte{}
+	for _, path := range []string{env.files.serverCert, env.files.clientCAFile} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[path] = data
+		writePrivateFile(t, path, []byte("invalid"), 0644)
+	}
+	b.reloadTLS()
+	h := b.Health()
+	if !h.TLSReloadFailed || !h.ClientCAReloadFailed || !h.Ready || !b.serverCert.Load().Leaf.Equal(original) || len(b.trust.Snapshot().RootDigests) != 1 {
+		t.Fatal("invalid reload status or lost credentials")
+	}
+	for path, data := range files {
+		writePrivateFile(t, path, data, 0644)
+	}
+	b.reloadTLS()
+	if h := b.Health(); h.TLSReloadFailed || h.ClientCAReloadFailed {
+		t.Fatal("reload failure did not clear")
+	}
+	srv := b.NewHTTPServer()
+	if srv.Protocols.HTTP2() || !srv.Protocols.HTTP1() || !slices.Equal(srv.TLSConfig.NextProtos, []string{"http/1.1"}) {
+		t.Fatal("unexpected application protocols")
+	}
+}
+
+func TestBrokerLateActionSettlement(t *testing.T) {
+	env := startE2EBroker(t, nil)
+	const id = "living-thermostat"
+	ctx := t.Context()
+	first := env.clk.Now().Unix()
+	a, err := env.broker.reserveDailyWrite(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.clk.Advance(time.Minute)
+	second := env.clk.Now().Unix()
+	b, err := env.broker.reserveDailyWrite(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.broker.persistActionState(ctx, id, b, second); err != nil {
+		t.Fatal(err)
+	}
+	env.live.Push(simulator.CompactChangeFrame("climate.living_thermostat", map[string]any{"a": map[string]any{"max_temp": 22}}))
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(3 * time.Second)
+	for {
+		snap, err := env.store.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.Data.Approvals[id].Range.Max == "22" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("stream did not narrow limits")
+		case <-tick.C:
+		}
+	}
+	if err := env.broker.persistActionState(ctx, id, a, first); err != nil {
+		t.Fatal(err)
+	}
+	env.stop()
+	env.store.Close()
+	for range 2 {
+		st, err := OpenStore(env.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := st.Snapshot()
+		st.Close()
+		if err != nil || snap.Data.Approvals[id].Range.Max != "22" || !slices.Equal(snap.Data.WriteWindows[id], []int64{first, second}) {
+			t.Fatalf("late settlement lost narrowing or charge: %v %v", err, snap.Data.WriteWindows[id])
+		}
 	}
 }

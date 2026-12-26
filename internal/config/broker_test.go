@@ -6,15 +6,18 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -65,7 +68,7 @@ func writeBrokerConfigFixtures(t *testing.T) (dir string, yamlStr string, client
 	}
 
 	srvCert, srvKey := mkLeaf(2, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
-	cliCert, cliKey := mkLeaf(3, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	cliCert, cliKey := mkLeaf(3, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth})
 
 	srvCertPath := filepath.Join(dir, "srv.crt")
 	srvKeyPath := filepath.Join(dir, "srv.key")
@@ -128,6 +131,19 @@ func TestBrokerConfigModeLoadAndValidation(t *testing.T) {
 	c, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("Load valid broker config: %v", err)
+	}
+	var public, client atomic.Pointer[tls.Certificate]
+	if _, err := c.TLS.PublishServerCertificate(&public, &c.Broker.Certificate); !errors.Is(err, errSharedKey) || public.Load() != nil {
+		t.Fatal("public reload reused client key")
+	}
+	if err := c.Broker.PublishClientCertificate(&client, &c.TLS.Certificate); !errors.Is(err, errSharedKey) || client.Load() != nil {
+		t.Fatal("client reload reused server key")
+	}
+	if _, err := c.TLS.PublishServerCertificate(&public, &c.TLS.Certificate); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Broker.PublishClientCertificate(&client, &c.Broker.Certificate); err != nil {
+		t.Fatal(err)
 	}
 	if !c.UsesBroker() {
 		t.Fatalf("expected UsesBroker() == true")
@@ -196,4 +212,28 @@ func TestBrokerConfigModeLoadAndValidation(t *testing.T) {
 		t.Fatalf("expected Load to reject identical Yandex secrets")
 	}
 	_ = os.WriteFile(oauthPath, origOAuth, 0o600)
+}
+
+func TestBrokerRejectsSharedPublicTLSKey(t *testing.T) {
+	dir, raw, key, cert, ca := writeBrokerConfigFixtures(t)
+	data, _ := os.ReadFile(cert)
+	roots, _ := os.ReadFile(ca)
+	writeFile(t, filepath.Join(dir, "srv.crt"), append(data, roots...))
+	data, _ = os.ReadFile(key)
+	writeFile(t, filepath.Join(dir, "srv.key"), data)
+	path := filepath.Join(dir, "adapter.yaml")
+	writeFile(t, path, []byte(raw))
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "distinct keys") {
+		t.Fatalf("shared key: %v", err)
+	}
+}
+
+func TestBrokerDeviceIDBound(t *testing.T) {
+	_, raw, _, _, _ := writeBrokerConfigFixtures(t)
+	for _, n := range []int{128, 129} {
+		_, err := parse([]byte(strings.Replace(raw, "living-thermostat", strings.Repeat("a", n), 1)))
+		if (err == nil) != (n == 128) {
+			t.Errorf("id length %d: %v", n, err)
+		}
+	}
 }

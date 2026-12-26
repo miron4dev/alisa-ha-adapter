@@ -77,6 +77,9 @@ func (b *coldBucket) SeedLastWrite(lastUnix int64) {
 	if last := time.Unix(lastUnix, 0); last.After(now.Add(-time.Duration(float64(time.Second) / b.rate))) {
 		b.tokens = 0
 		b.updated = now
+		if last.After(now) {
+			b.updated = last
+		}
 	}
 }
 

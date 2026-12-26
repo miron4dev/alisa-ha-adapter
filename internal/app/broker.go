@@ -61,17 +61,18 @@ func (a *adapter) brokerConfirmed() (storage.Digest, bool) {
 	return a.brokerState.binding, a.brokerState.confirmed
 }
 
-func (a *adapter) brokerMappingFP(deviceID string) (storage.Digest, bool) {
+// actionBindings returns one immutable generation for the entire request.
+// Reconciliation replaces the map rather than modifying published entries.
+func (a *adapter) actionBindings() (storage.Digest, map[string]storage.Digest) {
 	if a.brokerState == nil {
-		return storage.Digest{}, false
+		return storage.Digest{}, nil
 	}
 	a.brokerState.mu.RLock()
 	defer a.brokerState.mu.RUnlock()
 	if !a.brokerState.confirmed {
-		return storage.Digest{}, false
+		return storage.Digest{}, nil
 	}
-	fp, ok := a.brokerState.mappingFPs[deviceID]
-	return fp, ok && fp != (storage.Digest{})
+	return a.brokerState.installFP, a.brokerState.mappingFPs
 }
 
 func (a *adapter) brokerSnapshot() (*broker.SnapshotFrame, bool) {
@@ -121,7 +122,10 @@ func (a *adapter) monitorBroker(parent context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = a.broker.ReloadTLS()
+				failed := a.broker.ReloadTLS() != nil
+				if a.brokerReloadFailed.Swap(failed) != failed && a.log != nil {
+					a.log.Warn("broker_tls_reload", "failed", failed)
+				}
 			}
 		}
 	})
@@ -217,6 +221,12 @@ func (a *adapter) reconcileBrokerSnapshot(ctx context.Context, frame *broker.Sna
 		nextMappings[sd.ID] = sd.MappingFP
 	}
 
+	// Install the complete frame after B28 invalidation, including absent approvals.
+	a.broker.ReplaceApprovals(frame)
+	if err := a.persistLimits(ctx); err != nil {
+		return err
+	}
+
 	// 3. Publish confirmed state & update OAuth binding.
 	a.brokerState.mu.Lock()
 	prevMappings := a.brokerState.mappingFPs
@@ -236,11 +246,6 @@ func (a *adapter) reconcileBrokerSnapshot(ctx context.Context, frame *broker.Sna
 		if err := a.reconcileBrokerMappings(ctx, nextMappings); err != nil {
 			return err
 		}
-	}
-
-	// 5. Persist narrowed thermostat approvals from Broker snapshot.
-	if err := a.persistLimits(ctx); err != nil {
-		return err
 	}
 
 	fault := frame.Fault
@@ -270,7 +275,7 @@ func (a *adapter) reconcileBrokerMappings(ctx context.Context, currentMappings m
 			if r.Discarded {
 				continue
 			}
-			if len(r.Results) == 0 || r.Mapping != a.actionMapping(r.Results) {
+			if len(r.Results) == 0 || r.Mapping != a.actionMappingWith(r.Results, currentMappings) {
 				d.Requests[i] = storage.Request{ID: r.ID, Expires: r.Expires, ExpiresNanos: r.ExpiresNanos, Discarded: true}
 				changed = true
 			}

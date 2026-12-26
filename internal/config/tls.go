@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -199,4 +201,41 @@ func validServerChain(chain []*x509.Certificate) bool {
 		}
 	}
 	return false
+}
+
+// keyRoles is shared by the independent TLS reloaders in Broker mode.
+// Serialize the key comparison and publication, keeping file I/O outside.
+type keyRoles struct {
+	mu             sync.Mutex
+	public, client []byte
+}
+
+var errSharedKey = errors.New("broker.client_cert_file and tls.cert_file must use distinct keys")
+
+// PublishServerCertificate swaps a validated public pair unless its key is
+// already used for Broker authentication.
+func (t TLS) PublishServerCertificate(dst *atomic.Pointer[tls.Certificate], pair *tls.Certificate) (*tls.Certificate, error) {
+	if r := t.roles; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if bytes.Equal(pair.Leaf.RawSubjectPublicKeyInfo, r.client) {
+			return nil, errSharedKey
+		}
+		r.public = pair.Leaf.RawSubjectPublicKeyInfo
+	}
+	return dst.Swap(pair), nil
+}
+
+// PublishClientCertificate publishes a validated client pair while preserving key separation.
+func (b Broker) PublishClientCertificate(dst *atomic.Pointer[tls.Certificate], pair *tls.Certificate) error {
+	if r := b.roles; r != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if bytes.Equal(pair.Leaf.RawSubjectPublicKeyInfo, r.public) {
+			return errSharedKey
+		}
+		r.client = pair.Leaf.RawSubjectPublicKeyInfo
+	}
+	dst.Store(pair)
+	return nil
 }

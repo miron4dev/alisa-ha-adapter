@@ -245,6 +245,11 @@ func ParseConfig(data []byte) (*Config, error) {
 	if err := c.Limits.applyDefaults(); err != nil {
 		return nil, err
 	}
+	for _, d := range c.Devices {
+		if len(d.ID) > config.MaxBrokerDeviceID {
+			return nil, errors.New("broker device id is too long")
+		}
+	}
 	if _, err := device.Compile(c.Devices); err != nil {
 		return nil, err
 	}

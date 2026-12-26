@@ -38,6 +38,7 @@ func (c *Config) UsesBroker() bool {
 
 // Broker holds the private HA Broker mTLS client configuration (ADR-0007).
 type Broker struct {
+	roles          *keyRoles
 	URL            string          `yaml:"url"`
 	CAFile         string          `yaml:"ca_file"`
 	ClientCertFile string          `yaml:"client_cert_file"`
@@ -48,6 +49,7 @@ type Broker struct {
 
 // TLS holds the public HTTPS server certificate paths and loaded key pair.
 type TLS struct {
+	roles       *keyRoles
 	CertFile    string          `yaml:"cert_file"`
 	KeyFile     string          `yaml:"key_file"`
 	Certificate tls.Certificate `yaml:"-" json:"-"`

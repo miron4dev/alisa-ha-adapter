@@ -46,11 +46,12 @@ type actionReply struct {
 }
 
 type command struct {
-	deviceID, key string
-	req           thermostat.Request
-	reply         *actionResult
-	started       bool
-	result        homeassistant.ActionResult
+	deviceID, key        string
+	installFP, mappingFP storage.Digest
+	req                  thermostat.Request
+	reply                *actionResult
+	started              bool
+	result               homeassistant.ActionResult
 }
 
 // observed is the outcome known to this process even if the ledger never
@@ -73,6 +74,7 @@ const actionSaveWindow = 500 * time.Millisecond
 func (a *adapter) prepareActions(reqID string, devices []yandex.ActionDevice) (actionReply, []command, storage.Request) {
 	reply := actionReply{RequestID: reqID}
 	record := storage.Request{ID: sha256.Sum256([]byte(reqID)), Results: make(map[string]storage.Outcome)}
+	installFP, bindings := a.actionBindings()
 	var commands []command
 	for _, item := range devices {
 		key := deviceKey(item.ID)
@@ -102,12 +104,12 @@ func (a *adapter) prepareActions(reqID string, devices []yandex.ActionDevice) (a
 					continue
 				}
 				*result = actionResult{"ERROR", string(uncertain)}
-				commands = append(commands, command{deviceID: item.ID, key: key, reply: result, req: req})
+				commands = append(commands, command{deviceID: item.ID, key: key, reply: result, req: req, installFP: installFP, mappingFP: bindings[item.ID]})
 			}
 		}
 		reply.Payload.Devices = append(reply.Payload.Devices, out)
 	}
-	record.Mapping = a.actionMapping(record.Results)
+	record.Mapping = a.actionMappingWith(record.Results, bindings)
 	return reply, commands, record
 }
 
@@ -165,6 +167,24 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 	body, err := jsonv2.Marshal(reply)
 	if err != nil || len(body) > device.MaxResponse {
 		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if a.broker != nil {
+		err = a.grants.Dispatch(ctx, id, func() error {
+			if !a.actionMappingCurrent(record) {
+				return errConflict
+			}
+			return nil
+		})
+		if errors.Is(err, errConflict) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeAuthError(ctx, w, err)
+			return
+		}
+		writeJSONBody(w, body)
 		return
 	}
 	a.writeAuthorizedJSON(ctx, w, id, body)
@@ -243,12 +263,12 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 				}
 			}()
 			if a.broker != nil {
-				mapFP, ok := a.brokerMappingFP(cmd.deviceID)
-				if !ok {
+				installFP, bindings := a.actionBindings()
+				if installFP != cmd.installFP || bindings[cmd.deviceID] != cmd.mappingFP {
 					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: string(uncertain)}
 					return
 				}
-				cmd.result = a.broker.ExecuteThermostatAction(budget, id, authorize, cmd.deviceID, mapFP, cmd.req)
+				cmd.result = a.broker.ExecuteThermostatAction(budget, id, authorize, cmd.deviceID, cmd.installFP, cmd.mappingFP, cmd.req)
 			} else {
 				cmd.result = a.ha.ExecuteThermostatAction(budget, authorize, cmd.deviceID, cmd.req)
 			}

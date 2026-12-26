@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +66,14 @@ func Load(path string) (*Config, error) {
 	c.TLS.Certificate, err = c.TLS.LoadCertificate()
 	if err != nil {
 		return nil, err
+	}
+	if c.UsesBroker() {
+		roles := &keyRoles{public: c.TLS.Certificate.Leaf.RawSubjectPublicKeyInfo, client: c.Broker.Certificate.Leaf.RawSubjectPublicKeyInfo}
+		if bytes.Equal(roles.public, roles.client) {
+			return nil, errSharedKey
+		}
+		c.TLS.roles = roles
+		c.Broker.roles = roles
 	}
 	state, installation, err := c.OpenStorageDirs()
 	if err != nil {

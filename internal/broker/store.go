@@ -57,6 +57,7 @@ type MappingRecord struct {
 
 // StoreData holds all durable Broker state (never writable by Adapter).
 type StoreData struct {
+	PendingTrust         bool                           `json:"pending_trust,omitzero"`
 	FPKey                storage.Digest                 `json:"fp_key"`
 	HAGeneration         uint64                         `json:"ha_generation"`
 	LastHAIdentity       storage.Digest                 `json:"last_ha_identity"`
@@ -91,6 +92,7 @@ type StoreSnapshot struct {
 
 func cloneStoreData(d StoreData) StoreData {
 	out := StoreData{
+		PendingTrust:         d.PendingTrust,
 		FPKey:                d.FPKey,
 		HAGeneration:         d.HAGeneration,
 		LastHAIdentity:       d.LastHAIdentity,
@@ -459,7 +461,7 @@ func (s *Store) loadAndVerifyLocked() error {
 	if sf.Version != brokerStoreVersion || inf.Version != brokerStoreVersion ||
 		sf.InstallationID == (storage.Digest{}) || sf.InstallationID != inf.InstallationID ||
 		sf.Revision == 0 || sf.Revision != inf.Revision ||
-		inf.Marker != "clean" || sha256.Sum256(stateRaw) != inf.SHA256 || !sf.Data.valid() {
+		sf.Data.PendingTrust || inf.Marker != "clean" || sha256.Sum256(stateRaw) != inf.SHA256 || !sf.Data.valid() {
 		return ErrStoreInvalid
 	}
 	s.snap = StoreSnapshot{

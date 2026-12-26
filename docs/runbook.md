@@ -243,7 +243,7 @@ Before enabling `alisa-ha-broker` in production:
    ```sh
    docker compose -f compose.broker.yaml exec broker alisa-ha-broker confirm-limits
    ```
-   (Or non-interactively with `--expect-digest <64-hex>` after reviewing the digest.)
+   Interactive confirmation requires a terminal on both stdin and stdout. For automation, review the displayed limits and supply the reviewed value with `--expect-digest <64-hex>`. Piping `CONFIRM` is refused.
 7. **Provision DMZ Adapter in Broker mode:**
    ```sh
    docker compose -f compose.yaml run --rm adapter init --config /etc/alisa-ha-adapter/adapter.yaml
@@ -258,7 +258,13 @@ The provisional `limits.permit_ttl_ms: 100` default must be calibrated on the ta
 1. Measure actual paired-store commit latency (`fsync` p99 on both DMZ and BACKEND VM disks under representative load).
 2. Confirm `permit_ttl_ms` comfortably exceeds `p99(adapter_dispatch_fsync) + RTT(dmz↔backend)` while staying within the 100 ms wire ceiling (`MaxPermitTTL`), and record the measured values in your site rollout notes.
 
+The Broker reserves a daily write before requesting the final POST permit. A crash can leave that slot charged for up to 24 hours plus the action budget and timestamp rounding. A rejected permit releases its reservation on normal completion.
+
 ### 8.5 Client Key & CA Rollover
+
+Keep the public TLS and Broker client keys distinct at provisioning and during rotation. Broker health reports `tls_reload_failed` and `client_ca_reload_failed`. Adapter health reports `broker_tls_reload_failed`. The last validated credentials remain active on a reload error. Correct the mounted files and verify that the flags clear. Active Broker sessions expire at the earliest expiry in the verified client chain.
+
+An interrupted online admission or extension can leave `pending_trust` set. If startup refuses the store or finalization reports a storage failure, stop the Broker and follow offline recovery before re-admitting clients. A normal restart cannot accept a pending candidate.
 
 - **Start client SPKI rotation** (admits `<new>` as permanent and sets a bounded grace expiry on `<old>`, default `24h`, max `72h`):
   ```sh
@@ -291,6 +297,8 @@ The provisional `limits.permit_ttl_ms: 100` default must be calibrated on the ta
   docker compose -f compose.broker.yaml run --rm broker recover --config /etc/alisa-ha-broker/broker.yaml
   ```
   Type `RECOVER` to confirm. `recover` rotates `fp_key` (changing `installation_fp`, which forces fresh Yandex household re-linking on Adapter), clears `allowed_spkis: {}`, and locks all thermostat writes (`confirmed_thermostats: {}`) until re-admitted and re-confirmed.
+
+  The warning count covers matching actions in flight at the revocation cutoff, including a handoff that completes during the dispatch barrier. Previously completed actions and other client keys are excluded. Once admission closes, persistence continues even if the CLI disconnects. Treat a missing acknowledgement as unconfirmed and follow the recovery instructions.
 
 ### 8.7 Off-VM Broker Audit Sink (`virtio-serial`)
 

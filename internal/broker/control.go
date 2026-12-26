@@ -55,6 +55,18 @@ type ControlDir struct {
 
 // LockControl opens and exclusively locks the 0700 runtime directory.
 func LockControl() (*ControlDir, error) {
+	d, err := openControlDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(d.lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = d.Close()
+		return nil, errControl
+	}
+	return d, nil
+}
+
+func openControlDir() (*ControlDir, error) {
 	dir := runtimeDirPath()
 	if !filepath.IsAbs(dir) {
 		return nil, errRuntimeDir
@@ -78,11 +90,28 @@ func LockControl() (*ControlDir, error) {
 		_ = d.Close()
 		return nil, errRuntimeDir
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = d.Close()
-		return nil, errControl
-	}
 	return d, nil
+}
+
+func (d *ControlDir) valid() bool {
+	info, err := os.Lstat(d.dir)
+	if err != nil || !isPrivateDir(info) {
+		return false
+	}
+	opened, err := d.lock.Stat()
+	return err == nil && os.SameFile(info, opened) && isPrivateDir(opened)
+}
+
+func (d *ControlDir) socket() os.FileInfo {
+	info, err := d.root.Lstat(controlSocketName)
+	if err != nil || info.Mode() != os.ModeSocket|0600 {
+		return nil
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return nil
+	}
+	return info
 }
 
 func isPrivateDir(info os.FileInfo) bool {
@@ -104,7 +133,19 @@ func (d *ControlDir) Close() error {
 
 // Listen binds control.sock inside the anchored os.Root with SetUnlinkOnClose(false).
 func (d *ControlDir) Listen(ctx context.Context) (net.Listener, error) {
-	_ = d.root.Remove(controlSocketName)
+	if !d.valid() {
+		return nil, errRuntimeDir
+	}
+	if info, err := d.root.Lstat(controlSocketName); err == nil {
+		if info.Mode()&os.ModeSocket == 0 || d.root.Remove(controlSocketName) != nil {
+			return nil, errControl
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, errControl
+	}
+	if !d.valid() {
+		return nil, errRuntimeDir
+	}
 	sockPath := filepath.Join(d.dir, controlSocketName)
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "unix", sockPath)
@@ -117,17 +158,18 @@ func (d *ControlDir) Listen(ctx context.Context) (net.Listener, error) {
 		return nil, errControl
 	}
 	uln.SetUnlinkOnClose(false)
-	if err := os.Chmod(sockPath, 0o600); err != nil { //nolint:gosec // Socket inside verified 0700 directory.
+	info, err := d.root.Lstat(controlSocketName)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || !d.valid() || d.root.Chmod(controlSocketName, 0600) != nil || !d.valid() || !os.SameFile(info, d.socket()) {
 		_ = uln.Close()
-		_ = d.root.Remove(controlSocketName)
 		return nil, errControl
 	}
-	return &anchoredUnixListener{UnixListener: uln, root: d.root}, nil
+	return &anchoredUnixListener{UnixListener: uln, root: d.root, info: info}, nil
 }
 
 type anchoredUnixListener struct {
 	*net.UnixListener
 	root *os.Root
+	info os.FileInfo
 	once sync.Once
 }
 
@@ -135,7 +177,9 @@ func (l *anchoredUnixListener) Close() error {
 	var err error
 	l.once.Do(func() {
 		err = l.UnixListener.Close()
-		_ = l.root.Remove(controlSocketName)
+		if info, e := l.root.Lstat(controlSocketName); e == nil && os.SameFile(info, l.info) {
+			_ = l.root.Remove(controlSocketName)
+		}
 	})
 	return err
 }
@@ -144,6 +188,8 @@ func (l *anchoredUnixListener) Close() error {
 type HealthReport struct {
 	Live                 bool           `json:"live"`
 	Ready                bool           `json:"ready"`
+	TLSReloadFailed      bool           `json:"tls_reload_failed,omitempty"`
+	ClientCAReloadFailed bool           `json:"client_ca_reload_failed,omitempty"`
 	HAConnected          bool           `json:"ha_connected"`
 	HACredential         string         `json:"ha_credential"`
 	SnapshotReady        bool           `json:"snapshot_ready"`
@@ -232,9 +278,10 @@ func (b *Broker) Health() HealthReport {
 	}
 	ready := b.FatalReason() == "" && snap != nil && snap.Ready
 	return HealthReport{
-		Live:                 b.FatalReason() == "",
-		Ready:                ready,
-		HAConnected:          conn,
+		Live:            b.FatalReason() == "",
+		Ready:           ready,
+		HAConnected:     conn,
+		TLSReloadFailed: b.tlsReloadFailed.Load(), ClientCAReloadFailed: b.caReloadFailed.Load(),
 		HACredential:         cred,
 		SnapshotReady:        snap != nil && snap.Generation != 0,
 		Fault:                fault,
@@ -380,6 +427,9 @@ func (b *Broker) ConfirmLimits(ctx context.Context, req ConfirmLimitsRequest) (i
 	b.trust.controlMu.Lock()
 	defer b.trust.controlMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	view, readyApprovals := b.ConfirmLimitsSnapshot()
 	if len(readyApprovals) == 0 || req.LimitsDigest != view.LimitsDigest {
 		return 0, ErrConflict
@@ -402,6 +452,10 @@ func (b *Broker) ConfirmLimits(ctx context.Context, req ConfirmLimitsRequest) (i
 
 	var nextConfirmed map[string]storage.Digest
 	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
+		current, live := b.ConfirmLimitsSnapshot()
+		if current.LimitsDigest != req.LimitsDigest {
+			return ErrConflict
+		}
 		if d.ConfirmedThermostats == nil {
 			d.ConfirmedThermostats = map[string]storage.Digest{}
 		}
@@ -410,13 +464,15 @@ func (b *Broker) ConfirmLimits(ctx context.Context, req ConfirmLimitsRequest) (i
 		}
 		for _, id := range targetIDs {
 			d.ConfirmedThermostats[id] = b.mappingFPs[id]
-			d.Approvals[id] = readyApprovals[id]
+			d.Approvals[id] = live[id]
 		}
 		nextConfirmed = maps.Clone(d.ConfirmedThermostats)
 		return nil
 	})
 	if err != nil {
-		b.triggerFatal("confirm_limits_store_failed")
+		if errors.Is(err, ErrStoreInvalid) {
+			b.triggerFatal("confirm_limits_store_failed")
+		}
 		return 0, err
 	}
 	b.confirmed.Store(&nextConfirmed)
@@ -472,7 +528,7 @@ func (b *Broker) NewControlServer() *http.Server {
 		case errors.Is(err, ErrConflict):
 			w.WriteHeader(http.StatusConflict)
 		case errors.Is(err, ErrStoreInvalid):
-			w.WriteHeader(http.StatusInternalServerError)
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"action_required": "run_recover"})
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 		}
@@ -492,7 +548,7 @@ func (b *Broker) NewControlServer() *http.Server {
 		case errors.Is(err, ErrConflict):
 			w.WriteHeader(http.StatusConflict)
 		case errors.Is(err, ErrStoreInvalid):
-			w.WriteHeader(http.StatusInternalServerError)
+			writeControlJSON(w, http.StatusInternalServerError, map[string]string{"action_required": "run_recover"})
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 		}
@@ -502,7 +558,7 @@ func (b *Broker) NewControlServer() *http.Server {
 		if !decodeControlJSON(w, r, &req) {
 			return
 		}
-		res, err := b.trust.RevokeClient(r.Context(), req.Target, b.ha.DispatchBarrier, b.handedOffTotal.Load)
+		res, err := b.trust.RevokeClient(r.Context(), req.Target, b.ha.DispatchBarrier)
 		switch {
 		case err == nil:
 			writeControlJSON(w, http.StatusOK, res)
@@ -515,7 +571,13 @@ func (b *Broker) NewControlServer() *http.Server {
 		}
 	})
 	return &http.Server{
-		Handler:           mux,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery != "" || r.URL.ForceQuery {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -525,10 +587,6 @@ func (b *Broker) NewControlServer() *http.Server {
 }
 
 func decodeControlJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if r.URL.RawQuery != "" || r.URL.ForceQuery {
-		w.WriteHeader(http.StatusBadRequest)
-		return false
-	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxControlBody+1))
 	if err != nil || len(data) > maxControlBody || len(data) == 0 {
 		w.WriteHeader(http.StatusBadRequest)
@@ -551,13 +609,25 @@ func writeControlJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func dialBrokerControl(ctx context.Context, _, _ string) (net.Conn, error) {
-	dir := runtimeDirPath()
-	info, err := os.Lstat(dir) //nolint:gosec // Operator runtime directory validated via mode 0700.
-	if err != nil || !isPrivateDir(info) {
-		return nil, errRuntimeDir
+	dir, err := openControlDir()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	sock := dir.socket()
+	if sock == nil || !dir.valid() {
+		return nil, errControl
 	}
 	var d net.Dialer
-	return d.DialContext(ctx, "unix", filepath.Join(dir, controlSocketName))
+	conn, err := d.DialContext(ctx, "unix", filepath.Join(dir.dir, controlSocketName))
+	if err != nil {
+		return nil, errControl
+	}
+	if !dir.valid() || !os.SameFile(sock, dir.socket()) {
+		_ = conn.Close()
+		return nil, errControl
+	}
+	return conn, nil
 }
 
 func brokerControlDo(method, path string, body any) ([]byte, int, error) {
@@ -625,6 +695,8 @@ func ControlAdmitClient(spki string, rotateTTL time.Duration) error {
 	switch status {
 	case http.StatusNoContent:
 		return nil
+	case http.StatusInternalServerError:
+		return ErrStoreInvalid
 	case http.StatusConflict:
 		return ErrConflict
 	default:
@@ -646,6 +718,8 @@ func ControlExtendRotation(spki string, ttl time.Duration) error {
 		return nil
 	case http.StatusNotFound:
 		return ErrNotFound
+	case http.StatusInternalServerError:
+		return ErrStoreInvalid
 	case http.StatusConflict:
 		return ErrConflict
 	default:
@@ -782,7 +856,7 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 		done <- err
 	}()
 	go func() {
-		err := ctrlSrv.Serve(ctrlLn)
+		err := ctrlSrv.Serve(newLimitedListener(ctrlLn, 16, nil, nil))
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}

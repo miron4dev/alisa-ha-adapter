@@ -134,6 +134,9 @@ func (s Selector) valid(property string) bool {
 	return property != "co2_level" && s.Attribute == "current_"+property
 }
 
+// MaxBrokerDeviceID bounds logical identifiers on the private wire.
+const MaxBrokerDeviceID = 128
+
 // validateBrokerDevices enforces logical-only device declarations in DMZ
 // Broker mode (zero HA entities, selectors, or thermostat limits).
 func validateBrokerDevices(devices []Device) error {
@@ -142,7 +145,7 @@ func validateBrokerDevices(devices []Device) error {
 	}
 	ids := make(map[string]bool)
 	for i, d := range devices {
-		if !identifier.MatchString(d.ID) {
+		if len(d.ID) > MaxBrokerDeviceID || !identifier.MatchString(d.ID) {
 			return fmt.Errorf("devices[%d].id: invalid or missing identifier", i)
 		}
 		if ids[d.ID] {

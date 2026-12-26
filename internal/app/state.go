@@ -20,18 +20,19 @@ import (
 )
 
 type adapter struct {
-	cfg              *config.Config
-	reg              *device.Registry
-	ha               *homeassistant.Client
-	broker           *broker.Client
-	brokerState      *brokerRuntimeState
-	store            *storage.Store
-	adapterInstallID storage.Digest
-	identity         storage.Digest
-	grants           *oauth.Service
-	public           *yandex.Server
-	log              *slog.Logger
-	status           atomic.Pointer[observation]
+	cfg                *config.Config
+	reg                *device.Registry
+	ha                 *homeassistant.Client
+	broker             *broker.Client
+	brokerState        *brokerRuntimeState
+	store              *storage.Store
+	adapterInstallID   storage.Digest
+	identity           storage.Digest
+	grants             *oauth.Service
+	public             *yandex.Server
+	log                *slog.Logger
+	status             atomic.Pointer[observation]
+	brokerReloadFailed atomic.Bool
 
 	actions sync.Map // actionKey -> completion channel
 	savedMu sync.Mutex

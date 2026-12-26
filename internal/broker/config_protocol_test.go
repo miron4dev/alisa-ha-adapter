@@ -226,6 +226,14 @@ func TestWireProtocolStrictDecoding(t *testing.T) {
 	if _, err := DecodeActionStart(rawAS); err != nil {
 		t.Fatalf("DecodeActionStart valid: %v", err)
 	}
+	for _, id := range []string{"bad id", "a\nb", strings.Repeat("x", 129)} {
+		invalid := as
+		invalid.DeviceID = id
+		raw, _ := jsonv2.Marshal(invalid)
+		if _, err := DecodeActionStart(raw); err == nil {
+			t.Error("accepted invalid device id")
+		}
+	}
 	badBudget := strings.Replace(string(rawAS), `"budget_ms":1500`, `"budget_ms":9999`, 1)
 	if _, err := DecodeActionStart([]byte(badBudget)); err == nil {
 		t.Fatalf("expected excessive budget_ms to be rejected")
@@ -326,8 +334,8 @@ func TestWireProtocolStrictDecoding(t *testing.T) {
 	for _, bad := range []string{
 		`{}`,
 		`{"type":"unknown"}`,
-		fmt.Sprintf(`{"type":"action_result","action_id":%q,"outcome":"bogus","installation_fp":%q}`, aid, strings.Repeat("a", 64)),
-		fmt.Sprintf(`{"type":"action_result","action_id":%q,"outcome":"done","err_kind":"bogus","installation_fp":%q}`, aid, strings.Repeat("a", 64)),
+		fmt.Sprintf(`{"type":"action_result","action_id":%q,"handed_off":false,"outcome":"bogus","installation_fp":%q}`, aid, strings.Repeat("a", 64)),
+		fmt.Sprintf(`{"type":"action_result","action_id":%q,"handed_off":true,"outcome":"done","err_kind":"bogus","installation_fp":%q}`, aid, strings.Repeat("a", 64)),
 		`{"type":"permit_request","action_id":"short","seq":1,"stage":"queued","ttl_ms":50}`,
 	} {
 		if _, err := DecodeServerActionFrame([]byte(bad)); err == nil {

@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,9 +65,10 @@ type Broker struct {
 	installationFP storage.Digest
 	mappingFPs     map[string]storage.Digest
 
-	confirmed      atomic.Pointer[map[string]storage.Digest]
-	serverCert     atomic.Pointer[tls.Certificate]
-	handedOffTotal atomic.Int64
+	confirmed                       atomic.Pointer[map[string]storage.Digest]
+	serverCert                      atomic.Pointer[tls.Certificate]
+	tlsReloadFailed, caReloadFailed atomic.Bool
+	approvalChanged                 chan struct{}
 
 	haUnitMu     sync.Mutex
 	haUnitGen    int64
@@ -152,6 +154,7 @@ func New(c *Config, reg *device.Registry, ha *homeassistant.Client, store *Store
 		installationFP:     installFP,
 		mappingFPs:         mappingFPs,
 		snapNotify:         make(chan struct{}, 1),
+		approvalChanged:    make(chan struct{}, 1),
 		actionSlots:        make(chan struct{}, maxBrokerActions),
 		checkSlots:         make(chan struct{}, maxBrokerChecks),
 		fatalCh:            make(chan struct{}),
@@ -222,6 +225,7 @@ func (b *Broker) isConfirmed(deviceID string) bool {
 func (b *Broker) tlsConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion:             tls.VersionTLS13,
+		NextProtos:             []string{"http/1.1"},
 		SessionTicketsDisabled: true,
 		ClientAuth:             tls.RequireAndVerifyClientCert,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -231,6 +235,7 @@ func (b *Broker) tlsConfig() *tls.Config {
 			snap := b.trust.Snapshot()
 			return &tls.Config{
 				MinVersion:             tls.VersionTLS13,
+				NextProtos:             []string{"http/1.1"},
 				SessionTicketsDisabled: true,
 				ClientAuth:             tls.RequireAndVerifyClientCert,
 				ClientCAs:              snap.Roots,
@@ -273,7 +278,10 @@ func (b *Broker) NewHTTPServer() *http.Server {
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
 
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
 	srv := &http.Server{
+		Protocols:         protocols,
 		Handler:           handler,
 		TLSConfig:         b.tlsConfig(),
 		ReadHeaderTimeout: headerReadLimit,
@@ -361,6 +369,8 @@ func (b *Broker) RunMonitor(parent context.Context) error {
 			cancel()
 			workers.Wait()
 			return errors.New("broker terminal failure")
+		case <-b.approvalChanged:
+			// Publish narrowed action limits even when HA sends no state event.
 		case u := <-updates:
 			snap = u.Snapshot
 			gen := snap.Generation()
@@ -444,12 +454,7 @@ func (b *Broker) RunMaintenance(ctx context.Context) {
 		case <-b.fatalCh:
 			return
 		case <-reloadTick.C:
-			if cert, err := b.cfg.TLS.LoadCertificate(); err == nil {
-				b.serverCert.Store(&cert)
-			}
-			if pool, digests, err := loadCABundle("client_ca_file", b.cfg.ClientCAFile, b.nowFn()); err == nil {
-				b.trust.ReloadClientCAs(pool, digests)
-			}
+			b.reloadTLS()
 		case <-pruneTick.C:
 			if err := b.trust.PruneExpired(ctx); err != nil && errors.Is(err, ErrStoreInvalid) {
 				b.triggerFatal("prune_store_failed")
@@ -459,14 +464,31 @@ func (b *Broker) RunMaintenance(ctx context.Context) {
 	}
 }
 
-func (b *Broker) persistApprovals(ctx context.Context) error {
-	next := make(map[string]thermostat.Approval)
-	for _, d := range b.reg.Devices() {
-		if a, ok := b.ha.ThermostatApproval(d.ID()); ok {
-			next[d.ID()] = a
-		}
+func (b *Broker) reloadTLS() {
+	cert, certErr := b.cfg.TLS.LoadCertificate()
+	if certErr == nil {
+		b.serverCert.Store(&cert)
 	}
+	pool, digests, caErr := loadCABundle("client_ca_file", b.cfg.ClientCAFile, b.nowFn())
+	if caErr == nil {
+		b.trust.ReloadClientCAs(pool, digests)
+	}
+	if failed := certErr != nil; b.tlsReloadFailed.Swap(failed) != failed {
+		b.audit.opLog.Warn("server_tls_reload", "failed", failed)
+	}
+	if failed := caErr != nil; b.caReloadFailed.Swap(failed) != failed {
+		b.audit.opLog.Warn("client_ca_reload", "failed", failed)
+	}
+}
+
+func (b *Broker) persistApprovals(ctx context.Context) error {
 	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
+		next := make(map[string]thermostat.Approval)
+		for _, d := range b.reg.Devices() {
+			if a, ok := b.ha.ThermostatApproval(d.ID()); ok {
+				next[d.ID()] = a
+			}
+		}
 		if maps.Equal(d.Approvals, next) {
 			return ErrUnchanged
 		}
@@ -846,13 +868,13 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if start.InstallationFP != b.installationFP {
-		b.audit.ActionEvent("rejected", actionID, start.DeviceID, peer.SPKI, false, OutcomeNotSent, "DEVICE_UNREACHABLE", ErrKindInstallationChanged)
+		b.audit.ActionEvent("rejected", actionID, "<unknown>", peer.SPKI, false, OutcomeNotSent, "DEVICE_UNREACHABLE", ErrKindInstallationChanged)
 		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: "DEVICE_UNREACHABLE", ErrKind: ErrKindInstallationChanged})
 		return
 	}
 	d, err := b.reg.Lookup(start.DeviceID)
 	if err != nil {
-		b.audit.ActionEvent("rejected", actionID, start.DeviceID, peer.SPKI, false, OutcomeNotSent, "DEVICE_NOT_FOUND", "")
+		b.audit.ActionEvent("rejected", actionID, "<unknown>", peer.SPKI, false, OutcomeNotSent, "DEVICE_NOT_FOUND", "")
 		writeResult(ActionResultFrame{Outcome: OutcomeNotSent, Code: "DEVICE_NOT_FOUND"})
 		return
 	}
@@ -940,13 +962,13 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 
 	permitTTL := time.Duration(b.cfg.Limits.PermitTTLMS) * time.Millisecond
 	var (
-		seq          uint32
-		stateMu      sync.Mutex
-		errKind      string
-		stageSentAt  = make(map[homeassistant.DispatchStage]time.Time)
-		stageTTL     = make(map[homeassistant.DispatchStage]time.Duration)
-		gReservation *DialReservation
-		writeWindow  []int64
+		seq             uint32
+		stateMu         sync.Mutex
+		errKind         string
+		stageSentAt     = make(map[homeassistant.DispatchStage]time.Time)
+		stageTTL        = make(map[homeassistant.DispatchStage]time.Duration)
+		gReservation    *DialReservation
+		reserved, spent int64
 	)
 	setErrKind := func(k string) {
 		stateMu.Lock()
@@ -1005,8 +1027,21 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 			resv := gReservation
 			stateMu.Unlock()
 			resv.Use()
-		case homeassistant.StageQueued, homeassistant.StageG0Write, homeassistant.StageNoOp,
-			homeassistant.StagePostWrite, homeassistant.StageGWrite:
+		case homeassistant.StagePostWrite:
+			stamp, err := b.reserveDailyWrite(stageCtx, start.DeviceID)
+			if err != nil {
+				if errors.Is(err, thermostat.ErrUnavailable) {
+					b.audit.Refusal(ReasonRateLimited)
+					setErrKind(ErrKindRateLimited)
+				} else if errors.Is(err, ErrStoreInvalid) {
+					setErrKind(ErrKindBrokerStorageInvalid)
+				}
+				return err
+			}
+			stateMu.Lock()
+			reserved = stamp
+			stateMu.Unlock()
+		case homeassistant.StageQueued, homeassistant.StageG0Write, homeassistant.StageNoOp, homeassistant.StageGWrite:
 		}
 
 		ttl := permitTTL
@@ -1075,6 +1110,8 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 		return check()
 	}
 
+	var handed atomic.Bool
+
 	hooks := homeassistant.ActionHooks{
 		PreWrite: func(stage homeassistant.DispatchStage) error {
 			if reason := b.trust.CheckPeerAuthorized(peer); reason != ReasonOK {
@@ -1096,7 +1133,7 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 			t0 := stageSentAt[stage]
 			ttl := stageTTL[stage]
 			stateMu.Unlock()
-			if !t0.IsZero() && b.nowFn().Sub(t0) > ttl {
+			if elapsed := b.nowFn().Sub(t0); t0.IsZero() || ttl <= 0 || elapsed < 0 || elapsed >= ttl {
 				setErrKind(ErrKindDenied)
 				return oauth.ErrDenied
 			}
@@ -1108,23 +1145,26 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 					return thermostat.ErrUnavailable
 				}
 				stateMu.Lock()
-				writeWindow = win
+				spent = win[len(win)-1]
 				stateMu.Unlock()
 			}
 			return nil
 		},
 		OnHandoff: func() {
-			b.handedOffTotal.Add(1)
+			handed.Store(true)
 		},
 	}
 
-	res := b.ha.ExecuteThermostatActionWithHooks(gwCtx, authorize, hooks, start.DeviceID, req)
+	res := func() homeassistant.ActionResult {
+		defer b.trust.trackAction(peer.SPKI, &handed)()
+		return b.ha.ExecuteThermostatActionWithHooks(gwCtx, authorize, hooks, start.DeviceID, req)
+	}()
 
 	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
 	stateMu.Lock()
-	winToSave := writeWindow
+	reservation, actual := reserved, spent
 	stateMu.Unlock()
-	storeErr := b.persistActionState(saveCtx, start.DeviceID, res.Approval, winToSave)
+	storeErr := b.persistActionState(saveCtx, start.DeviceID, reservation, actual)
 	stopSave()
 
 	kind := getErrKind()
@@ -1164,21 +1204,51 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (b *Broker) persistActionState(ctx context.Context, deviceID string, appr thermostat.Approval, window []int64) error {
+// reserveDailyWrite makes the debit restart-safe before asking for the
+// post_write permit. A crash leaves a conservative charge covering the
+// entire action budget. No disk I/O occurs under stream.dispatch.
+func (b *Broker) reserveDailyWrite(ctx context.Context, id string) (int64, error) {
+	var stamp int64
+	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
+		now := b.nowFn()
+		cutoff := now.Add(-24 * time.Hour).Unix()
+		window := slices.DeleteFunc(d.WriteWindows[id], func(ts int64) bool { return ts < cutoff })
+		if len(window) >= b.cfg.Limits.DailyWrites {
+			return thermostat.ErrUnavailable
+		}
+		if d.WriteWindows == nil {
+			d.WriteWindows = map[string][]int64{}
+		}
+		stamp = now.Add(MaxActionBudgetMS*time.Millisecond + time.Second).Unix()
+		d.WriteWindows[id] = append(window, stamp)
+		return nil
+	})
+	return stamp, err
+}
+
+func (b *Broker) persistActionState(ctx context.Context, deviceID string, reserved, spent int64) error {
+	narrowed := false
 	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
 		changed := false
-		if appr != (thermostat.Approval{}) {
+		// Another action or stream update may have narrowed limits after execLock.
+		if appr, ok := b.ha.ThermostatApproval(deviceID); ok && d.Approvals[deviceID] != appr {
 			if d.Approvals == nil {
 				d.Approvals = map[string]thermostat.Approval{}
 			}
-			if d.Approvals[deviceID] != appr {
-				d.Approvals[deviceID] = appr
-				changed = true
-			}
+			d.Approvals[deviceID] = appr
+			narrowed = true
+			changed = true
 		}
-		if len(window) > 0 {
-			if d.WriteWindows == nil {
-				d.WriteWindows = map[string][]int64{}
+		if reserved != 0 {
+			window := d.WriteWindows[deviceID]
+			i := slices.Index(window, reserved)
+			if i < 0 {
+				return ErrStoreInvalid
+			}
+			if spent == 0 {
+				window = slices.Delete(window, i, i+1)
+			} else {
+				window[i] = spent
 			}
 			d.WriteWindows[deviceID] = window
 			changed = true
@@ -1188,5 +1258,11 @@ func (b *Broker) persistActionState(ctx context.Context, deviceID string, appr t
 		}
 		return nil
 	})
+	if err == nil && narrowed {
+		select {
+		case b.approvalChanged <- struct{}{}:
+		default:
+		}
+	}
 	return err
 }

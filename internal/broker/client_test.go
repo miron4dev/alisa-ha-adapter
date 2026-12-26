@@ -126,7 +126,7 @@ func TestBrokerClientStreamCheckActionAndPermitIsolation(t *testing.T) {
 	res := client.ExecuteThermostatAction(ctx, id, func(_ context.Context, check func() error) error {
 		authCalls.Add(1)
 		return check()
-	}, "living-thermostat", mapFP, thermostat.Request{
+	}, "living-thermostat", env.broker.InstallationFP(), mapFP, thermostat.Request{
 		Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("21"),
 	})
 	if res.Outcome != homeassistant.OutcomeDone || !res.HandedOff || res.Target != "21" || authCalls.Load() < 3 {
@@ -137,7 +137,7 @@ func TestBrokerClientStreamCheckActionAndPermitIsolation(t *testing.T) {
 	env.clk.Advance(time.Minute)
 	resAdapterErr := client.ExecuteThermostatAction(ctx, id, func(_ context.Context, _ func() error) error {
 		return storage.ErrInvalid
-	}, "living-thermostat", mapFP, thermostat.Request{
+	}, "living-thermostat", env.broker.InstallationFP(), mapFP, thermostat.Request{
 		Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("22"),
 	})
 	if !errors.Is(resAdapterErr.Err, storage.ErrInvalid) || resAdapterErr.HandedOff {
@@ -155,10 +155,10 @@ func TestBrokerClientStreamCheckActionAndPermitIsolation(t *testing.T) {
 	env.store.syncFile = func(*os.File) error { return errors.New("broker disk fault") }
 	resBrokerErr := client.ExecuteThermostatAction(ctx, id, func(_ context.Context, check func() error) error {
 		return check()
-	}, "living-thermostat", mapFP, thermostat.Request{
+	}, "living-thermostat", env.broker.InstallationFP(), mapFP, thermostat.Request{
 		Capability: "devices.capabilities.range", Instance: "temperature", Value: json.RawMessage("22.5"),
 	})
-	if resBrokerErr.Outcome != homeassistant.OutcomeUncertain || !resBrokerErr.HandedOff || errors.Is(resBrokerErr.Err, storage.ErrInvalid) {
+	if resBrokerErr.Outcome != homeassistant.OutcomeUncertain || resBrokerErr.HandedOff || len(env.sim.Posts()) != 1 || errors.Is(resBrokerErr.Err, storage.ErrInvalid) {
 		t.Fatalf("broker_storage_invalid must NOT set storage.ErrInvalid on Adapter: %+v", resBrokerErr)
 	}
 }
@@ -171,6 +171,19 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 	// Synthetic hostile/buggy Broker WS server for /v1/actions:
 	// mode 0: sends permit_request with ttl_ms = 500 (> MaxPermitTTL=100) -> Client MUST reject!
 	// mode 1: sends post_write permit_request (with action_id), receives allow=true, then abruptly drops TCP!
+	instFP := storage.Digest(sha256.Sum256([]byte("inst")))
+	mapFP := storage.Digest(sha256.Sum256([]byte("map")))
+	const (
+		drop              = 1
+		duplicate         = 2
+		missingHandoff    = 3
+		wrongAction       = 4
+		acknowledged      = 5
+		nullHandoff       = 6
+		wrongPermit       = 7
+		wrongMapping      = 8
+		wrongInstallation = 9
+	)
 	var mode atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -182,7 +195,8 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 		if err != nil {
 			return
 		}
-		switch mode.Load() {
+		current := mode.Load()
+		switch current {
 		case 0:
 			raw, _ := jsonv2.Marshal(PermitRequest{
 				Type: "permit_request", ActionID: "0123456789abcdef0123456789abcdef",
@@ -191,15 +205,37 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 			_ = conn.Write(r.Context(), websocket.MessageText, raw)
 			// Expect client to send cancel or close without allow=true.
 			_, _, _ = conn.Read(r.Context())
-		case 1:
+		default:
 			raw, _ := jsonv2.Marshal(PermitRequest{
 				Type: "permit_request", ActionID: "fedcba9876543210fedcba9876543210",
 				Seq: 1, Stage: homeassistant.StagePostWrite, TTLMS: 100,
 			})
 			_ = conn.Write(r.Context(), websocket.MessageText, raw)
 			_, _, _ = conn.Read(r.Context())
-			// Abruptly close WITHOUT sending action_result!
-			_ = conn.CloseNow()
+			switch current {
+			case drop:
+				return
+			case duplicate: // Resend the original permit.
+			case wrongPermit:
+				raw, _ = jsonv2.Marshal(PermitRequest{Type: "permit_request", ActionID: "0123456789abcdef0123456789abcdef", Seq: 2, Stage: homeassistant.StageGDial, TTLMS: 100})
+			default:
+				result := map[string]any{"type": "action_result", "action_id": "fedcba9876543210fedcba9876543210", "outcome": OutcomeNotSent, "code": "DEVICE_UNREACHABLE", "installation_fp": instFP, "mapping_fp": mapFP, "handed_off": false}
+				switch current {
+				case missingHandoff:
+					delete(result, "handed_off")
+				case nullHandoff:
+					result["handed_off"] = nil
+				case wrongMapping:
+					result["mapping_fp"] = instFP
+				case wrongInstallation:
+					result["installation_fp"] = mapFP
+				case wrongAction:
+					result["action_id"] = "0123456789abcdef0123456789abcdef"
+				}
+				raw, _ = jsonv2.Marshal(result)
+			}
+			_ = conn.Write(r.Context(), websocket.MessageText, raw)
+			_, _, _ = conn.Read(r.Context())
 		}
 	}))
 	srv.TLS = &tls.Config{
@@ -220,11 +256,9 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	instFP := storage.Digest(sha256.Sum256([]byte("inst")))
-	mapFP := storage.Digest(sha256.Sum256([]byte("map")))
 	client.mu.Lock()
 	client.confirmed = true
-	client.latest = &SnapshotFrame{ProtocolVersion: 1, Type: "snapshot", InstallationFP: instFP, Ready: true}
+	client.latest = &SnapshotFrame{ProtocolVersion: 1, Type: "snapshot", InstallationFP: instFP, Ready: true, Devices: []SnapshotDevice{{ID: "t1", MappingFP: mapFP}}}
 	client.mu.Unlock()
 
 	gen := storage.Digest(sha256.Sum256([]byte("gen")))
@@ -237,16 +271,16 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 	r0 := client.ExecuteThermostatAction(context.Background(), id, func(_ context.Context, check func() error) error {
 		authCalled.Store(true)
 		return check()
-	}, "t1", mapFP, req)
+	}, "t1", instFP, mapFP, req)
 	if authCalled.Load() || r0.HandedOff || r0.Outcome != homeassistant.OutcomeNotSent {
 		t.Fatalf("ttl_ms > MaxPermitTTL must be rejected before authorize: called=%v res=%+v", authCalled.Load(), r0)
 	}
 
 	// Mode 1: Drop after post_write -> OutcomeUncertain + HandedOff=true + orphaned permit retained with early action_id!
-	mode.Store(1)
+	mode.Store(drop)
 	r1 := client.ExecuteThermostatAction(context.Background(), id, func(_ context.Context, check func() error) error {
 		return check()
-	}, "t1", mapFP, req)
+	}, "t1", instFP, mapFP, req)
 	if r1.Outcome != homeassistant.OutcomeUncertain || !r1.HandedOff {
 		t.Fatalf("dropped post_write must return OutcomeUncertain + HandedOff=true: %+v", r1)
 	}
@@ -278,6 +312,38 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 	clk.Advance(60 * time.Millisecond)
 	if rep5 := client.DrainActions(context.Background(), storage.Digest{}, storage.Digest{}); rep5.Uncertain != 0 || rep5.HandedOff != 0 {
 		t.Fatalf("expected orphan cleared after permitTTL post-budget Broker frame: %+v", rep5)
+	}
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{"explicit false", acknowledged},
+		{"missing handoff", missingHandoff},
+		{"null handoff", nullHandoff},
+		{"unrelated result", wrongAction},
+		{"duplicate sequence", duplicate},
+		{"changed permit id", wrongPermit},
+		{"wrong mapping", wrongMapping}, {"wrong installation", wrongInstallation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode.Store(tc.mode)
+			calls := 0
+			res := client.ExecuteThermostatAction(t.Context(), id, func(_ context.Context, check func() error) error { calls++; return check() }, "t1", instFP, mapFP, req)
+			report := client.DrainActions(t.Context(), gen, storage.Digest{})
+			if calls != 1 {
+				t.Errorf("authorized %d permits", calls)
+			}
+			if tc.mode == acknowledged {
+				if res.HandedOff || res.Outcome != homeassistant.OutcomeNotSent || report.Uncertain != 0 {
+					t.Errorf("explicit acknowledgement: %+v %+v", res, report)
+				}
+			} else if !res.HandedOff || res.Outcome != homeassistant.OutcomeUncertain || report.Uncertain != 1 || len(report.ActionIDs) != 1 || report.ActionIDs[0] != "fedcba9876543210fedcba9876543210" {
+				t.Errorf("lost outstanding permit: %+v %+v", res, report)
+			}
+			clk.Advance(2 * time.Second)
+			client.OnBrokerFrameForTest(clk.Now())
+			clk.Advance(time.Second)
+		})
 	}
 }
 
@@ -315,6 +381,9 @@ func TestBrokerClientEdgeCasesCancelDrainAndTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
+	if badCli.String() != "[redacted]" || badCli.GoString() != "[redacted]" || badCli.LogValue().String() != "[redacted]" {
+		t.Fatal("broker client must redact credentials")
+	}
 	if badCli.Origin() == "" {
 		t.Fatalf("expected non-empty Origin")
 	}
@@ -331,13 +400,17 @@ func TestBrokerClientEdgeCasesCancelDrainAndTLS(t *testing.T) {
 	if got, ok := badCli.ThermostatApproval("t1"); !ok || got != appr {
 		t.Fatalf("ThermostatApproval: got=%+v ok=%v", got, ok)
 	}
+	badCli.ReplaceApprovals(&SnapshotFrame{Devices: []SnapshotDevice{{ID: "t1", Thermostat: &ThermostatView{}}}})
+	if _, ok := badCli.ThermostatApproval("t1"); ok {
+		t.Fatal("retained missing approval")
+	}
 	badCli.ClearApprovals()
 	if _, ok := badCli.ThermostatApproval("t1"); ok {
 		t.Fatalf("expected ClearApprovals to empty approvals")
 	}
 
 	// Unconfirmed ExecuteThermostatAction returns OutcomeNotSent / DEVICE_UNREACHABLE immediately.
-	resUnconf := badCli.ExecuteThermostatAction(context.Background(), oauth.Identity{}, nil, "t1", storage.Digest{}, thermostat.Request{})
+	resUnconf := badCli.ExecuteThermostatAction(context.Background(), oauth.Identity{}, nil, "t1", storage.Digest{}, storage.Digest{}, thermostat.Request{})
 	if resUnconf.Outcome != homeassistant.OutcomeNotSent || resUnconf.Code != "DEVICE_UNREACHABLE" {
 		t.Fatalf("unconfirmed action: %+v", resUnconf)
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
+	"github.com/miron4dev/alisa-ha-adapter/internal/terminal"
 )
 
 var (
@@ -383,6 +384,10 @@ func runConfirmLimits(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 			return 1
 		}
 	} else {
+		if !terminal.Is(stdin) || !terminal.Is(stdout) {
+			_, _ = fmt.Fprintln(stderr, "confirm-limits requires a terminal on stdin and stdout or --expect-digest")
+			return 1
+		}
 		_, _ = fmt.Fprintln(stderr, "Type CONFIRM to unlock writes for the READY thermostats above:")
 		ans, err := bufio.NewReader(io.LimitReader(stdin, int64(len("CONFIRM\r\n")))).ReadString('\n')
 		if err != nil || strings.TrimSpace(ans) != "CONFIRM" {

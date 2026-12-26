@@ -10,6 +10,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -131,6 +132,15 @@ func NewClient(cfg config.Broker, opts ClientOptions) (*Client, error) {
 	return c, nil
 }
 
+// String redacts the client in diagnostics.
+func (*Client) String() string { return "[redacted]" }
+
+// GoString redacts the client in Go syntax.
+func (*Client) GoString() string { return "[redacted]" }
+
+// LogValue redacts the client in structured logs.
+func (*Client) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
 // Origin returns the normalized https:// origin of the configured Broker.
 func (c *Client) Origin() string { return c.origin }
 
@@ -140,7 +150,7 @@ func (c *Client) ReloadTLS() error {
 	var firstErr error
 	if c.cfg.ClientCertFile != "" && c.cfg.ClientKeyFile != "" {
 		if pair, err := c.cfg.LoadClientCertificate(); err == nil {
-			c.cert.Store(&pair)
+			firstErr = c.cfg.PublishClientCertificate(&c.cert, &pair)
 		} else {
 			firstErr = err
 		}
@@ -269,9 +279,11 @@ func (c *Client) ThermostatApproval(deviceID string) (thermostat.Approval, bool)
 	return a, ok && a != (thermostat.Approval{})
 }
 
-func (c *Client) updateApprovalsFromFrame(frame *SnapshotFrame) {
+// ReplaceApprovals installs one complete frame after installation reconciliation.
+func (c *Client) ReplaceApprovals(frame *SnapshotFrame) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.approvals = make(map[string]thermostat.Approval)
 	for _, d := range frame.Devices {
 		if d.Thermostat != nil && d.Thermostat.Approval != nil {
 			if appr, err := FromWireApproval(d.Thermostat.Approval); err == nil && appr != (thermostat.Approval{}) {
@@ -398,7 +410,7 @@ func (c *Client) runStreamOnce(ctx context.Context, onEvent func(StreamEvent), b
 		}
 		*backoff = 200 * time.Millisecond
 		c.tracker.OnBrokerFrame(c.nowFn())
-		c.updateApprovalsFromFrame(&frame)
+
 		cp := frame
 		c.mu.Lock()
 		c.connected = true
@@ -468,11 +480,14 @@ func (c *Client) ExecuteThermostatAction(
 	id oauth.Identity,
 	authorize homeassistant.Authorize,
 	deviceID string,
-	mappingFP storage.Digest,
+	installationFP, mappingFP storage.Digest,
 	req thermostat.Request,
 ) homeassistant.ActionResult {
-	snap, confirmed := c.LiveSnapshot()
-	if !confirmed || snap == nil || mappingFP == (storage.Digest{}) {
+	matches := func() bool {
+		snap, confirmed := c.LiveSnapshot()
+		return confirmed && snap.InstallationFP == installationFP && mappingFP != (storage.Digest{}) && slices.ContainsFunc(snap.Devices, func(d SnapshotDevice) bool { return d.ID == deviceID && d.MappingFP == mappingFP })
+	}
+	if !matches() {
 		return homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: "DEVICE_UNREACHABLE"}
 	}
 	budget := time.Duration(MaxActionBudgetMS) * time.Millisecond
@@ -502,7 +517,7 @@ func (c *Client) ExecuteThermostatAction(
 		ProtocolVersion: ProtocolVersion,
 		Type:            "action_start",
 		DeviceID:        deviceID,
-		InstallationFP:  snap.InstallationFP,
+		InstallationFP:  installationFP,
 		MappingFP:       mappingFP,
 		Capability:      req.Capability,
 		Instance:        req.Instance,
@@ -590,52 +605,44 @@ func (c *Client) ExecuteThermostatAction(
 		localDenied     bool
 	)
 
+	unresolved := func() homeassistant.ActionResult {
+		act.mu.Lock()
+		defer act.mu.Unlock()
+		res := homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: "DEVICE_UNREACHABLE"}
+		if act.hasHAPermit {
+			res.Outcome = homeassistant.OutcomeUncertain
+			res.HandedOff = act.postWriteGranted
+		}
+		if localStorageErr {
+			res.Err = storage.ErrInvalid
+		} else if localDenied && !act.hasHAPermit {
+			res.Err = oauth.ErrDenied
+		}
+		return res
+	}
 	for {
 		mtype, data, rerr := conn.Read(readCtx)
 		if rerr != nil || mtype != websocket.MessageText {
-			act.mu.Lock()
-			hasHA := act.hasHAPermit
-			postGranted := act.postWriteGranted
-			act.mu.Unlock()
-			res := homeassistant.ActionResult{
-				Outcome:   homeassistant.OutcomeNotSent,
-				HandedOff: false,
-				Code:      "DEVICE_UNREACHABLE",
-			}
-			if hasHA {
-				res.Outcome = homeassistant.OutcomeUncertain
-				res.HandedOff = postGranted
-			}
-			if localStorageErr {
-				res.Err = storage.ErrInvalid
-			} else if localDenied && !hasHA {
-				res.Err = oauth.ErrDenied
-			}
-			return res
+			return unresolved()
 		}
 		sf, perr := DecodeServerActionFrame(data)
 		if perr != nil {
 			sendCancel()
-			act.mu.Lock()
-			hasHA := act.hasHAPermit
-			postGranted := act.postWriteGranted
-			act.mu.Unlock()
-			if hasHA {
-				return homeassistant.ActionResult{Outcome: homeassistant.OutcomeUncertain, HandedOff: postGranted, Code: "DEVICE_UNREACHABLE"}
-			}
-			return homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: "DEVICE_UNREACHABLE"}
+			return unresolved()
 		}
 		if sf.Result != nil {
 			r := sf.Result
+			if !act.bindActionID(r.ActionID) || (lastSeq != 0 && (r.InstallationFP != installationFP || r.MappingFP != mappingFP)) {
+				sendCancel()
+				return unresolved()
+			}
 			resolved = true
 			c.tracker.resolve(act, r.ActionID, r.HandedOff, c.nowFn())
 			var appr thermostat.Approval
 			if r.Approval != nil {
 				if parsed, aerr := FromWireApproval(r.Approval); aerr == nil && parsed != (thermostat.Approval{}) {
+					// Only reconciled stream frames may change cached approvals.
 					appr = parsed
-					c.mu.Lock()
-					c.approvals[deviceID] = appr
-					c.mu.Unlock()
 				}
 			}
 			res := homeassistant.ActionResult{
@@ -661,25 +668,28 @@ func (c *Client) ExecuteThermostatAction(
 			return res
 		}
 
-		// Handle PermitRequest: validate seq & ttl_ms <= MaxPermitTTL.
+		// The decoder enforces the TTL ceiling. Pin the ID from the first permit.
 		p := sf.Permit
-		if p.Seq <= lastSeq || p.TTLMS == 0 || p.TTLMS > uint32(MaxPermitTTL/time.Millisecond) {
+		if p.Seq <= lastSeq || !act.bindActionID(p.ActionID) {
 			sendCancel()
-			return homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: "DEVICE_UNREACHABLE"}
+			return unresolved()
 		}
 		lastSeq = p.Seq
-		act.setActionID(p.ActionID)
 
+		permit := func() error {
+			if !matches() {
+				return thermostat.ErrUnavailable
+			}
+			if isHATouchingStage(p.Stage) {
+				c.tracker.recordPermit(act, p.ActionID, p.Stage == homeassistant.StagePostWrite, time.Duration(p.TTLMS)*time.Millisecond)
+			}
+			return nil
+		}
 		var authErr error
 		if authorize != nil {
-			authErr = authorize(ctx, func() error {
-				if isHATouchingStage(p.Stage) {
-					c.tracker.recordPermit(act, p.ActionID, p.Stage == homeassistant.StagePostWrite, time.Duration(p.TTLMS)*time.Millisecond)
-				}
-				return nil
-			})
-		} else if isHATouchingStage(p.Stage) {
-			c.tracker.recordPermit(act, p.ActionID, p.Stage == homeassistant.StagePostWrite, time.Duration(p.TTLMS)*time.Millisecond)
+			authErr = authorize(ctx, permit)
+		} else {
+			authErr = permit()
 		}
 
 		rep := PermitReply{Type: "permit_reply", Seq: p.Seq}
@@ -700,7 +710,7 @@ func (c *Client) ExecuteThermostatAction(
 		rawRep, merr := jsonv2.Marshal(rep)
 		if merr != nil {
 			sendCancel()
-			return homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: "DEVICE_UNREACHABLE"}
+			return unresolved()
 		}
 		wctx, wcancel := context.WithTimeout(readCtx, time.Duration(p.TTLMS)*time.Millisecond)
 		werr := writeText(wctx, rawRep)
@@ -728,12 +738,13 @@ type activeAction struct {
 	permitTTL        time.Duration
 }
 
-func (a *activeAction) setActionID(id string) {
+func (a *activeAction) bindActionID(id string) bool {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.actionID == "" {
 		a.actionID = id
 	}
-	a.mu.Unlock()
+	return a.actionID == id
 }
 
 func (a *activeAction) finish() {

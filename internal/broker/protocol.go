@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -313,7 +314,7 @@ func DecodeActionStart(data []byte) (ActionStart, error) {
 		return ActionStart{}, ErrProtocol
 	}
 	if a.ProtocolVersion != ProtocolVersion || a.Type != "action_start" ||
-		strings.TrimSpace(a.DeviceID) == "" ||
+		len(a.DeviceID) > config.MaxBrokerDeviceID || !identRe.MatchString(a.DeviceID) ||
 		a.InstallationFP == (storage.Digest{}) || a.MappingFP == (storage.Digest{}) ||
 		a.BudgetMS < 1 || a.BudgetMS > MaxActionBudgetMS ||
 		strings.TrimSpace(a.Value.String()) == "" {
@@ -378,9 +379,10 @@ func DecodeServerActionFrame(data []byte) (ServerActionFrame, error) {
 		return ServerActionFrame{}, ErrProtocol
 	}
 	var head struct {
-		Type string `json:"type"`
+		Type      string `json:"type"`
+		HandedOff *bool  `json:"handed_off"`
 	}
-	if err := json.Unmarshal(data, &head); err != nil {
+	if err := jsonv2.Unmarshal(data, &head); err != nil {
 		return ServerActionFrame{}, ErrProtocol
 	}
 	switch head.Type {
@@ -394,6 +396,10 @@ func DecodeServerActionFrame(data []byte) (ServerActionFrame, error) {
 		}
 		return ServerActionFrame{Permit: &p}, nil
 	case "action_result":
+		// A missing or null field cannot acknowledge a permit as explicitly unused.
+		if head.HandedOff == nil {
+			return ServerActionFrame{}, ErrProtocol
+		}
 		var r ActionResultFrame
 		if err := jsonv2.Unmarshal(data, &r, jsonv2.RejectUnknownMembers(true)); err != nil {
 			return ServerActionFrame{}, ErrProtocol

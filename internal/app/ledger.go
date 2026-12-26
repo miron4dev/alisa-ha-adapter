@@ -29,13 +29,18 @@ func deviceKey(id string) string {
 }
 
 func (a *adapter) actionMapping(results map[string]storage.Outcome) storage.Digest {
+	_, bindings := a.actionBindings()
+	return a.actionMappingWith(results, bindings)
+}
+
+func (a *adapter) actionMappingWith(results map[string]storage.Outcome, bindings map[string]storage.Digest) storage.Digest {
 	fingerprints := make(map[string]string, len(results))
 	for _, d := range a.reg.Devices() {
 		key := deviceKey(d.ID())
 		if _, ok := results[key]; ok {
 			fp := d.Fingerprint()
 			if a.broker != nil {
-				if bfp, ok := a.brokerMappingFP(d.ID()); ok {
+				if bfp, ok := bindings[d.ID()]; ok {
 					fp += ":" + hex.EncodeToString(bfp[:])
 				}
 			}
@@ -101,6 +106,9 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 		if !id.AllowsUser(d.Grant, now.Unix()) {
 			return oauth.ErrDenied
 		}
+		if a.broker != nil && !a.actionMappingCurrent(*req) {
+			return errConflict
+		}
 		d.Requests = slices.DeleteFunc(d.Requests, func(r storage.Request) bool {
 			if !expired(r, now) {
 				return false
@@ -132,12 +140,20 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 	})
 }
 
+func (a *adapter) actionMappingCurrent(req storage.Request) bool {
+	_, bindings := a.actionBindings()
+	return bindings != nil && req.Mapping == a.actionMappingWith(req.Results, bindings)
+}
+
 func (a *adapter) finishAction(ctx context.Context, id oauth.Identity, req storage.Request) error {
 	return a.store.Update(ctx, func(d *storage.Data) error {
 		if !id.AllowsUser(d.Grant, time.Now().Unix()) {
 			return oauth.ErrDenied
 		}
 		for i, r := range d.Requests {
+			if r.ID == req.ID && r.Discarded {
+				return errConflict
+			}
 			if r.ID == req.ID && r.Pending && r.Expires == req.Expires && r.ExpiresNanos == req.ExpiresNanos && r.Mapping == req.Mapping && r.Payload == req.Payload {
 				req.Pending = false
 				d.Requests[i] = req

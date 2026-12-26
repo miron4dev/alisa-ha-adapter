@@ -61,6 +61,10 @@ func (a *adapter) writeAuthorizedJSON(ctx context.Context, w http.ResponseWriter
 		writeAuthError(ctx, w, err)
 		return
 	}
+	writeJSONBody(w, body)
+}
+
+func writeJSONBody(w http.ResponseWriter, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(body) //nolint:gosec // JSON-encoded API response with Content-Type: application/json and X-Content-Type-Options: nosniff.
 }

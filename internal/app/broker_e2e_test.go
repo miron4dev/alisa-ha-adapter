@@ -8,17 +8,20 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,7 +34,9 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
+	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
+	"github.com/miron4dev/alisa-ha-adapter/internal/yandex"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
 )
 
@@ -53,6 +58,7 @@ func (c *atomicClock) Advance(d time.Duration) {
 }
 
 type brokerStack struct {
+	adp              *adapter
 	sim              *simulator.Controlled
 	live             *simulator.LiveSession
 	clk              *atomicClock
@@ -407,6 +413,7 @@ devices:
 	pubPool.AddCert(pubCA)
 
 	return &brokerStack{
+		adp:              adp,
 		sim:              sim,
 		live:             live,
 		clk:              clk,
@@ -764,6 +771,15 @@ func TestBrokerModeB28InstallationChangeAndB29MappingChange(t *testing.T) {
 		st2.Close()
 	})
 
+	deadline = time.Now().Add(time.Second * 3)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for !brk2.Health().Ready && time.Now().Before(deadline) {
+		<-tick.C
+	}
+	if !brk2.Health().Ready {
+		t.Fatal("not ready")
+	}
 	s.clk.Advance(2 * time.Minute)
 	s.waitAdapterReady(t)
 
@@ -776,6 +792,20 @@ func TestBrokerModeB28InstallationChangeAndB29MappingChange(t *testing.T) {
 		t.Fatalf("old bearer must return 401 after B28 A->B->A installation change: resp=%v err=%v", oldResp, err)
 	}
 	_ = oldResp.Body.Close()
+	fresh, _ := s.link(t)
+	newReq, _ := http.NewRequest(http.MethodGet, "https://"+s.adapterPubAddr+"/v1.0/user/devices", http.NoBody)
+	newReq.Header.Set("Authorization", "Bearer "+fresh)
+	newReq.Header.Set("X-Request-Id", "req-new-b28")
+	resp, err := hc.Do(newReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("discovery after relink: %d", resp.StatusCode)
+	}
+
 }
 
 func TestBrokerModeB29MappingChangePreservesLinkAndDiscardsCache(t *testing.T) {
@@ -802,6 +832,27 @@ func TestBrokerModeB29MappingChangePreservesLinkAndDiscardsCache(t *testing.T) {
 		t.Fatalf("initial action: resp=%v err=%v", resp1, err)
 	}
 	_ = resp1.Body.Close()
+
+	// Keep a second request pending across reconciliation, using the real bearer middleware.
+	_, commands, pending := s.adp.prepareActions("pending-b29", yandex.DecodeActions([]byte(actPayload)))
+	pending.Payload = sha256.Sum256([]byte(actPayload))
+	withBearer := func(work func(context.Context, oauth.Identity)) {
+		req := httptest.NewRequest(http.MethodPost, "/v1.0/user/devices/action", http.NoBody)
+		req.Header.Set("Authorization", "Bearer "+access)
+		called := false
+		s.adp.grants.User(func(_ http.ResponseWriter, r *http.Request, id oauth.Identity) {
+			called = true
+			work(r.Context(), id)
+		})(httptest.NewRecorder(), req)
+		if !called {
+			t.Fatal("bearer rejected")
+		}
+	}
+	withBearer(func(ctx context.Context, id oauth.Identity) {
+		if err := s.adp.reserveAction(ctx, id, &pending); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	// Stop Broker, perform offline M1 -> M2 -> M1 mapping change on Broker (same HA installation_id!),
 	// so mapping_generation increments 1 -> 2 -> 3 while installation_fp stays UNCHANGED!
@@ -879,6 +930,19 @@ func TestBrokerModeB29MappingChangePreservesLinkAndDiscardsCache(t *testing.T) {
 	s.clk.Advance(2 * time.Minute)
 	s.waitAdapterReady(t)
 
+	view, _ := brk2.ConfirmLimitsSnapshot()
+	if _, err := brk2.ConfirmLimits(t.Context(), broker.ConfirmLimitsRequest{LimitsDigest: view.LimitsDigest}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(s.sim.Posts())
+	withBearer(func(ctx context.Context, id oauth.Identity) {
+		if err := s.adp.executeReserved(ctx, ctx, id, commands, &pending); !errors.Is(err, errConflict) {
+			t.Fatalf("discarded action: %v", err)
+		}
+	})
+	if len(s.sim.Posts()) != before {
+		t.Fatal("old action dispatched to replacement")
+	}
 	// B29: Link MUST survive (query with existing bearer returns 200!),
 	// AND replaying req-b29-map-1 MUST return 400 (Discarded marker retained — never replays stale DONE!).
 	qReq, _ := http.NewRequest(http.MethodPost, "https://"+s.adapterPubAddr+"/v1.0/user/devices/query", strings.NewReader(`{"devices":[{"id":"living-climate"}]}`))

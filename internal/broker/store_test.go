@@ -164,9 +164,22 @@ func TestStoreLifecycleReconcileAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile alt: %v", err)
 	}
+	_, err = st.Update(ctx, false, func(d *StoreData) error {
+		d.ConfirmedThermostats = map[string]storage.Digest{"living-thermostat": mapFP2}
+		d.Approvals = map[string]thermostat.Approval{"living-thermostat": {
+			Limits: device.Limits{Min: "16", Max: "24", Step: "0.5"}, Range: device.Range{Min: "17", Max: "21", Precision: "0.5"},
+		}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	snapM2, err := st.ReconcileConfig(ctx, cfg, regAlt, now)
 	if err != nil {
 		t.Fatalf("ReconcileConfig M2: %v", err)
+	}
+	if len(snapM2.Data.ConfirmedThermostats) != 0 || snapM2.Data.Approvals["living-thermostat"].Range.Max != "21" {
+		t.Fatal("replacement must require confirmation and retain narrowed household limits")
 	}
 	snapM1Again, err := st.ReconcileConfig(ctx, cfg, reg, now)
 	if err != nil {
@@ -375,5 +388,19 @@ func TestAuditLoggerNonBlockingAndTierIsolation(t *testing.T) {
 	}
 	if a.DroppedLogEntries() != a.DroppedAuditEntries() {
 		t.Fatalf("expected total dropped (%d) == audit dropped (%d)", a.DroppedLogEntries(), a.DroppedAuditEntries())
+	}
+}
+
+func TestColdBucketDefersRefillAfterClockRollback(t *testing.T) {
+	clk := newFakeClock(time.Now().Truncate(time.Second))
+	b := newColdBucket(1, 1, clk.Now)
+	b.SeedLastWrite(clk.Now().Add(time.Minute).Unix())
+	clk.Advance(time.Minute)
+	if b.Peek() {
+		t.Fatal("write allowed before the persisted interval")
+	}
+	clk.Advance(time.Minute)
+	if !b.Allow() {
+		t.Fatal("refill did not resume")
 	}
 }

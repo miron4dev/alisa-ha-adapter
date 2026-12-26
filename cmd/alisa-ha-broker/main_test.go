@@ -327,7 +327,7 @@ func TestCLIOnlineControlCommandsAgainstRunningBroker(t *testing.T) {
 		t.Fatalf("online extend-rotation key1: code=%d err=%q", code, errBuf.String())
 	}
 
-	// confirm-limits: cancel first, then wrong digest, then interactive CONFIRM!
+	// confirm-limits: cancel first, then wrong digest, then a noninteractive CONFIRM.
 	out.Reset()
 	errBuf.Reset()
 	if code := runWithInput([]string{"confirm-limits"}, strings.NewReader("NOPE\n"), &out, &errBuf); code != 1 {
@@ -343,7 +343,7 @@ func TestCLIOnlineControlCommandsAgainstRunningBroker(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := runWithInput([]string{"confirm-limits"}, strings.NewReader("CONFIRM\n"), &out, &errBuf); code != 0 {
+	if code := runWithInput([]string{"confirm-limits"}, strings.NewReader("CONFIRM\n"), &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "--expect-digest") {
 		t.Fatalf("confirm-limits CONFIRM: code=%d err=%q", code, errBuf.String())
 	}
 
@@ -379,6 +379,27 @@ func TestCLIErrorPaths(t *testing.T) {
 	f := newCLIFixture(t)
 	var out, errBuf bytes.Buffer
 
+	for _, args := range [][]string{
+		{"admit-client", "--spki", f.spki1, "--rotate-ttl"},
+		{"admit-client", "--spki", f.spki1, "--config"},
+		{"extend-rotation", "--spki"},
+		{"extend-rotation", "--spki", f.spki1, "--ttl"},
+		{"revoke-client", "--config"},
+	} {
+		if code := runWithInput(args, strings.NewReader(""), &out, &errBuf); code != 2 {
+			t.Fatalf("missing argument %v: got %d", args, code)
+		}
+	}
+	for _, args := range [][]string{
+		{"admit-client", "--spki", f.spki1, "--config", f.cfgPath},
+		{"revoke-client", "--config", f.cfgPath},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runWithInput(args, strings.NewReader(""), &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "recover") {
+			t.Fatalf("missing store %v: code %d, err=%q", args, code, errBuf.String())
+		}
+	}
 	// Missing config file fails with exit 1 across check/init/recover/serve/offline admit/offline revoke.
 	missing := filepath.Join(t.TempDir(), "missing.yaml")
 	for _, args := range [][]string{
