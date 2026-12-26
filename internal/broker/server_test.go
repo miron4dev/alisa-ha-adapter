@@ -461,6 +461,39 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 		t.Fatalf("expected successful write+confirming-G: res=%+v posts=%d stages=%v", resOK, len(env.sim.Posts()), seenStages)
 	}
 
+	// Only the confirmed POST reached handoff. Verify its identity and order
+	// after shutdown drains both queues.
+	defer func() {
+		env.stop()
+		logs := env.auditLog.String()
+		if strings.Count(logs, `"event":"handed_off"`) != 1 {
+			t.Fatal("expected exactly one POST handoff event")
+		}
+		var events []string
+		for line := range strings.SplitSeq(logs, "\n") {
+			var entry struct {
+				ActionID string `json:"action_id"`
+				Event    string `json:"event"`
+				SPKI     string `json:"spki"`
+			}
+			if line == "" {
+				continue
+			}
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.ActionID == resOK.ActionID {
+				if entry.SPKI != env.files.clientLeaf.spkiHex[:12] {
+					t.Error("wrong client prefix")
+				}
+				events = append(events, entry.Event)
+			}
+		}
+		if !slices.Equal(events, []string{"action_start", "handed_off", "action_result"}) {
+			t.Errorf("wrong lifecycle: %v", events)
+		}
+	}()
+
 	// 4. Cancel frame at post_write cancels gwCtx while connCtx delivers action_result{handed_off: false}!
 	env.clk.Advance(time.Minute)
 	resCancel := runAction("22", func(p PermitRequest) (bool, string, bool, func()) {
@@ -1296,6 +1329,9 @@ func TestBrokerLateActionSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.stop()
+	if logs := env.auditLog.String(); strings.Count(logs, `"event":"approval_narrowed"`) != 1 || !strings.Contains(logs, `"device":"living-thermostat"`) || strings.Contains(logs, "climate.living_thermostat") {
+		t.Error("expected one sanitized narrowing record after durable commit")
+	}
 	env.store.Close()
 	for range 2 {
 		st, err := OpenStore(env.cfg)

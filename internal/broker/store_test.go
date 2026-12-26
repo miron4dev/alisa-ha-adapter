@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -354,6 +355,27 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 	w.writes++
 	w.mu.Unlock()
 	return len(p), nil
+}
+
+type shortAuditWriter struct{}
+
+func (shortAuditWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestAuditSinkFailures(t *testing.T) {
+	reader, writer := io.Pipe()
+	_ = reader.Close()
+	defer writer.Close()
+	a := NewAuditLogger(writer, shortAuditWriter{}, time.Hour)
+	a.Operator("revoke_client", "all", 1, 1, 0, true)
+	a.StreamEvent("open", storage.Digest{})
+	a.Refusal(ReasonTLSError)
+	a.Close(t.Context())
+	if a.opQueue.writeFailures.Load() != 1 || a.auditQueue.writeFailures.Load() != 2 {
+		t.Error("sink failures must be counted separately from queue drops")
+	}
+	if a.DroppedLogEntries() != 3 || a.DroppedAuditEntries() != 2 {
+		t.Fatalf("closed operator sink + two short audit writes: total=%d audit=%d", a.DroppedLogEntries(), a.DroppedAuditEntries())
+	}
 }
 
 func TestAuditLoggerNonBlockingAndTierIsolation(t *testing.T) {

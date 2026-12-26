@@ -82,6 +82,7 @@ const (
 	ReasonExpired        AuthorizeReason = "expired"
 	ReasonCAUntrusted    AuthorizeReason = "ca_untrusted"
 	ReasonTLSError       AuthorizeReason = "tls_error"
+	ReasonInvalidFrame   AuthorizeReason = "invalid_frame"
 	ReasonConnLimit      AuthorizeReason = "conn_limit"
 	ReasonStreamConflict AuthorizeReason = "stream_conflict"
 	ReasonRateLimited    AuthorizeReason = "rate_limited"
@@ -726,7 +727,8 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 
 type trackedRawConn struct {
 	net.Conn
-	release func()
+	release        func()
+	refusalCounted atomic.Bool
 }
 
 func (c *trackedRawConn) Close() error {

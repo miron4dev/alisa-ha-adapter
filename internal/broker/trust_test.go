@@ -454,7 +454,7 @@ func TestMTLSHardeningReencodedSigEKUSANVersionAndNoSessionTickets(t *testing.T)
 	if err != nil {
 		t.Fatalf("newTestHAClient: %v", err)
 	}
-	b, err := New(cfg, reg, ha, st, snap, Options{Now: clk.Now, OperatorLog: io.Discard, AuditLog: io.Discard})
+	b, err := New(cfg, reg, ha, st, snap, Options{Now: clk.Now, OperatorLog: io.Discard, AuditLog: io.Discard, AuditFlushInterval: time.Hour})
 	if err != nil {
 		t.Fatalf("New Broker: %v", err)
 	}
@@ -469,6 +469,19 @@ func TestMTLSHardeningReencodedSigEKUSANVersionAndNoSessionTickets(t *testing.T)
 	}
 	mtlsLn := b.WrapListener(ln)
 	srv := b.NewHTTPServer()
+	closed := make(chan struct{}, 3)
+	observe := srv.ConnState
+	srv.ConnState = func(c net.Conn, state http.ConnState) {
+		if observe != nil {
+			observe(c, state)
+		}
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
 	go func() { _ = srv.Serve(mtlsLn) }()
 	defer func() { _ = srv.Close() }()
 
@@ -513,6 +526,21 @@ func TestMTLSHardeningReencodedSigEKUSANVersionAndNoSessionTickets(t *testing.T)
 	// 3. TLS 1.2 MUST be rejected.
 	if status, err := doCheck(f.clientLeaf.tlsCert, tls.VersionTLS12); err == nil {
 		t.Fatalf("TLS 1.2 unexpectedly succeeded with status %d", status)
+	}
+
+	// Wait for accounting on all three connections, including the successful control.
+	for range 3 {
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("connection not closed")
+		}
+	}
+	b.audit.bucketMu.Lock()
+	counts := maps.Clone(b.audit.buckets)
+	b.audit.bucketMu.Unlock()
+	if !maps.Equal(counts, map[AuthorizeReason]uint64{ReasonSPKINotAdmit: 1, ReasonTLSError: 1}) {
+		t.Errorf("each failed handshake should be counted once: %v", counts)
 	}
 
 	// 4. Same SAN, different (unadmitted) SPKI MUST be rejected (Round 1 Finding #2).

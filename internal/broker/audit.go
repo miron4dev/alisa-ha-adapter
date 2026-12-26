@@ -21,10 +21,11 @@ const (
 )
 
 type nonBlockingWriter struct {
-	mu      sync.RWMutex
-	closed  bool
-	ch      chan []byte
-	dropped atomic.Uint64
+	mu            sync.RWMutex
+	closed        bool
+	ch            chan []byte
+	dropped       atomic.Uint64
+	writeFailures atomic.Uint64
 }
 
 func newNonBlockingWriter(size int) *nonBlockingWriter {
@@ -46,6 +47,15 @@ func (w *nonBlockingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// deliver runs only in the sink goroutine. Never retry a partial JSON line
+// or report a writer error through the same sink.
+func (w *nonBlockingWriter) deliver(out io.Writer, msg []byte) {
+	if n, err := out.Write(msg); err != nil || n != len(msg) {
+		w.writeFailures.Add(1)
+		w.dropped.Add(1)
+	}
+}
+
 func (w *nonBlockingWriter) run(stop <-chan struct{}, out io.Writer, done chan<- struct{}) {
 	defer close(done)
 	for {
@@ -54,14 +64,14 @@ func (w *nonBlockingWriter) run(stop <-chan struct{}, out io.Writer, done chan<-
 			if !ok {
 				return
 			}
-			_, _ = out.Write(msg)
+			w.deliver(out, msg)
 		case <-stop:
 			w.mu.Lock()
 			w.closed = true
 			close(w.ch)
 			w.mu.Unlock()
 			for msg := range w.ch {
-				_, _ = out.Write(msg)
+				w.deliver(out, msg)
 			}
 			return
 		}
@@ -118,7 +128,8 @@ func NewAuditLogger(opOut, auditOut io.Writer, flushInterval time.Duration) *Aud
 	a.opLog = slog.New(slog.NewJSONHandler(a.opQueue, nil))
 	a.auditLog = slog.New(slog.NewJSONHandler(a.auditQueue, nil))
 	go a.opQueue.run(stopCh, opOut, a.opDone)
-	go a.auditQueue.run(stopCh, auditOut, a.auDone)
+	// Drain the audit queue only after the final refusal summaries are queued.
+	go a.auditQueue.run(a.agDone, auditOut, a.auDone)
 	go a.aggregateLoop(stopCh)
 	return a
 }

@@ -231,8 +231,9 @@ func (b *Broker) tlsConfig() *tls.Config {
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return b.serverCert.Load(), nil
 		},
-		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			snap := b.trust.Snapshot()
+			raw, _ := hello.Conn.(*trackedRawConn)
 			return &tls.Config{
 				MinVersion:             tls.VersionTLS13,
 				NextProtos:             []string{"http/1.1"},
@@ -242,7 +243,13 @@ func (b *Broker) tlsConfig() *tls.Config {
 				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 					return b.serverCert.Load(), nil
 				},
-				VerifyConnection: b.trust.VerifyConnection,
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					err := b.trust.VerifyConnection(cs)
+					if err != nil && raw != nil {
+						raw.refusalCounted.Store(true)
+					}
+					return err
+				},
 			}, nil
 		},
 		VerifyConnection: b.trust.VerifyConnection,
@@ -287,6 +294,17 @@ func (b *Broker) NewHTTPServer() *http.Server {
 		ReadHeaderTimeout: headerReadLimit,
 		MaxHeaderBytes:    8 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0),
+		// Go can reject a handshake before VerifyConnection runs. Count
+		// only unclassified failures and never copy transport diagnostics.
+		ConnState: func(c net.Conn, state http.ConnState) {
+			tc, ok := c.(*tls.Conn)
+			if state != http.StateClosed || !ok || tc.ConnectionState().HandshakeComplete {
+				return
+			}
+			if raw, ok := tc.NetConn().(*trackedRawConn); !ok || !raw.refusalCounted.Load() {
+				b.audit.Refusal(ReasonTLSError)
+			}
+		},
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			raw := c
 			if tc, ok := c.(*tls.Conn); ok {
@@ -481,8 +499,28 @@ func (b *Broker) reloadTLS() {
 	}
 }
 
+// Compare the previous approvals under the store writer lock with the
+// committed snapshot. Stream, action and operator updates may race. Only
+// the transaction that actually persists a narrower range emits the event.
+func (b *Broker) updateApprovals(ctx context.Context, change func(*StoreData) error) error {
+	var previous map[string]thermostat.Approval
+	snap, err := b.store.Update(ctx, false, func(d *StoreData) error {
+		previous = maps.Clone(d.Approvals)
+		return change(d)
+	})
+	if err != nil {
+		return err
+	}
+	for id, next := range snap.Data.Approvals {
+		if old, ok := previous[id]; ok && old.Range != next.Range {
+			b.audit.auditLog.Info("thermostat_limits", "event", "approval_narrowed", "device", id, "revision", snap.Revision)
+		}
+	}
+	return nil
+}
+
 func (b *Broker) persistApprovals(ctx context.Context) error {
-	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
+	return b.updateApprovals(ctx, func(d *StoreData) error {
 		next := make(map[string]thermostat.Approval)
 		for _, d := range b.reg.Devices() {
 			if a, ok := b.ha.ThermostatApproval(d.ID()); ok {
@@ -495,7 +533,6 @@ func (b *Broker) persistApprovals(ctx context.Context) error {
 		d.Approvals = next
 		return nil
 	})
-	return err
 }
 
 func (b *Broker) publishSnapshot(snap homeassistant.Snapshot, unit, fault string) {
@@ -846,7 +883,7 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	start, err := DecodeActionStart(rawStart)
 	if err != nil {
-		b.audit.Refusal(ReasonTLSError)
+		b.audit.Refusal(ReasonInvalidFrame)
 		return
 	}
 	actionID := randomActionID()
@@ -942,6 +979,7 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 			}
 			frame, perr := DecodeClientActionFrame(data)
 			if perr != nil {
+				b.audit.Refusal(ReasonInvalidFrame)
 				cancelGW()
 				cancelConn()
 				return
@@ -1152,6 +1190,8 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 		},
 		OnHandoff: func() {
 			handed.Store(true)
+			// ActionEvent only enqueues in memory under the dispatch lock.
+			b.audit.ActionEvent("handed_off", actionID, start.DeviceID, peer.SPKI, true, "", "", "")
 		},
 	}
 
@@ -1228,7 +1268,7 @@ func (b *Broker) reserveDailyWrite(ctx context.Context, id string) (int64, error
 
 func (b *Broker) persistActionState(ctx context.Context, deviceID string, reserved, spent int64) error {
 	narrowed := false
-	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
+	err := b.updateApprovals(ctx, func(d *StoreData) error {
 		changed := false
 		// Another action or stream update may have narrowed limits after execLock.
 		if appr, ok := b.ha.ThermostatApproval(deviceID); ok && d.Approvals[deviceID] != appr {

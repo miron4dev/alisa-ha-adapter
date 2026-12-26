@@ -186,20 +186,22 @@ func (l *anchoredUnixListener) Close() error {
 
 // HealthReport is returned by Broker's private Unix GET /healthz.
 type HealthReport struct {
-	Live                 bool           `json:"live"`
-	Ready                bool           `json:"ready"`
-	TLSReloadFailed      bool           `json:"tls_reload_failed,omitempty"`
-	ClientCAReloadFailed bool           `json:"client_ca_reload_failed,omitempty"`
-	HAConnected          bool           `json:"ha_connected"`
-	HACredential         string         `json:"ha_credential"`
-	SnapshotReady        bool           `json:"snapshot_ready"`
-	Fault                string         `json:"fault,omitempty"`
-	InstallationFP       storage.Digest `json:"installation_fp"`
-	AdmittedClients      int            `json:"admitted_clients"`
-	ConfirmedThermostats int            `json:"confirmed_thermostats"`
-	DroppedAuditEntries  uint64         `json:"dropped_audit_entries"`
-	DroppedLogEntries    uint64         `json:"dropped_log_entries"`
-	Sources              []SourceStatus `json:"sources,omitempty"`
+	Live                  bool           `json:"live"`
+	Ready                 bool           `json:"ready"`
+	TLSReloadFailed       bool           `json:"tls_reload_failed,omitempty"`
+	ClientCAReloadFailed  bool           `json:"client_ca_reload_failed,omitempty"`
+	HAConnected           bool           `json:"ha_connected"`
+	HACredential          string         `json:"ha_credential"`
+	SnapshotReady         bool           `json:"snapshot_ready"`
+	Fault                 string         `json:"fault,omitempty"`
+	InstallationFP        storage.Digest `json:"installation_fp"`
+	AdmittedClients       int            `json:"admitted_clients"`
+	ConfirmedThermostats  int            `json:"confirmed_thermostats"`
+	DroppedAuditEntries   uint64         `json:"dropped_audit_entries"`
+	DroppedLogEntries     uint64         `json:"dropped_log_entries"`
+	OperatorWriteFailures uint64         `json:"operator_write_failures"`
+	AuditWriteFailures    uint64         `json:"audit_write_failures"`
+	Sources               []SourceStatus `json:"sources,omitempty"`
 }
 
 // SourceStatus reports per-source HA diagnostics strictly on Broker /healthz (never on /v1/stream).
@@ -282,15 +284,17 @@ func (b *Broker) Health() HealthReport {
 		Ready:           ready,
 		HAConnected:     conn,
 		TLSReloadFailed: b.tlsReloadFailed.Load(), ClientCAReloadFailed: b.caReloadFailed.Load(),
-		HACredential:         cred,
-		SnapshotReady:        snap != nil && snap.Generation != 0,
-		Fault:                fault,
-		InstallationFP:       b.installationFP,
-		AdmittedClients:      len(tsnap.Allowed),
-		ConfirmedThermostats: confCount,
-		DroppedAuditEntries:  b.audit.DroppedAuditEntries(),
-		DroppedLogEntries:    b.audit.DroppedLogEntries(),
-		Sources:              sources,
+		HACredential:          cred,
+		SnapshotReady:         snap != nil && snap.Generation != 0,
+		Fault:                 fault,
+		InstallationFP:        b.installationFP,
+		AdmittedClients:       len(tsnap.Allowed),
+		ConfirmedThermostats:  confCount,
+		DroppedAuditEntries:   b.audit.DroppedAuditEntries(),
+		DroppedLogEntries:     b.audit.DroppedLogEntries(),
+		OperatorWriteFailures: b.audit.opQueue.writeFailures.Load(),
+		AuditWriteFailures:    b.audit.auditQueue.writeFailures.Load(),
+		Sources:               sources,
 	}
 }
 
@@ -451,7 +455,7 @@ func (b *Broker) ConfirmLimits(ctx context.Context, req ConfirmLimitsRequest) (i
 	targetIDs = slices.Compact(targetIDs)
 
 	var nextConfirmed map[string]storage.Digest
-	_, err := b.store.Update(ctx, false, func(d *StoreData) error {
+	err := b.updateApprovals(ctx, func(d *StoreData) error {
 		current, live := b.ConfirmLimitsSnapshot()
 		if current.LimitsDigest != req.LimitsDigest {
 			return ErrConflict
