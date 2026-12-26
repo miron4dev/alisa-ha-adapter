@@ -58,7 +58,9 @@ func faultCode(err error) string {
 func (a *adapter) sources(s *climate.Snapshot) []source {
 	var result []source
 	for _, d := range a.reg.Devices() {
-		if id, limits, ok := d.Thermostat(); ok {
+		switch d.Type() {
+		case device.Thermostat:
+			id, limits, _ := d.Thermostat()
 			fault := "missing_entity"
 			if e, present := s.Entities[id]; present {
 				view := thermostat.Snapshot{Current: true, State: e.State, Attributes: e.Attributes, Unit: s.TemperatureUnit}
@@ -80,16 +82,16 @@ func (a *adapter) sources(s *climate.Snapshot) []source {
 				fault = faultCode(err)
 			}
 			result = append(result, source{Device: d.ID(), Property: device.Temperature, Role: "target", Entity: id, Attribute: "temperature", Selected: fault == "", Fault: fault})
-			continue
-		}
-		_, selections := climate.Map(d, s)
-		for _, sel := range selections {
-			for i, src := range sel.Sources {
-				role := "primary"
-				if i != 0 {
-					role = "fallback"
+		case device.ClimateSensor:
+			_, selections := climate.Map(d, s)
+			for _, sel := range selections {
+				for i, src := range sel.Sources {
+					role := "primary"
+					if i != 0 {
+						role = "fallback"
+					}
+					result = append(result, source{Device: d.ID(), Property: sel.Property, Role: role, Entity: src.Selector.Entity, Attribute: src.Selector.Attribute, Selected: sel.Winner == i, Fault: faultCode(src.Err)})
 				}
-				result = append(result, source{Device: d.ID(), Property: sel.Property, Role: role, Entity: src.Selector.Entity, Attribute: src.Selector.Attribute, Selected: sel.Winner == i, Fault: faultCode(src.Err)})
 			}
 		}
 	}

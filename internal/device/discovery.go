@@ -69,12 +69,14 @@ type StatusInfo struct {
 	Reportable bool `json:"reportable"`
 }
 
-// Capability is a Yandex Smart Home range capability descriptor.
+// Capability is a Yandex Smart Home capability descriptor.
+// Parameters holds the capability-specific payload (e.g., RangeParameters) or
+// nil for parameterless capabilities such as on_off.
 type Capability struct {
-	Type        string          `json:"type"`
-	Retrievable bool            `json:"retrievable"`
-	Reportable  bool            `json:"reportable"`
-	Parameters  RangeParameters `json:"parameters"`
+	Type        string `json:"type"`
+	Retrievable bool   `json:"retrievable"`
+	Reportable  bool   `json:"reportable"`
+	Parameters  any    `json:"parameters,omitempty"`
 }
 
 // RangeParameters describes the unit, random-access mode, and bounds of a range capability.

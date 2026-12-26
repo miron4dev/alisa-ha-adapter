@@ -691,11 +691,15 @@ func TestQueryIndependentFallbackAndBoundaries(t *testing.T) {
 			Value    json.Number     `json:"value"`
 		} `json:"state"`
 	}
+	type wireRangeCap struct {
+		Type  string          `json:"type"`
+		State rangeQueryState `json:"state"`
+	}
 	type wireDevice struct {
-		ID           string            `json:"id"`
-		Capabilities []queryCapability `json:"capabilities"`
-		Properties   []wireProp        `json:"properties"`
-		ErrorCode    string            `json:"error_code"`
+		ID           string         `json:"id"`
+		Capabilities []wireRangeCap `json:"capabilities"`
+		Properties   []wireProp     `json:"properties"`
+		ErrorCode    string         `json:"error_code"`
 	}
 	queryBoth := func(id string) (heat wireDevice, air wireDevice) {
 		t.Helper()

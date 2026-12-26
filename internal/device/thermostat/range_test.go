@@ -294,7 +294,13 @@ func TestB15Range(t *testing.T) {
 			t.Fatal(err)
 		}
 		var doc struct {
-			Payload struct{ Devices []device.Descriptor }
+			Payload struct {
+				Devices []struct {
+					Capabilities []struct {
+						Parameters device.RangeParameters
+					}
+				}
+			}
 		}
 		if err := json.Unmarshal(out, &doc); err != nil {
 			t.Fatal(err)

@@ -229,8 +229,8 @@ func TestDescriptorFlags(t *testing.T) {
 			t.Errorf("%s: status_info not reportable", d.ID())
 		}
 		for _, c := range desc.Capabilities {
-			p := c.Parameters
-			if c.Type != "devices.capabilities.range" || !c.Retrievable || !c.Reportable || p.Instance != Temperature ||
+			p, ok := c.Parameters.(RangeParameters)
+			if !ok || c.Type != "devices.capabilities.range" || !c.Retrievable || !c.Reportable || p.Instance != Temperature ||
 				p.Unit != "unit.temperature.celsius" || !p.RandomAccess || p.Range != (RangeValues{"16", "24", "0.5"}) {
 				t.Errorf("%s capability %+v", d.ID(), c)
 			}

@@ -5,8 +5,8 @@ import (
 	jsonv2 "encoding/json/v2"
 	"maps"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 type fields = map[string]json.RawMessage
@@ -22,7 +22,7 @@ type entityEvent struct {
 
 // HA uses the same compact fields in an addition and in the "+" part
 // of a change. Only additions replace the entire attribute map.
-func compact(data json.RawMessage, previous *climate.Entity) (*climate.Entity, entityEvent, error) {
+func compact(data json.RawMessage, previous *haentity.Entity) (*haentity.Entity, entityEvent, error) {
 	var plus fields
 	var removed []string
 	if previous == nil {
@@ -57,7 +57,7 @@ func compact(data json.RawMessage, previous *climate.Entity) (*climate.Entity, e
 		}
 	}
 
-	next := &climate.Entity{Attributes: make(fields)}
+	next := &haentity.Entity{Attributes: make(fields)}
 	if previous != nil {
 		next.State = previous.State
 		maps.Copy(next.Attributes, previous.Attributes)

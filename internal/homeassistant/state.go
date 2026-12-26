@@ -6,7 +6,7 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 // Keep the exact decimal text of attributes. A present but unavailable
@@ -21,8 +21,8 @@ func (s state) valid() bool {
 	return s.EntityID != "" && s.State != nil && s.Attributes != nil
 }
 
-func (s state) entity() climate.Entity {
-	return climate.Entity{State: *s.State, Attributes: s.Attributes}
+func (s state) entity() haentity.Entity {
+	return haentity.Entity{State: *s.State, Attributes: s.Attributes}
 }
 
 // TemperatureUnit reads only the installation unit used by climate entities.
@@ -53,31 +53,31 @@ func (c *Client) TemperatureUnit(ctx context.Context) (string, error) {
 
 // Read fetches one configured entity for validation or targeted readback.
 // A successful read says nothing about stream freshness or compatibility.
-func (c *Client) Read(ctx context.Context, id string) (climate.Entity, error) {
+func (c *Client) Read(ctx context.Context, id string) (haentity.Entity, error) {
 	ctx, cancel := WithBudget(ctx)
 	defer cancel()
 	e, err := c.readState(ctx, id, nil)
 	if err != nil {
-		return climate.Entity{}, err
+		return haentity.Entity{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return climate.Entity{}, err
+		return haentity.Entity{}, err
 	}
 	return e, nil
 }
 
 // readState preserves validated bounds from both preliminary and confirming
 // GETs even on cancellation. The caller owns the budget and success decision.
-func (c *Client) readState(ctx context.Context, id string, guard *actionGuard) (climate.Entity, error) {
+func (c *Client) readState(ctx context.Context, id string, guard *actionGuard) (haentity.Entity, error) {
 	if len(c.registry.Dependents(id)) == 0 {
-		return climate.Entity{}, ErrDenied
+		return haentity.Entity{}, ErrDenied
 	}
 	var s state
 	if err := c.requestJSON(ctx, http.MethodGet, "/api/states/"+id, nil, &s, guard); err != nil {
-		return climate.Entity{}, err
+		return haentity.Entity{}, err
 	}
 	if !s.valid() || s.EntityID != id {
-		return climate.Entity{}, ErrResponse
+		return haentity.Entity{}, ErrResponse
 	}
 	return s.entity(), nil
 }

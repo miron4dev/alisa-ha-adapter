@@ -75,7 +75,7 @@ func fixture(t *testing.T, name string) *Snapshot {
 	if err := dec.Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
-	return &Snapshot{doc.TemperatureUnit, doc.Entities}
+	return &Snapshot{TemperatureUnit: doc.TemperatureUnit, Entities: doc.Entities}
 }
 
 type edit func(*Snapshot)
@@ -84,7 +84,7 @@ type edit func(*Snapshot)
 func with(base *Snapshot, edits ...edit) *Snapshot {
 	s := &Snapshot{TemperatureUnit: base.TemperatureUnit, Entities: make(map[string]Entity)}
 	for id, e := range base.Entities {
-		s.Entities[id] = Entity{e.State, maps.Clone(e.Attributes)}
+		s.Entities[id] = Entity{State: e.State, Attributes: maps.Clone(e.Attributes)}
 	}
 	for _, f := range edits {
 		f(s)

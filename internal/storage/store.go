@@ -17,11 +17,16 @@ import (
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 )
 
+type boundaryError string
+
+func (e boundaryError) Error() string        { return string(e) }
+func (boundaryError) SafeTransportBoundary() {}
+
 var (
 	// ErrBusy reports that another process already holds a storage directory lock.
 	ErrBusy = errors.New("storage is locked by another writer")
 	// ErrInvalid reports missing, tampered, rolled-back, unwritable, or revoking storage.
-	ErrInvalid = errors.New("storage missing, invalid, unclean or unwritable; check permissions and offline recovery procedure")
+	ErrInvalid error = boundaryError("storage missing, invalid, unclean or unwritable; check permissions and offline recovery procedure")
 	// ErrData reports a schema or quota violation in an attempted update.
 	ErrData = errors.New("invalid or oversized storage update")
 
