@@ -102,3 +102,8 @@ Reproduce each finding before accepting it. Add regressions for confirmed defect
 - [ ] If touching container, storage, TLS, or runtime startup: `make image-check`, `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults`, and `make integration-selftest` pass.
 - [ ] No real household names, domains, IP addresses, or secrets appear anywhere in the diff (`git diff`).
 - [ ] Updated `docs/architecture.md`, `docs/specification.md`, `docs/runbook.md`, or added an ADR in `docs/adr/` if behavior or invariants changed.
+
+<!-- entire-agent:begin -->
+Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
+@.entire/agent-guide.md
+<!-- entire-agent:end -->
