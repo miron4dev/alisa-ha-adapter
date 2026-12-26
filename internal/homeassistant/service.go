@@ -181,6 +181,7 @@ type actionGuard struct {
 	hook       func(DispatchStage) error
 	onHandoff  func()
 	handedOff  atomic.Bool
+	refusal    atomic.Pointer[error]
 	rejected   bool
 }
 
@@ -255,7 +256,13 @@ func (g *actionGuard) transport(base *http.Transport, req *http.Request) *http.T
 		}
 		postWrite := g.writeStage == StagePostWrite || g.entity != ""
 		return &serviceConn{Conn: conn, begin: func() error {
-			return g.check(requestCtx, g.writeStage, postWrite)
+			if err := g.check(requestCtx, g.writeStage, postWrite); err != nil {
+				// net/http may report a concurrent read error instead of
+				// this refusal. Keep the decision on the request's guard.
+				g.refusal.Store(&err)
+				return err
+			}
+			return nil
 		}}, nil
 	}
 	return t

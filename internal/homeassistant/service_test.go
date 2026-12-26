@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -106,6 +107,63 @@ func TestServiceInvalidatedBeforeHTTPWrite(t *testing.T) {
 			t.Fatalf("error=%v posts=%d", err, posts.Load())
 		}
 	})
+}
+
+// Delay only the delivery of a refused write to net/http. Its read loop must
+// report a real socket error and close the connection first.
+type readErrorFirstConn struct {
+	net.Conn
+	t      *testing.T
+	closed chan struct{}
+}
+
+func (c *readErrorFirstConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		if deadlineErr := c.SetReadDeadline(time.Unix(1, 0)); deadlineErr != nil {
+			c.t.Errorf("set read deadline: %v", deadlineErr)
+			return n, err
+		}
+		select {
+		case <-c.closed:
+		case <-time.After(2 * time.Second):
+			c.t.Error("read loop did not close the connection")
+		}
+	}
+	return n, err
+}
+
+func (c *readErrorFirstConn) Close() error {
+	close(c.closed)
+	return c.Conn.Close()
+}
+
+func TestServiceRefusalSurvivesConcurrentReadError(t *testing.T) {
+	c := testClient(t, func(http.ResponseWriter, *http.Request) {
+		t.Error("refused POST reached HA")
+	})
+	plan, basis := planned(t, c)
+	transport := c.actionTransport
+	c.actionTransport = func(g *actionGuard, req *http.Request) http.RoundTripper {
+		tr := transport(g, req).(*http.Transport)
+		dial := tr.DialTLSContext
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &readErrorFirstConn{Conn: conn, t: t, closed: make(chan struct{})}, nil
+		}
+		return tr
+	}
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		c.stream.publish(nil)
+	}}
+	ctx := httptrace.WithClientTrace(t.Context(), trace)
+	result, err := c.setTemperature(ctx, "heater", plan, basis, allowWrite, nil)
+	if result.handedOff || !errors.Is(err, thermostat.ErrUnavailable) {
+		t.Fatalf("handedOff=%v error=%v", result.handedOff, err)
+	}
 }
 
 func TestServiceCanceledDuringFinalCheck(t *testing.T) {

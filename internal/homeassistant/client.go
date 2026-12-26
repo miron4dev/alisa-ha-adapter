@@ -188,6 +188,9 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body io.R
 	resp, err := client.Do(req)
 	if err != nil {
 		if guard != nil {
+			if refusal := guard.refusal.Load(); refusal != nil {
+				err = *refusal
+			}
 			if failure := authorizationFailure(err); failure != nil {
 				return failure
 			}
