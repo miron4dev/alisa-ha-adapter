@@ -141,6 +141,11 @@ Corrupt persisted thermostat approvals fail startup (`serve` exits nonzero befor
 | `out_of_range` / `invalid_value` | Sensor reading is non-numeric/outside Yandex bounds (`0..100`% humidity, `> 0` ppm CO₂), or active thermostat target is missing/non-numeric. | Inspect raw HA entity state/attributes for malformed readings. |
 | `tls_reload_failed` | Periodic 1-minute TLS reload rejected replacement files; previous valid pair remains active. | Check `fullchain.pem` ordering (leaf followed by intermediates) and matching `privkey.pem` (`0600`/`0640`). |
 | `tls_expired` | Currently serving public leaf certificate has expired. | Renew and replace `fullchain.pem` + `privkey.pem`; server reloads within 1 minute. |
+| `broker_unauthorized` | Broker rejected the Adapter mTLS client certificate (`401` / SPKI not admitted or revoked). | Verify client cert SPKI and run `alisa-ha-broker admit-client --spki <64-hex>`. |
+| `broker_disconnected` / `broker_unavailable` | Adapter cannot reach Broker or `/v1/stream` dropped; automatic backoff reconnect is active. | Check Broker service health, mTLS CA/certs, and DMZ↔BACKEND network path. |
+| `broker_stream_conflict` | Broker rejected `/v1/stream` with `409 Conflict` because another stream is active. | Ensure only one Adapter instance is running against this Broker. |
+| `broker_rate_limited` | Broker rejected stream/check requests with `429 Too Many Requests`. | Wait for the Broker rate-limit window to clear; check for crash-restart loops. |
+| `broker_invalid_frame` | Broker sent a malformed or incompatible wire frame. | Verify Adapter and Broker are running compatible protocol versions (`v1`). |
 | `storage_failure` | Live storage verification failed (external tamper, permission loss, disk error). Process exits nonzero. | Keep offline, diagnose storage, and run [Offline Recovery](#6-offline-recovery) if corrupted or revoking. |
 
 ### Action Logs
@@ -244,7 +249,8 @@ Export `BROKER_HOME` on BACKEND and `ADAPTER_HOME` on the DMZ guest. Use absolut
    docker compose -f compose.broker.yaml up -d
    docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker health
    ```
-5. **Admit the DMZ Adapter client SPKI** (compute `SHA-256` of `SubjectPublicKeyInfo`, 64 lowercase hex):
+   For local runs outside Compose, set `ALISA_HA_BROKER_RUNTIME_DIR` to an existing absolute `0700` directory owned by the same user for `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, and `confirm-limits`.
+5. **Admit the DMZ Adapter client SPKI** (compute `SHA-256` of `SubjectPublicKeyInfo`, 64 lowercase hex). Can also be run offline when Broker is stopped by passing `--config /etc/alisa-ha-broker/broker.yaml`:
    ```sh
    openssl x509 -in adapter-client.crt -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum
    docker compose -f compose.broker.yaml exec -T broker alisa-ha-broker admit-client --spki <64-hex>

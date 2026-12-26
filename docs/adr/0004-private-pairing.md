@@ -1,6 +1,6 @@
 # 4. Authorize one browser through a private pairing window
 
-**Status** — Proposed · [MIR-40](https://linear.app/miron4dev/issue/MIR-40)
+**Status** — Accepted
 
 ## Context
 

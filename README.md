@@ -29,7 +29,11 @@ make check                    # Toolchain, tidy, fmt, vet, golangci-lint, static
 | `alisa-ha-adapter recover --config <file>` | Offline destructive reset (requires interactive `RECOVER` confirmation) |
 | `alisa-ha-adapter version` | Print embedded version and commit metadata |
 
-Start from [examples/household.yaml](examples/household.yaml) or [examples/studio.yaml](examples/studio.yaml) (both use synthetic data). Copy your real configuration and credential files outside the Git checkout.
+Start from [examples/household.yaml](examples/household.yaml) or [examples/studio.yaml](examples/studio.yaml) for private direct mode, or [examples/adapter-broker.yaml](examples/adapter-broker.yaml) + [examples/broker.yaml](examples/broker.yaml) for the segmented Broker deployment (all use synthetic data). Copy your real configuration and credential files outside the Git checkout.
+
+### Broker CLI (`alisa-ha-broker`)
+
+In segmented deployments, `alisa-ha-broker` runs on the private backend network with `init`, `check`, `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, `confirm-limits`, `recover`, and `version` (see [docs/runbook.md §8](docs/runbook.md#8-segmented-ha-broker-alisa-ha-broker-operations)).
 
 ## Verification & CI
 
@@ -38,7 +42,7 @@ All required checks run on pull requests and pushes to `main` ([CI](.github/work
 | Target | What it runs |
 | --- | --- |
 | `make check` | Exact Go `1.27.5` check, `go mod tidy -diff`, `go mod verify`, `gofmt`, `go vet`, blocking `golangci-lint`, `staticcheck`, `govulncheck`, `go test -race`, per-package coverage gates (`80%`–`90%`), and `go build` |
-| `make fuzz FUZZTIME=5s` | Bounded fuzzing across `config`, `thermostat`, `homeassistant`, `storage`, and `yandex` |
+| `make fuzz FUZZTIME=5s` | Bounded fuzzing across all 7 targets (`broker`, `config`, `thermostat`, `homeassistant`, `storage`, and `yandex`) |
 | `make mutate` | Mutation testing (`gremlins`) on pure domain, config, and public HTTP logic |
 | `make image-check` | Linux `amd64` Docker image build, non-root/read-only hardening check, and mount persistence check |
 | `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults,broker` | Isolated Docker Compose black-box scenarios against both immutable production images |

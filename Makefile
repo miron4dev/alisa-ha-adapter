@@ -21,7 +21,7 @@ build: toolchain
 check: toolchain modules fmt-check vet lint staticcheck govulncheck test build
 
 clean:
-	rm -rf bin coverage.out alisa-ha-adapter
+	rm -rf bin coverage.out alisa-ha-adapter alisa-ha-broker
 
 toolchain:
 	@expected=go$$(awk '$$1 == "go" {print $$2}' go.mod); \
