@@ -10,7 +10,44 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
+
+// Keep the checked images and the complete focused suite in the same CI job.
+func TestContainerGate(t *testing.T) {
+	raw, err := os.ReadFile("../../.github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Run string
+				Env map[string]string
+			}
+		}
+	}
+	if err := yaml.Unmarshal(raw, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range workflow.Jobs["container"].Steps {
+		names, ok := strings.CutPrefix(step.Run, "make integration SCENARIOS=")
+		if !ok {
+			continue
+		}
+		selected, err := selectScenarios(names, scenarios)
+		if err != nil || len(selected) != len(scenarios) {
+			t.Errorf("CI must run every registered scenario once: %v", err)
+		}
+		if step.Env["ADAPTER_IMAGE_ID"] != "${{ steps.container.outputs.image }}" ||
+			step.Env["BROKER_IMAGE_ID"] != "${{ steps.container.outputs.broker_image }}" {
+			t.Error("integration requires both checked image IDs")
+		}
+		return
+	}
+	t.Fatal("missing integration step")
+}
 
 func TestReleaseRegistration(t *testing.T) {
 	registered := map[string]scenario{}

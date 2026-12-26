@@ -262,6 +262,7 @@ func runBrokerSimulator() error {
 		return err
 	}
 	token := strings.TrimSpace(string(tokenBytes))
+	held := make(chan struct{})
 	var posts atomic.Int64
 	var curTemp atomic.Int64 // tenths of °C
 	curTemp.Store(200)       // 20.0 °C
@@ -272,6 +273,14 @@ func runBrokerSimulator() error {
 	tempSensorJSON := `{"entity_id":"sensor.living_temp","state":"21.5","attributes":{"unit_of_measurement":"°C","device_class":"temperature"},"last_changed":"2026-12-25T00:00:00+00:00","last_updated":"2026-12-25T00:00:00+00:00","context":{"id":"01J00000000000000000000000","parent_id":null,"user_id":null}}`
 
 	rest := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__test/held" && r.Method == http.MethodGet {
+			select {
+			case <-held:
+				w.WriteHeader(http.StatusNoContent)
+			case <-r.Context().Done():
+			}
+			return
+		}
 		if r.URL.Path == "/__test/posts" && r.Method == http.MethodGet {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"posts":%d}`, posts.Load())
@@ -298,7 +307,16 @@ func runBrokerSimulator() error {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			posts.Add(1)
+			// The second write is held until the Broker closes its HA
+			// request. No production service exposes this barrier.
+			if posts.Add(1) == 2 && body.Temperature == 22 {
+				close(held)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+				return
+			}
 			t := int64(body.Temperature * 10)
 			curTemp.Store(t)
 			_, _ = io.WriteString(w, "["+climateJSON(t)+"]")
@@ -549,6 +567,48 @@ func runBrokerProbe() error {
 		}
 		n, err := readPosts()
 		if err != nil || n != 1 {
+			return errAssertion
+		}
+		return nil
+
+	case "held-action":
+		tok, err := os.ReadFile("/probe/access.token")
+		if err != nil {
+			return err
+		}
+		payload := `{"payload":{"devices":[{"id":"living-thermostat","capabilities":[{"type":"devices.capabilities.range","state":{"instance":"temperature","value":22}}]}]}}`
+		req, err := http.NewRequest(http.MethodPost, "https://adapter.test:8443/v1.0/user/devices/action", strings.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+		req.Header.Set("X-Request-Id", "it-act-held")
+		req.Header.Set("Content-Type", "application/json")
+		done := make(chan bool, 1)
+		go func() {
+			resp, err := hc.Do(req)
+			if err != nil {
+				done <- false
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			done <- err == nil && resp.StatusCode == http.StatusOK && strings.Contains(string(body), `"DEVICE_UNREACHABLE"`) && !strings.Contains(string(body), `"DONE"`)
+		}()
+		barrier, err := haHC.Get("https://ha-sim.home:8123/__test/held")
+		if err != nil {
+			return err
+		}
+		_ = barrier.Body.Close()
+		if barrier.StatusCode != http.StatusNoContent {
+			return errAssertion
+		}
+		fmt.Println("POST_HELD")
+		if !<-done {
+			return errAssertion
+		}
+		n, err := readPosts()
+		if err != nil || n != 2 {
 			return errAssertion
 		}
 		return nil

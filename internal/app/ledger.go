@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	errConflict         = errors.New("action request conflict")
-	errReplay           = errors.New("action already reserved")
-	errUnchangedActions = errors.New("no action changes")
+	errUnconfirmedMapping = errors.New("broker mapping unconfirmed")
+	errConflict           = errors.New("action request conflict")
+	errReplay             = errors.New("action already reserved")
+	errUnchangedActions   = errors.New("no action changes")
 )
 
 type actionKey struct{ generation, request storage.Digest }
@@ -106,8 +107,10 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 		if !id.AllowsUser(d.Grant, now.Unix()) {
 			return oauth.ErrDenied
 		}
-		if a.broker != nil && !a.actionMappingCurrent(*req) {
-			return errConflict
+		if a.broker != nil {
+			if err := a.checkActionMapping(*req); err != nil {
+				return err
+			}
 		}
 		d.Requests = slices.DeleteFunc(d.Requests, func(r storage.Request) bool {
 			if !expired(r, now) {
@@ -140,9 +143,17 @@ func (a *adapter) reserveAction(ctx context.Context, id oauth.Identity, req *sto
 	})
 }
 
-func (a *adapter) actionMappingCurrent(req storage.Request) bool {
+// A lost stream suspends the current result. Only a confirmed mapping
+// mismatch proves the request belongs to a different device.
+func (a *adapter) checkActionMapping(req storage.Request) error {
 	_, bindings := a.actionBindings()
-	return bindings != nil && req.Mapping == a.actionMappingWith(req.Results, bindings)
+	if bindings == nil {
+		return errUnconfirmedMapping
+	}
+	if req.Mapping != a.actionMappingWith(req.Results, bindings) {
+		return errConflict
+	}
+	return nil
 }
 
 func (a *adapter) finishAction(ctx context.Context, id oauth.Identity, req storage.Request) error {

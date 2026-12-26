@@ -123,7 +123,8 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 		return
 	}
 	reply, commands, record := a.prepareActions(reqID, devices)
-	if body, err := jsonv2.Marshal(reply); err != nil || len(body) > device.MaxResponse {
+	unavailable, err := jsonv2.Marshal(reply)
+	if err != nil || len(unavailable) > device.MaxResponse {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -134,16 +135,16 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 	if a.broker != nil {
 		if _, confirmed := a.brokerConfirmed(); !confirmed {
 			a.logAction(ctx, start, reply, false)
-			body, merr := jsonv2.Marshal(reply)
-			if merr != nil || len(body) > device.MaxResponse {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			a.writeAuthorizedJSON(ctx, w, id, body)
+			a.writeAuthorizedJSON(ctx, w, id, unavailable)
 			return
 		}
 	}
 	err = a.runAction(ctx, id, commands, &record)
+	if errors.Is(err, errUnconfirmedMapping) {
+		a.logAction(ctx, start, reply, false)
+		a.writeAuthorizedJSON(ctx, w, id, unavailable)
+		return
+	}
 	for _, cmd := range commands {
 		code := record.Results[cmd.key]
 		if err != nil {
@@ -171,11 +172,14 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 	}
 	if a.broker != nil {
 		err = a.grants.Dispatch(ctx, id, func() error {
-			if !a.actionMappingCurrent(record) {
-				return errConflict
-			}
-			return nil
+			return a.checkActionMapping(record)
 		})
+		if errors.Is(err, errUnconfirmedMapping) {
+			// Dispatch verified the bearer. Suppress every dynamic result,
+			// including cached successes, while the stream is unconfirmed.
+			writeJSONBody(w, unavailable)
+			return
+		}
 		if errors.Is(err, errConflict) {
 			w.WriteHeader(http.StatusBadRequest)
 			return

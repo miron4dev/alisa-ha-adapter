@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -51,6 +52,7 @@ func brokerImageID(ctx context.Context) (string, error) {
 //   - Zero host files, zero HA credentials/entities & zero HA network route in DMZ Adapter
 //   - Fail-closed broker init & client admission (admit-client)
 //   - Discovery, query, write-blocked pre-confirmation, confirm-limits, confirmed action + replay
+//   - In-flight revoke-client through the production CLI while the simulator holds the POST
 //   - Key rotation (admit-client --rotate-ttl + extend-rotation) + clean online revoke-client after a completed action
 //   - Offline broker recover rotating fp_key -> Adapter B28 durable revocation (401 on old bearer)
 func brokerScenario(ctx context.Context, p *project) error {
@@ -94,15 +96,19 @@ func brokerScenario(ctx context.Context, p *project) error {
 		"BROKER_HOME=/unused",
 	)
 
-	composeRun := func(extraEnv []string, stdin []byte, args ...string) (string, int, error) {
+	composeCmd := func(runCtx context.Context, extraEnv []string, args ...string) *exec.Cmd {
 		fullArgs := append([]string{
 			"compose", "--env-file", "/dev/null", "-p", projName,
 			"-f", "../../compose.yaml",
 			"-f", "../../compose.broker.yaml",
 			"-f", "compose.broker.yaml",
 		}, args...)
-		cmd := exec.CommandContext(ctx, "docker", fullArgs...)
+		cmd := exec.CommandContext(runCtx, "docker", fullArgs...)
 		cmd.Env = append(append([]string(nil), baseEnv...), extraEnv...)
+		return cmd
+	}
+	composeRun := func(extraEnv []string, stdin []byte, args ...string) (string, int, error) {
+		cmd := composeCmd(ctx, extraEnv, args...)
 		if stdin != nil {
 			cmd.Stdin = bytes.NewReader(stdin)
 		}
@@ -304,7 +310,41 @@ func brokerScenario(ctx context.Context, p *project) error {
 		return fmt.Errorf("probe confirmed-action (code=%d): %w: %s", code, err, out)
 	}
 
-	// 9. Key rotation + extend-rotation + online revoke-client after the completed write.
+	// Revoke only after the simulator observes the POST. Keep the runner
+	// unprivileged and execute the real operator command from the host.
+	p.stage = "broker-wait-held-post"
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelProbe()
+	probe := composeCmd(probeCtx, []string{"BROKER_PROBE_MODE=held-action"}, "run", "--rm", "-T", "--no-deps", "runner", "broker-probe")
+	stdout, err := probe.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := probe.Start(); err != nil {
+		return err
+	}
+	lines := bufio.NewScanner(stdout)
+	if !lines.Scan() || lines.Text() != "POST_HELD" {
+		cancelProbe()
+		_ = probe.Wait()
+		return errors.New("missing simulator POST barrier")
+	}
+	warning, exitCode, _ := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "revoke-client", "--spki", spki1)
+	p.stage = "broker-in-flight-result"
+	if err := probe.Wait(); err != nil {
+		return errors.New("held action did not return an uncertain result with exactly one additional POST")
+	}
+	p.stage = "broker-revoke-warning"
+	if exitCode != 3 || !strings.Contains(warning, "writes_already_handed_off=1 ") || !strings.Contains(warning, "verify physical heating state directly") {
+		return fmt.Errorf("expected one in-flight write and exit 3, got exit %d", exitCode)
+	}
+
+	p.stage = "broker-readmit-after-warning"
+	if _, code, err := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "admit-client", "--spki", spki1); err != nil || code != 0 {
+		return errors.New("failed to restore synthetic client for rotation")
+	}
+
+	// 9. Key rotation + extend-rotation + clean online revoke after the action settled.
 	p.stage = "broker-rotate-admit"
 	if out, code, err := composeRun(nil, nil, "exec", "-T", "broker", "/usr/local/bin/alisa-ha-broker", "admit-client", "--spki", spki2, "--rotate-ttl", "12h"); err != nil || code != 0 {
 		return fmt.Errorf("admit-client rotate spki2 (code=%d): %w: %s", code, err, out)

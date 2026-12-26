@@ -965,3 +965,57 @@ func TestBrokerModeB29MappingChangePreservesLinkAndDiscardsCache(t *testing.T) {
 	}
 	_ = staleResp.Body.Close()
 }
+
+func TestBrokerRevokeClientDuringPost(t *testing.T) {
+	s := startBrokerAndAdapterStack(t, true)
+	s.waitAdapterReady(t)
+	access, _ := s.link(t)
+	hc := s.publicClient()
+	s.clk.Advance(time.Minute)
+	held := s.sim.HoldNext(http.MethodPost, "/api/services/climate/set_temperature")
+	const payload = `{"payload":{"devices":[{"id":"living-thermostat","capabilities":[{"type":"devices.capabilities.range","state":{"instance":"temperature","value":22}}]}]}}`
+	call := func() (int, string) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+s.adapterPubAddr+"/v1.0/user/devices/action", strings.NewReader(payload))
+		if err != nil {
+			return 0, ""
+		}
+		req.Header.Set("Authorization", "Bearer "+access)
+		req.Header.Set("X-Request-Id", "req-control-held")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := hc.Do(req)
+		if err != nil {
+			return 0, ""
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	check := func() {
+		status, body := call()
+		if status != http.StatusOK || !strings.Contains(body, `"DEVICE_UNREACHABLE"`) || strings.Contains(body, `"DONE"`) {
+			t.Errorf("expected unreachable after client removal, status=%d", status)
+		}
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); check() }()
+	select {
+	case post := <-held:
+		defer post.Respond(simulator.JSONResponse("[]"))
+	case <-time.After(3 * time.Second):
+		t.Fatal("POST did not reach simulator")
+	}
+	report, code, err := broker.ControlRevokeClient(s.brokerClientSPKI)
+	if err != nil || code != 3 || report.WritesAlreadyHandedOff != 1 || !report.Persisted {
+		t.Fatalf("revoke during POST: exit=%d err=%v", code, err)
+	}
+	<-done
+	if err := broker.ControlAdmitClient(s.brokerClientSPKI, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.clk.Advance(time.Minute)
+	s.waitAdapterReady(t)
+	check()
+	if len(s.sim.Posts()) != 1 {
+		t.Fatal("uncertain POST was repeated")
+	}
+}
