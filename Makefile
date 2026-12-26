@@ -62,7 +62,7 @@ fuzz: toolchain
 	FUZZTIME=$(FUZZTIME) sh scripts/run-fuzz.sh
 
 mutate: toolchain
-	go run github.com/go-gremlins/gremlins/cmd/gremlins@$(GREMLINS_VERSION) unleash --test-selection --output-statuses=l $(MUTATE_FLAGS) ./internal/device/... ./internal/haentity ./internal/config ./internal/yandex
+	go run github.com/go-gremlins/gremlins/cmd/gremlins@$(GREMLINS_VERSION) unleash --test-selection --output-statuses=l $(MUTATE_FLAGS) ./internal/device/... ./internal/haentity ./internal/brokerproto ./internal/config ./internal/yandex
 
 # Build the Linux amd64 image and verify .dockerignore, version, hardening, and compose.yaml mounts.
 image-check:

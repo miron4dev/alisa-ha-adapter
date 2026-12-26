@@ -95,11 +95,9 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 		writeAuthError(r.Context(), w, err)
 		return
 	}
-	if a.broker != nil {
-		if _, confirmed := a.brokerConfirmed(); !confirmed {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
+	if _, confirmed := a.up().Confirmed(); !confirmed {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
 	a.descriptorMu.Lock()
 	approvals, changed, err := a.syncLimits(r.Context())
@@ -147,25 +145,21 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 	// Re-check against the latest saved approvals in case HA narrowed while
 	// this response established or updated the baseline.
 	a.checkDiscoveryChange(context.WithoutCancel(r.Context()), a.savedApprovals())
-	if a.broker != nil {
-		err := a.grants.Dispatch(r.Context(), id, func() error {
-			if _, confirmed := a.brokerConfirmed(); !confirmed {
-				return errUnconfirmedMapping
-			}
-			return nil
-		})
-		if errors.Is(err, errUnconfirmedMapping) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+	err = a.grants.Dispatch(r.Context(), id, func() error {
+		if _, confirmed := a.up().Confirmed(); !confirmed {
+			return errUnconfirmedMapping
 		}
-		if err != nil {
-			writeAuthError(r.Context(), w, err)
-			return
-		}
-		writeJSONBody(w, body)
+		return nil
+	})
+	if errors.Is(err, errUnconfirmedMapping) {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	a.writeAuthorizedJSON(r.Context(), w, id, body)
+	if err != nil {
+		writeAuthError(r.Context(), w, err)
+		return
+	}
+	writeJSONBody(w, body)
 }
 
 // query serves POST /v1.0/user/devices/query from one immutable live snapshot,
@@ -193,17 +187,9 @@ func (a *adapter) query(w http.ResponseWriter, r *http.Request, id oauth.Identit
 		}
 	}
 	results := make([]queryDevice, 0, len(req.Devices))
-	if a.broker != nil {
-		snap, _ := a.brokerSnapshot()
-		for _, item := range req.Devices {
-			results = append(results, a.mapBrokerQueryDevice(item.ID, snap))
-		}
-	} else {
-		snap, unit := a.ha.LiveSnapshot()
-		live := snap.Climate(unit)
-		for _, item := range req.Devices {
-			results = append(results, a.mapQueryDevice(item.ID, live))
-		}
+	mapDevice := a.up().CaptureQuery()
+	for _, item := range req.Devices {
+		results = append(results, mapDevice(item.ID))
 	}
 	body, err := encodeQueryResponse(reqID, results)
 	if errors.Is(err, device.ErrTooLarge) {

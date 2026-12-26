@@ -8,7 +8,8 @@ import (
 	"io"
 	"time"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerclient"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerproto"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
@@ -132,7 +133,7 @@ func check(ha config.HomeAssistant, reg *device.Registry, stdout, stderr io.Writ
 }
 
 func checkBroker(cfg config.Broker, reg *device.Registry, stdout, stderr io.Writer) int {
-	client, err := broker.NewClient(cfg, broker.ClientOptions{})
+	client, err := brokerclient.New(cfg, brokerclient.ClientOptions{})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		return 1
@@ -146,7 +147,7 @@ func checkBroker(cfg config.Broker, reg *device.Registry, stdout, stderr io.Writ
 	}
 	_, _ = fmt.Fprintf(stdout, "OK broker installation_fp=%s generation=%d ready=%v\n",
 		hex.EncodeToString(snap.InstallationFP[:6]), snap.Generation, snap.Ready)
-	byID := make(map[string]broker.SnapshotDevice, len(snap.Devices))
+	byID := make(map[string]brokerproto.SnapshotDevice, len(snap.Devices))
 	for _, sd := range snap.Devices {
 		byID[sd.ID] = sd
 	}

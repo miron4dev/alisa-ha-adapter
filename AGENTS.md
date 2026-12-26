@@ -13,10 +13,13 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 
 | Package | Responsibility | Status |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) supporting direct HA and Broker modes | Implemented |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) supporting direct HA and Broker modes (links `brokerclient`/`brokerproto`, never `broker` server) | Implemented |
 | `cmd/alisa-ha-broker` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, `confirm-limits`) | Implemented |
-| `internal/broker` | Private HA Broker (`alisa-ha-broker`) mTLS 1.3 server & Adapter client, wire protocol `v1`, paired `0700` store, `TrustManager`, cold-start limiters, 3-tier non-blocking audit log, Unix control socket | Implemented |
+| `internal/brokerproto` | Pure versioned wire protocol `v1` DTOs and strict `encoding/json/v2` codecs shared by Adapter and Broker | Implemented |
+| `internal/brokerclient` | Adapter-side mTLS 1.3 client to `alisa-ha-broker`, `/v1/stream`, `/v1/check`, `/v1/actions` handoff, and `permitTracker` | Implemented |
+| `internal/broker` | Private HA Broker (`alisa-ha-broker`) mTLS 1.3 daemon, paired `0700` store, `TrustManager`, cold-start limiters, 3-tier non-blocking audit log, Unix control socket | Implemented |
 | `internal/config` | Strict YAML parsing (`home_assistant:` or mutually exclusive `broker:` logical-only mode), secret/TLS loading (`0600`/`0640` private checks), storage isolation | Implemented |
+| `internal/haentity` | Device-agnostic HA `Entity` and `Snapshot` types shared by `homeassistant` and per-device mappers | Implemented |
 | `internal/device` | Closed immutable device registry, Yandex discovery descriptors & 5,000-byte preflight | Implemented |
 | `internal/device/climate` | Pure room sensor mapping (`temperature`, `humidity`, `co2_level`), fallback priority & tracker | Implemented |
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner, monotonic approval limits, preview | Implemented |
@@ -25,7 +28,7 @@ Operational guide for coding agents and engineers working on `alisa-ha-adapter`.
 | `internal/peeraddr` | Shared IPv4 `/32` and IPv6 `/64` peer prefix derivation for public rate and pairing limits | Implemented |
 | `internal/terminal` | TTY detection helper for private pairing (`link`) and interactive confirmation prompts | Implemented |
 | `internal/yandex` | Public HTTPS/1.1 server, strict envelope/header validation, IPv6 `/64` rate limits, TLS reload | Implemented (probes, OAuth request limits, and tracked action workers) |
-| `internal/app` | Composition root: startup restore, HA/Broker monitor, private Unix `/healthz`, `/link` and `/revoke` (`os.Root`), authenticated discovery/query/action, graceful drain | Implemented |
+| `internal/app` | Composition root with `deviceBackend` abstraction (direct HA & Broker), startup restore, private Unix `/healthz`, `/link`, `/revoke` (`os.Root`), authenticated discovery/query/action, graceful drain | Implemented |
 | `internal/oauth` | Private pairing, browser consent, S256, durable token families, replay detection, authenticated unlink, descriptor baseline commits and final dispatch authorization | Implemented |
 | Callbacks | Yandex Dialogs state & discovery callbacks | **Pending (next milestone)** |
 | `tests/simulator`, `tests/integration` | Synthetic HA WS/REST simulator + isolated Docker Compose black-box test harness | Implemented (20 focused scenarios including `broker`; 33 release families B01–B33 gated for v1) |
@@ -50,8 +53,8 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 | --- | --- |
 | `make check` | **Primary gate:** toolchain check, `go mod tidy -diff`, `go mod verify`, `gofmt`, `go vet`, **blocking `golangci-lint`**, `staticcheck`, `govulncheck`, `go test -race`, per-package coverage gates (`scripts/check-coverage.sh`), and `go build` |
 | `make lint` | Run `golangci-lint` v2 (`.golangci.yml`) across `./...` |
-| `make fuzz FUZZTIME=5s` | Run all 7 fuzz targets (`broker`, `config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
-| `make mutate` | Run `gremlins` mutation testing on pure domain/config/yandex packages |
+| `make fuzz FUZZTIME=5s` | Run all 7 fuzz targets (`broker`, `brokerproto`, `config`, `thermostat`, `homeassistant`, `storage`, `yandex`) |
+| `make mutate` | Run `gremlins` mutation testing on pure domain, wire protocol, config, and public HTTP packages |
 | `make image-check` | Build Linux `amd64` images (`adapter` & `broker`) and run hardening/persistence smoke checks (requires Docker) |
 | `make integration SCENARIOS=broker,smoke,simulator,bootstrap,subscription,recovery,tls,storage,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults` | Run all 20 currently implemented isolated Docker Compose black-box scenarios |
 | `make integration-selftest` | Self-test integration harness negative controls, redaction, and cleanup (requires `ADAPTER_IMAGE_ID`) |
@@ -65,7 +68,7 @@ Run from the repository root (`Makefile` enforces exact `GOTOOLCHAIN=go1.27.5`):
 - **Errors & Contexts:** Never wrap untrusted transport/decoder errors that could carry URLs, headers, or bodies—map to sanitized sentinel errors. Always use `errors.Is`/`errors.As`. Never embed `context.Context` in structs; pass `ctx` explicitly to every I/O or store method.
 - **Redaction:** Every config/credential/client struct holding secrets must implement `String()`, `GoString()`, and `LogValue()` returning `"[redacted]"`, and `Secret` redacts `MarshalText`/`MarshalJSON`.
 - **Deterministic Tests:** Avoid `time.Sleep` synchronization in tests. Use `tests/simulator.Controlled` (`HoldNext`, `LiveSession.Push`) and deterministic channels. Test concurrency with `-race`.
-- **Coverage Floors:** `scripts/check-coverage.sh` enforces 90% on `config`/`climate`/`oauth`/`yandex`, 85% on `cmd/*`/`broker`/`device`/`thermostat`/`homeassistant`/`storage`, and 80% default on all other packages.
+- **Coverage Floors:** `scripts/check-coverage.sh` enforces 90% on `config`/`climate`/`oauth`/`yandex`, 85% on `cmd/*`/`broker`/`brokerclient`/`brokerproto`/`device`/`thermostat`/`homeassistant`/`storage`, and 80% default on all other packages.
 
 ## 6. Build and Independent Review Workflow
 

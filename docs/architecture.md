@@ -17,7 +17,7 @@ flowchart LR
     Adapter -->|"Async HTTPS Callbacks (REST)\nstate & discovery notifications"| Dialogs["Yandex Dialogs API"]
     Adapter -->|"Private HTTPS REST\n/api/config, /api/states, /api/services"| HA["Home Assistant"]
     HA -->|"Private WSS Stream\n/api/websocket (subscribe_entities)"| Adapter
-    Op["Operator CLI (health)"] -->|"Private Unix Socket\n/run/alisa-ha-adapter/control.sock"| Adapter
+    Op["Operator CLI (health, link, revoke)"] -->|"Private Unix Socket\n/run/alisa-ha-adapter/control.sock"| Adapter
     Adapter <-->|"Paired 0700 Storage\nstate.json + installation.json"| Disk["Local Volumes"]
 ```
 
@@ -27,51 +27,81 @@ Dependencies flow strictly downward from `cmd` and `internal/app` into pure doma
 
 ```mermaid
 flowchart TD
-    CMD["cmd/alisa-ha-adapter (CLI)"] --> APP["internal/app (Runtime & /healthz)"]
+    CMD["cmd/alisa-ha-adapter (Adapter CLI)"] --> APP["internal/app (Runtime, deviceBackend & /healthz)"]
+    CMD --> BC["internal/brokerclient (Adapter mTLS Client)"]
+    CMD --> BP["internal/brokerproto (Wire v1 DTOs & Codecs)"]
     CMD --> CFG["internal/config (YAML, Secrets, TLS)"]
     CMD --> DEV["internal/device (Registry & Discovery)"]
     CMD --> CLIM["internal/device/climate (Pure Sensor Mapper)"]
     CMD --> THERM["internal/device/thermostat (Pure Decimal Grid Planner)"]
     CMD --> HA["internal/homeassistant (REST, WS, Thermostat Engine)"]
     CMD --> STO["internal/storage (Paired Store & Revoking Marker)"]
+    CMDB["cmd/alisa-ha-broker (Broker CLI)"] --> BRK["internal/broker (Private HA Broker Daemon)"]
+    CMDB --> DEV
+    CMDB --> HA
+    CMDB --> TERM["internal/terminal (TTY Detection)"]
+    APP --> BC
+    APP --> BP
     APP --> CFG
     APP --> DEV
     APP --> CLIM
     APP --> THERM
     APP --> HA
     APP --> STO
+    APP --> TERM
     APP --> OAUTH["internal/oauth (Pairing and token families)"]
+    APP --> YDX["internal/yandex (Public HTTPS & Limits)"]
+    BC --> BP
+    BC --> CFG
+    BC --> THERM
+    BC --> HA
+    BC --> OAUTH
+    BC --> STO
+    BRK --> BP
+    BRK --> CFG
+    BRK --> DEV
+    BRK --> CLIM
+    BRK --> THERM
+    BRK --> HA
+    BRK --> OAUTH
+    BRK --> STO
     OAUTH --> STO
     OAUTH --> CFG
-    APP --> YDX["internal/yandex (Public HTTPS & Limits)"]
     OAUTH --> PEER["internal/peeraddr (Peer prefixes)"]
     YDX --> PEER
+    YDX --> CFG
     DEV --> CFG
     CLIM --> DEV
+    CLIM --> HAE["internal/haentity (Device-Agnostic HA Entities)"]
     THERM --> DEV
     HA --> CFG
     HA --> DEV
-    HA --> CLIM
+    HA --> HAE
     HA --> THERM
     STO --> CFG
     STO --> DEV
     STO --> THERM
-    YDX --> CFG
 ```
 
 | Package | Responsibility | Key Design Choices |
 | --- | --- | --- |
-| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) | Sets `log.SetOutput(io.Discard)` at startup; embeds version/commit via ldflags + `debug.ReadBuildInfo()` |
-| `internal/config` | Offline validation of YAML, secrets, TLS chains, and storage isolation | Rejects YAML aliases/tags/nulls/duplicates; `O_RDONLY\|O_NONBLOCK` + `fstat` (no TOCTOU); enforces `0600`/`0640` on secrets & TLS key; clears secret byte buffers; rejects CA-issued leaf missing intermediate |
-| `internal/device` | Closed immutable device registry & Yandex discovery preflight | Pure (no I/O); validates `config.ValidEntityID`; enforces 301-device and 5,000-byte response limits; computes per-device binding fingerprints excluding `name`/`room` |
-| `internal/device/climate` | Pure room climate sensor mapper & change tracker | Independent per-property priority fallback; exact pre/post-rounding bounds; allows `climate.*` `unknown` HVAC mode when measured attributes are numeric |
+| `cmd/alisa-ha-adapter` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `link`, `revoke`) | Links only `brokerclient`/`brokerproto` (never the Broker server); ignores `SIGPIPE` in `serve`; sets `log.SetOutput(io.Discard)` |
+| `cmd/alisa-ha-broker` | Thin CLI entrypoint (`help`, `version`, `check`, `init`, `recover`, `serve`, `health`, `admit-client`, `extend-rotation`, `revoke-client`, `confirm-limits`) | Offline & Unix-socket operator controls for segmented deployments ([ADR-0007](adr/0007-ha-broker-protocol-and-handoff.md)) |
+| `internal/brokerproto` | Pure wire protocol `v1` DTOs and strict `encoding/json/v2` codecs | Shared by `brokerclient` and `broker` with zero I/O; rejects unknown JSON members and enforces frame/budget/TTL bounds |
+| `internal/brokerclient` | DMZ Adapter mTLS 1.3 client to `alisa-ha-broker` | Separated from `internal/broker` so the DMZ binary never links Broker server code; decomposed `actionCall` and `permitTracker` |
+| `internal/broker` | Private HA Broker daemon (`alisa-ha-broker`) | mTLS 1.3 server with `TrustManager` (SPKI pinning & memory-first revocation), paired `0700` store, cold-start limiters, 3-tier audit log, decomposed `actionSession`, dedicated Unix control socket |
+| `internal/config` | Offline validation of YAML, secrets, TLS chains, and storage isolation | Rejects YAML aliases/tags/nulls/duplicates; `O_RDONLY\|O_NONBLOCK` + `fstat` (no TOCTOU); enforces `0600`/`0640` on secrets & TLS key; clears secret byte buffers; distinct public/broker key separation |
+| `internal/haentity` | Device-agnostic HA `Entity` and `Snapshot` types | Decouples `homeassistant` transport from `device/climate` so future device types reuse one snapshot model |
+| `internal/device` | Closed immutable device registry & Yandex discovery preflight | Pure (no I/O); validates `config.ValidEntityID`; enforces 301-device and 5,000-byte response limits; generalized `Capability.Parameters`; computes per-device binding fingerprints excluding `name`/`room` |
+| `internal/device/climate` | Pure room climate sensor mapper & change tracker | Independent per-property priority fallback; exact pre/post-rounding bounds; aliases `haentity.Entity`/`Snapshot` |
 | `internal/device/thermostat` | Pure exact-decimal (`*big.Rat`) grid planner & monotonic limits | Intersects household + HA + persisted bounds; narrows immediately, never widens automatically; 64-byte numeric input cap |
-| `internal/homeassistant` | Scoped HA REST + `/api/websocket` stream + thermostat confirmation | `DisableKeepAlives: true` on REST (ADR-0003); pre-wire `serviceConn.Write` check after TLS handshake with `dispatch.RLock()` released before socket I/O; forward-compatible compact WS patches; permanent credential suspension on `401`/`auth_invalid` |
-| `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker across revocation, unlink, and grant replacement (ADR-0003); in-memory verified snapshot cache; strict `encoding/json/v2` decoding + zero-buffer section sizing; explicit `ctx` on all methods |
+| `internal/homeassistant` | Scoped HA REST + `/api/websocket` stream + thermostat confirmation | `DisableKeepAlives: true` on REST (ADR-0003); explicit `ActionHooks.AuthorizeStage` (no `context.WithValue` smuggling); zero import of `oauth`, `storage`, or `device/climate`; `serviceConn.Write` pre-wire handoff |
+| `internal/storage` | Paired `state.json` + `installation.json` persistence | Exclusive `flock` on separate `0700` dirs; two-phase `"revoking"` marker (ADR-0003); lossless `json.Number` projections; `PendingNotificationsFor` supporting both direct and Broker mapping fingerprints |
 | `internal/peeraddr` | Shared per-peer limits | Derives the IPv4 `/32` or IPv6 `/64` from the socket address for connections, requests and browser transactions. |
+| `internal/terminal` | Terminal detection | Verifies stdout/stdin TTY before `link` or interactive `confirm-limits` / `recover` prompts. |
 | `internal/oauth` | [Browser authorization](adr/0004-private-pairing.md) and [token families](adr/0005-oauth-token-families.md) | One process-local window with up to two transactions per peer and eight overall, or one pending code digest. A mutex serializes replacement, approval, expiry, consumption and shutdown. |
 | `internal/yandex` | Public HTTPS/1.1 transport, request bounds, and TLS reloader | HTTP/1.1 over TLS 1.2+; 64 KiB body + strict `json/v2` envelope checks; IPv6 `/64` + IPv4 `/32` rate/concurrency buckets; sanitized panic recovery (`public_panic`); HMAC-SHA-256 request IDs; 1-min TLS poll with retry |
-| `internal/app` | Composition root, HA monitor, private control socket, graceful drain | `os.Root`-anchored Unix socket (`control.sock`, `0600`); non-blocking 128-entry JSON log queue; 25s coordinated shutdown drain; mutex-protected approval persistence |
+| `internal/app` | Composition root, `deviceBackend` (direct HA & Broker), private control socket, graceful drain | Uniform `deviceBackend` interface across handlers/health/monitor; `os.Root`-anchored Unix socket (`control.sock`, `0600`, `os.SameFile`, 16-conn cap); non-blocking 128-entry JSON log queue; 25s coordinated shutdown drain |
 
 ### Browser authorization
 

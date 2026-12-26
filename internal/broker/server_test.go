@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerproto"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/tests/simulator"
@@ -293,9 +294,9 @@ func TestBrokerStreamCheckAndControlLifecycle(t *testing.T) {
 	if strings.Contains(string(checkBody), `"sources"`) {
 		t.Fatalf("/v1/check must NOT leak per-source HA diagnostics: %s", string(checkBody))
 	}
-	checkSnap, err := DecodeSnapshotFrame(checkBody)
+	checkSnap, err := brokerproto.DecodeSnapshotFrame(checkBody)
 	if err != nil || !checkSnap.Ready {
-		t.Fatalf("DecodeSnapshotFrame(/v1/check): snap=%+v err=%v", checkSnap, err)
+		t.Fatalf("brokerproto.DecodeSnapshotFrame(/v1/check): snap=%+v err=%v", checkSnap, err)
 	}
 
 	// Open /v1/stream and verify initial snapshot (no sources field!).
@@ -314,7 +315,7 @@ func TestBrokerStreamCheckAndControlLifecycle(t *testing.T) {
 	if strings.Contains(string(raw1), `"sources"`) {
 		t.Fatalf("/v1/stream must NEVER include sources field")
 	}
-	frame1, err := DecodeSnapshotFrame(raw1)
+	frame1, err := brokerproto.DecodeSnapshotFrame(raw1)
 	if err != nil || !frame1.Ready || len(frame1.Devices) != 2 {
 		t.Fatalf("initial stream frame invalid: frame=%+v err=%v", frame1, err)
 	}
@@ -357,7 +358,7 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 	instFP := env.broker.InstallationFP()
 	mapFP, _ := env.broker.MappingFP("living-thermostat")
 
-	runAction := func(val string, onPermit func(p PermitRequest) (allow bool, reason string, sendCancel bool, delay func())) ActionResultFrame {
+	runAction := func(val string, onPermit func(p brokerproto.PermitRequest) (allow bool, reason string, sendCancel bool, delay func())) brokerproto.ActionResultFrame {
 		t.Helper()
 		actx, acancel := context.WithTimeout(ctx, 5*time.Second)
 		defer acancel()
@@ -367,8 +368,8 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 		}
 		defer func() { _ = ws.CloseNow() }()
 
-		startRaw, _ := jsonv2.Marshal(ActionStart{
-			ProtocolVersion: ProtocolVersion,
+		startRaw, _ := jsonv2.Marshal(brokerproto.ActionStart{
+			ProtocolVersion: brokerproto.ProtocolVersion,
 			Type:            "action_start",
 			DeviceID:        "living-thermostat",
 			InstallationFP:  instFP,
@@ -386,9 +387,9 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read /v1/actions frame: %v", err)
 			}
-			sf, err := DecodeServerActionFrame(data)
+			sf, err := brokerproto.DecodeServerActionFrame(data)
 			if err != nil {
-				t.Fatalf("DecodeServerActionFrame: %v (raw=%s)", err, string(data))
+				t.Fatalf("brokerproto.DecodeServerActionFrame: %v (raw=%s)", err, string(data))
 			}
 			if sf.Result != nil {
 				return *sf.Result
@@ -401,7 +402,7 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 				_ = ws.Write(actx, websocket.MessageText, []byte(`{"type":"cancel"}`))
 				continue
 			}
-			repRaw, _ := jsonv2.Marshal(PermitReply{
+			repRaw, _ := jsonv2.Marshal(brokerproto.PermitReply{
 				Type:   "permit_reply",
 				Seq:    sf.Permit.Seq,
 				Allow:  allow,
@@ -414,10 +415,10 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 	}
 
 	// 1. Before confirm-limits: write MUST be refused with writes_locked and ZERO HA POSTs!
-	resLocked := runAction("21", func(PermitRequest) (bool, string, bool, func()) {
+	resLocked := runAction("21", func(brokerproto.PermitRequest) (bool, string, bool, func()) {
 		return true, "", false, nil
 	})
-	if resLocked.HandedOff || resLocked.Outcome != OutcomeNotSent || resLocked.ErrKind != ErrKindWritesLocked || resLocked.Code != "DEVICE_UNREACHABLE" {
+	if resLocked.HandedOff || resLocked.Outcome != brokerproto.OutcomeNotSent || resLocked.ErrKind != brokerproto.ErrKindWritesLocked || resLocked.Code != "DEVICE_UNREACHABLE" {
 		t.Fatalf("expected writes_locked / DEVICE_UNREACHABLE before confirm-limits, got %+v", resLocked)
 	}
 	if len(env.sim.Posts()) != 0 {
@@ -444,7 +445,7 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 		simulator.ClimateStateJSON("climate.living_thermostat", "heat", defaultClimateAttrs(21.0)),
 	))
 	var seenStages []homeassistant.DispatchStage
-	resOK := runAction("21", func(p PermitRequest) (bool, string, bool, func()) {
+	resOK := runAction("21", func(p brokerproto.PermitRequest) (bool, string, bool, func()) {
 		seenStages = append(seenStages, p.Stage)
 		if p.Stage == homeassistant.StageGDial {
 			assertCrashWriteCharge(t, env.cfg, env.clk.Now())
@@ -458,7 +459,7 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 		homeassistant.StageGDial,
 		homeassistant.StageGWrite,
 	}
-	if !resOK.HandedOff || resOK.Outcome != OutcomeDone || resOK.Target != "21" || len(env.sim.Posts()) != 1 || !slices.Equal(seenStages, wantStages) {
+	if !resOK.HandedOff || resOK.Outcome != brokerproto.OutcomeDone || resOK.Target != "21" || len(env.sim.Posts()) != 1 || !slices.Equal(seenStages, wantStages) {
 		t.Fatalf("expected successful write+confirming-G: res=%+v posts=%d stages=%v", resOK, len(env.sim.Posts()), seenStages)
 	}
 
@@ -497,19 +498,19 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 
 	// 4. Cancel frame at post_write cancels gwCtx while connCtx delivers action_result{handed_off: false}!
 	env.clk.Advance(time.Minute)
-	resCancel := runAction("22", func(p PermitRequest) (bool, string, bool, func()) {
+	resCancel := runAction("22", func(p brokerproto.PermitRequest) (bool, string, bool, func()) {
 		if p.Stage == homeassistant.StagePostWrite {
 			return false, "", true, nil
 		}
 		return true, "", false, nil
 	})
-	if resCancel.HandedOff || resCancel.Outcome != OutcomeNotSent || len(env.sim.Posts()) != 1 {
+	if resCancel.HandedOff || resCancel.Outcome != brokerproto.OutcomeNotSent || len(env.sim.Posts()) != 1 {
 		t.Fatalf("cancel at post_write must not send POST: res=%+v posts=%d", resCancel, len(env.sim.Posts()))
 	}
 
 	// 5. Delayed post_write permit past permitTTL is rejected inside PreWrite (0 POSTs, handed_off: false)!
 	env.clk.Advance(time.Minute)
-	resLate := runAction("22", func(p PermitRequest) (bool, string, bool, func()) {
+	resLate := runAction("22", func(p brokerproto.PermitRequest) (bool, string, bool, func()) {
 		if p.Stage == homeassistant.StagePostWrite {
 			return true, "", false, func() {
 				env.clk.Advance(200 * time.Millisecond) // exceeds 100ms permitTTL!
@@ -517,16 +518,16 @@ func TestBrokerConfirmLimitsAndInteractiveActionHandoff(t *testing.T) {
 		}
 		return true, "", false, nil
 	})
-	if resLate.HandedOff || resLate.Outcome != OutcomeNotSent || resLate.ErrKind != ErrKindDenied || len(env.sim.Posts()) != 1 {
+	if resLate.HandedOff || resLate.Outcome != brokerproto.OutcomeNotSent || resLate.ErrKind != brokerproto.ErrKindDenied || len(env.sim.Posts()) != 1 {
 		t.Fatalf("late post_write permit must be rejected in PreWrite: res=%+v posts=%d", resLate, len(env.sim.Posts()))
 	}
 
 	// 6. adapter_storage_invalid aborts ONLY that action and keeps Broker healthy (ADR-0007 §5.4.4)!
 	env.clk.Advance(time.Minute)
-	resAdapterInvalid := runAction("22", func(PermitRequest) (bool, string, bool, func()) {
-		return false, PermitReasonAdapterStorageInvalid, false, nil
+	resAdapterInvalid := runAction("22", func(brokerproto.PermitRequest) (bool, string, bool, func()) {
+		return false, brokerproto.PermitReasonAdapterStorageInvalid, false, nil
 	})
-	if resAdapterInvalid.HandedOff || resAdapterInvalid.ErrKind != ErrKindAdapterStorageInvalid {
+	if resAdapterInvalid.HandedOff || resAdapterInvalid.ErrKind != brokerproto.ErrKindAdapterStorageInvalid {
 		t.Fatalf("expected adapter_storage_invalid, got %+v", resAdapterInvalid)
 	}
 	if !env.broker.Health().Ready {
@@ -573,8 +574,8 @@ func TestBrokerHostilePostDialFloodAndClockJumpStreamClose(t *testing.T) {
 			acancel()
 			t.Fatalf("dial /v1/actions: %v", err)
 		}
-		startRaw, _ := jsonv2.Marshal(ActionStart{
-			ProtocolVersion: ProtocolVersion,
+		startRaw, _ := jsonv2.Marshal(brokerproto.ActionStart{
+			ProtocolVersion: brokerproto.ProtocolVersion,
 			Type:            "action_start",
 			DeviceID:        "living-thermostat",
 			InstallationFP:  instFP,
@@ -590,12 +591,12 @@ func TestBrokerHostilePostDialFloodAndClockJumpStreamClose(t *testing.T) {
 			if rerr != nil {
 				break
 			}
-			sf, perr := DecodeServerActionFrame(data)
+			sf, perr := brokerproto.DecodeServerActionFrame(data)
 			if perr != nil {
 				break
 			}
 			if sf.Result != nil {
-				if sf.Result.ErrKind == ErrKindRateLimited {
+				if sf.Result.ErrKind == brokerproto.ErrKindRateLimited {
 					rateLimited++
 				}
 				break
@@ -603,9 +604,9 @@ func TestBrokerHostilePostDialFloodAndClockJumpStreamClose(t *testing.T) {
 			allow := sf.Permit.Stage != homeassistant.StagePostWrite
 			reason := ""
 			if !allow {
-				reason = PermitReasonDenied
+				reason = brokerproto.PermitReasonDenied
 			}
-			repRaw, _ := jsonv2.Marshal(PermitReply{Type: "permit_reply", Seq: sf.Permit.Seq, Allow: allow, Reason: reason})
+			repRaw, _ := jsonv2.Marshal(brokerproto.PermitReply{Type: "permit_reply", Seq: sf.Permit.Seq, Allow: allow, Reason: reason})
 			_ = ws.Write(actx, websocket.MessageText, repRaw)
 		}
 		_ = ws.CloseNow()
@@ -676,8 +677,8 @@ func TestBrokerStoreFailureAfterPostLatchesFatal(t *testing.T) {
 	defer func() { _ = ws.CloseNow() }()
 
 	mapFP, _ := env.broker.MappingFP("living-thermostat")
-	startRaw, _ := jsonv2.Marshal(ActionStart{
-		ProtocolVersion: ProtocolVersion,
+	startRaw, _ := jsonv2.Marshal(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion,
 		Type:            "action_start",
 		DeviceID:        "living-thermostat",
 		InstallationFP:  env.broker.InstallationFP(),
@@ -689,13 +690,13 @@ func TestBrokerStoreFailureAfterPostLatchesFatal(t *testing.T) {
 	})
 	_ = ws.Write(actx, websocket.MessageText, startRaw)
 
-	var result ActionResultFrame
+	var result brokerproto.ActionResultFrame
 	for {
 		_, data, rerr := ws.Read(actx)
 		if rerr != nil {
 			t.Fatalf("read action frame: %v", rerr)
 		}
-		sf, perr := DecodeServerActionFrame(data)
+		sf, perr := brokerproto.DecodeServerActionFrame(data)
 		if perr != nil {
 			t.Fatalf("decode frame: %v", perr)
 		}
@@ -706,10 +707,10 @@ func TestBrokerStoreFailureAfterPostLatchesFatal(t *testing.T) {
 		if sf.Permit.Stage == homeassistant.StagePostWrite {
 			failDisk.Store(true)
 		}
-		repRaw, _ := jsonv2.Marshal(PermitReply{Type: "permit_reply", Seq: sf.Permit.Seq, Allow: true})
+		repRaw, _ := jsonv2.Marshal(brokerproto.PermitReply{Type: "permit_reply", Seq: sf.Permit.Seq, Allow: true})
 		_ = ws.Write(actx, websocket.MessageText, repRaw)
 	}
-	if !result.HandedOff || result.Outcome != OutcomeUncertain || result.ErrKind != ErrKindBrokerStorageInvalid {
+	if !result.HandedOff || result.Outcome != brokerproto.OutcomeUncertain || result.ErrKind != brokerproto.ErrKindBrokerStorageInvalid {
 		t.Fatalf("expected handed_off=true + broker_storage_invalid + uncertain: %+v", result)
 	}
 	select {
@@ -770,7 +771,7 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 	instFP := env.broker.InstallationFP()
 	mapFP, _ := env.broker.MappingFP("living-thermostat")
 
-	sendOneStart := func(as ActionStart) ActionResultFrame {
+	sendOneStart := func(as brokerproto.ActionStart) brokerproto.ActionResultFrame {
 		t.Helper()
 		actx, acancel := context.WithTimeout(ctx, 3*time.Second)
 		defer acancel()
@@ -785,9 +786,9 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read action_result: %v", err)
 		}
-		sf, err := DecodeServerActionFrame(data)
+		sf, err := brokerproto.DecodeServerActionFrame(data)
 		if err != nil || sf.Result == nil {
-			t.Fatalf("expected ActionResultFrame, got sf=%+v err=%v", sf, err)
+			t.Fatalf("expected brokerproto.ActionResultFrame, got sf=%+v err=%v", sf, err)
 		}
 		return *sf.Result
 	}
@@ -795,17 +796,17 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 	// Wrong installation_fp -> installation_changed.
 	badInst := instFP
 	badInst[0] ^= 0xff
-	if res := sendOneStart(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+	if res := sendOneStart(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
 		InstallationFP: badInst, MappingFP: mapFP, Capability: "devices.capabilities.range",
 		Instance: "temperature", Value: "21", BudgetMS: 1500,
-	}); res.ErrKind != ErrKindInstallationChanged {
+	}); res.ErrKind != brokerproto.ErrKindInstallationChanged {
 		t.Fatalf("expected installation_changed, got %+v", res)
 	}
 
 	// Unknown device -> DEVICE_NOT_FOUND.
-	if res := sendOneStart(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "synthetic-unknown-device-marker",
+	if res := sendOneStart(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "synthetic-unknown-device-marker",
 		InstallationFP: instFP, MappingFP: mapFP, Capability: "devices.capabilities.range",
 		Instance: "temperature", Value: "21", BudgetMS: 1500,
 	}); res.Code != "DEVICE_NOT_FOUND" {
@@ -813,8 +814,8 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 	}
 
 	// Climate sensor (not a thermostat) -> INVALID_ACTION.
-	if res := sendOneStart(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-climate",
+	if res := sendOneStart(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-climate",
 		InstallationFP: instFP, MappingFP: mapFP, Capability: "devices.capabilities.range",
 		Instance: "temperature", Value: "21", BudgetMS: 1500,
 	}); res.Code != "INVALID_ACTION" {
@@ -824,17 +825,17 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 	// Stale mapping_fp -> stale_mapping.
 	badMap := mapFP
 	badMap[0] ^= 0xff
-	if res := sendOneStart(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+	if res := sendOneStart(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
 		InstallationFP: instFP, MappingFP: badMap, Capability: "devices.capabilities.range",
 		Instance: "temperature", Value: "21", BudgetMS: 1500,
-	}); res.ErrKind != ErrKindStaleMapping {
+	}); res.ErrKind != brokerproto.ErrKindStaleMapping {
 		t.Fatalf("expected stale_mapping, got %+v", res)
 	}
 
 	// Unsupported capability -> INVALID_ACTION.
-	if res := sendOneStart(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+	if res := sendOneStart(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
 		InstallationFP: instFP, MappingFP: mapFP, Capability: "devices.capabilities.on_off",
 		Instance: "on", Value: "21", BudgetMS: 1500,
 	}); res.Code != "INVALID_ACTION" {
@@ -1051,7 +1052,7 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 		t.Fatalf("ControlPostConfirmLimits: %v", err)
 	}
 	mapFP, _ := env.broker.MappingFP("living-thermostat")
-	runSimple := func(val string) ActionResultFrame {
+	runSimple := func(val string) brokerproto.ActionResultFrame {
 		actx, acancel := context.WithTimeout(ctx, 5*time.Second)
 		defer acancel()
 		aws, _, err := env.dialWS(t, actx, "/v1/actions", leaf2.tlsCert)
@@ -1059,8 +1060,8 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 			t.Fatalf("dial /v1/actions: %v", err)
 		}
 		defer func() { _ = aws.CloseNow() }()
-		startRaw, _ := jsonv2.Marshal(ActionStart{
-			ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+		startRaw, _ := jsonv2.Marshal(brokerproto.ActionStart{
+			ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
 			InstallationFP: env.broker.InstallationFP(), MappingFP: mapFP,
 			Capability: "devices.capabilities.range", Instance: "temperature",
 			Value: json.Number(val), BudgetMS: 1500,
@@ -1071,20 +1072,20 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 			if rerr != nil {
 				t.Fatalf("read action frame: %v", rerr)
 			}
-			sf, perr := DecodeServerActionFrame(data)
+			sf, perr := brokerproto.DecodeServerActionFrame(data)
 			if perr != nil {
 				t.Fatalf("decode: %v", perr)
 			}
 			if sf.Result != nil {
 				return *sf.Result
 			}
-			rep, _ := jsonv2.Marshal(PermitReply{Type: "permit_reply", Seq: sf.Permit.Seq, Allow: true})
+			rep, _ := jsonv2.Marshal(brokerproto.PermitReply{Type: "permit_reply", Seq: sf.Permit.Seq, Allow: true})
 			_ = aws.Write(actx, websocket.MessageText, rep)
 		}
 	}
 	env.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusInternalServerError, ""))
 	r1 := runSimple("21")
-	if !r1.HandedOff || r1.Outcome != OutcomeUncertain {
+	if !r1.HandedOff || r1.Outcome != brokerproto.OutcomeUncertain {
 		t.Fatalf("expected uncertain on 500 POST: %+v", r1)
 	}
 	env.clk.Advance(time.Minute)
@@ -1092,7 +1093,7 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 		simulator.ClimateStateJSON("climate.living_thermostat", "heat", defaultClimateAttrs(21.0)),
 	))
 	r2 := runSimple("21")
-	if r2.HandedOff || r2.Outcome != OutcomeDone || r2.Target != "21" {
+	if r2.HandedOff || r2.Outcome != brokerproto.OutcomeDone || r2.Target != "21" {
 		t.Fatalf("expected G0+no-op done with handed_off=false: %+v", r2)
 	}
 
@@ -1117,8 +1118,8 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /v1/actions for seq mismatch: %v", err)
 	}
-	startRaw, _ := jsonv2.Marshal(ActionStart{
-		ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+	startRaw, _ := jsonv2.Marshal(brokerproto.ActionStart{
+		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
 		InstallationFP: env.broker.InstallationFP(), MappingFP: mapFP,
 		Capability: "devices.capabilities.range", Instance: "temperature",
 		Value: json.Number("22"), BudgetMS: 1500,
@@ -1128,7 +1129,7 @@ func TestBrokerControlValidationStreamLimitsAndConnExpiryTimer(t *testing.T) {
 		t.Fatalf("read first permit: %v", err)
 	}
 	// Send wrong seq (999) -> Broker rejects & aborts action cleanly with 0 POSTs.
-	badRep, _ := jsonv2.Marshal(PermitReply{Type: "permit_reply", Seq: 999, Allow: true})
+	badRep, _ := jsonv2.Marshal(brokerproto.PermitReply{Type: "permit_reply", Seq: 999, Allow: true})
 	_ = aws.Write(actx, websocket.MessageText, badRep)
 	_, _, _ = aws.Read(actx)
 	_ = aws.CloseNow()
@@ -1417,6 +1418,9 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 		{
 			name: "peer_revoked_before_prewrite",
 			trigger: func(env *e2eBrokerEnv) func() {
+				// Hold controlMu so background PruneExpired cannot sever the WS
+				// before PreWrite runs; simulate RevokeClient step 1 removing the
+				// peer in memory right after authorize(post_write) passed.
 				env.broker.trust.controlMu.Lock()
 				cur := env.broker.trust.Snapshot()
 				env.broker.trust.trust.Store(&TrustSnapshot{
@@ -1427,11 +1431,12 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 				})
 				return func() { env.broker.trust.controlMu.Unlock() }
 			},
-			wantErrKind: ErrKindDenied,
+			wantErrKind: brokerproto.ErrKindDenied,
 		},
 		{
 			name: "write_budget_exhausted_before_prewrite",
 			trigger: func(env *e2eBrokerEnv) func() {
+				// Exhaust the write bucket between StagePostDial CanWrite and PreWrite ConsumeWrite.
 				drained := false
 				for i := 0; i < 64; i++ {
 					if _, ok := env.broker.limits.ConsumeWrite("living-thermostat"); !ok {
@@ -1444,7 +1449,7 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 				}
 				return func() {}
 			},
-			wantErrKind: ErrKindRateLimited,
+			wantErrKind: brokerproto.ErrKindRateLimited,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1472,8 +1477,8 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 				t.Fatalf("dial /v1/actions: %v", err)
 			}
 			defer ws.CloseNow()
-			startRaw, _ := jsonv2.Marshal(ActionStart{
-				ProtocolVersion: ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
+			startRaw, _ := jsonv2.Marshal(brokerproto.ActionStart{
+				ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-thermostat",
 				InstallationFP: env.broker.InstallationFP(), MappingFP: mapFP,
 				Capability: "devices.capabilities.range", Instance: "temperature",
 				Value: json.Number("22"), BudgetMS: 1500,
@@ -1487,15 +1492,15 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 					release()
 				}
 			}()
-			var result *ActionResultFrame
+			var result *brokerproto.ActionResultFrame
 			for {
 				_, raw, err := ws.Read(ctx)
 				if err != nil {
 					t.Fatalf("ws.Read: %v", err)
 				}
-				frame, err := DecodeServerActionFrame(raw)
+				frame, err := brokerproto.DecodeServerActionFrame(raw)
 				if err != nil {
-					t.Fatalf("DecodeServerActionFrame: %v", err)
+					t.Fatalf("brokerproto.DecodeServerActionFrame: %v", err)
 				}
 				if frame.Result != nil {
 					result = frame.Result
@@ -1504,7 +1509,7 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 				if frame.Permit.Stage == homeassistant.StagePostWrite {
 					release = tc.trigger(env)
 				}
-				rep, _ := jsonv2.Marshal(PermitReply{Type: "permit_reply", Seq: frame.Permit.Seq, Allow: true})
+				rep, _ := jsonv2.Marshal(brokerproto.PermitReply{Type: "permit_reply", Seq: frame.Permit.Seq, Allow: true})
 				if err := ws.Write(ctx, websocket.MessageText, rep); err != nil {
 					t.Fatal(err)
 				}

@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/broker"
+	"github.com/miron4dev/alisa-ha-adapter/internal/brokerclient"
 	"github.com/miron4dev/alisa-ha-adapter/internal/config"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
@@ -370,14 +371,14 @@ devices:
 	if err != nil {
 		t.Fatalf("adapter storage.Open: %v", err)
 	}
-	aBC, err := broker.NewClient(aCfg.Broker, broker.ClientOptions{
+	aBC, err := brokerclient.New(aCfg.Broker, brokerclient.ClientOptions{
 		Now:          clk.Now,
 		DrainWait:    150 * time.Millisecond,
 		PingInterval: 100 * time.Millisecond,
 		PongTimeout:  200 * time.Millisecond,
 	})
 	if err != nil {
-		t.Fatalf("broker.NewClient: %v", err)
+		t.Fatalf("brokerclient.New: %v", err)
 	}
 	aCtrlDir, err := lockControl()
 	if err != nil {
