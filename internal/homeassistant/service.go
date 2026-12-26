@@ -11,10 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
-	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
-	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 // DispatchStage identifies which checkpoint of a thermostat action is being
@@ -33,25 +31,12 @@ const (
 	StageGWrite    DispatchStage = "g_write"
 )
 
-type stageKey struct{}
-
-func withStage(ctx context.Context, stage DispatchStage) context.Context {
-	if stage == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, stageKey{}, stage)
-}
-
-// StageFromContext returns the DispatchStage associated with an Authorize call,
-// or empty when invoked outside a staged thermostat action.
-func StageFromContext(ctx context.Context) DispatchStage {
-	stage, _ := ctx.Value(stageKey{}).(DispatchStage)
-	return stage
-}
-
 // ActionHooks supplies optional cross-process guard callbacks used by the HA
 // Broker. Zero-value ActionHooks preserves direct v1 behavior identically.
 type ActionHooks struct {
+	// AuthorizeStage, when non-nil, serializes each checkpoint with explicit
+	// DispatchStage visibility instead of smuggling stages via context values.
+	AuthorizeStage func(ctx context.Context, stage DispatchStage, check func() error) error
 	// PreWrite runs while stream.dispatch.RLock() is held, after HA currency
 	// and thermostat preWire checks and immediately before marking POST handoff.
 	// It must not perform I/O or acquire locks that can conflict with dispatch.
@@ -65,17 +50,31 @@ type ActionHooks struct {
 // caller binds it to the request's original bearer through oauth.Service.Dispatch.
 type Authorize func(context.Context, func() error) error
 
-// Keep only known authorization failures. Neither a wrapped transport
-// error nor an arbitrary cancellation cause is safe to return to a caller.
+// safeBoundaryError is implemented by sanitized caller-owned sentinels (such as
+// oauth.ErrDenied and storage.ErrInvalid) that must survive net/http wrapping
+// and context cancellation without coupling homeassistant to auth/storage packages.
+type safeBoundaryError interface {
+	error
+	SafeTransportBoundary()
+}
+
+// Keep only known sanitized authorization/storage sentinels. Neither a wrapped
+// transport error nor an arbitrary cancellation cause is safe to return.
 func authorizationFailure(err error) error {
-	switch {
-	case errors.Is(err, storage.ErrInvalid):
-		return storage.ErrInvalid
-	case errors.Is(err, oauth.ErrDenied):
-		return oauth.ErrDenied
-	default:
-		return nil
+	var target safeBoundaryError
+	if errors.As(err, &target) {
+		return target
 	}
+	return nil
+}
+
+func authorizeStage(ctx context.Context, authorize Authorize, hooks ActionHooks, stage DispatchStage, check func() error) error {
+	if hooks.AuthorizeStage != nil {
+		return Authorize(func(c context.Context, fn func() error) error {
+			return hooks.AuthorizeStage(c, stage, fn)
+		}).check(ctx, check)
+	}
+	return authorize.check(ctx, check)
 }
 
 func (authorize Authorize) check(ctx context.Context, check func() error) error {
@@ -102,7 +101,7 @@ func (authorize Authorize) check(ctx context.Context, check func() error) error 
 // The caller must confirm the target separately and never treat this result
 // as an update to the live snapshot.
 type ServiceResult struct {
-	Changed   *climate.Entity
+	Changed   *haentity.Entity
 	handedOff bool
 	rejected  bool
 }
@@ -119,7 +118,7 @@ func (c *Client) setTemperature(ctx context.Context, deviceID string, plan therm
 
 func (c *Client) setTemperatureWithHooks(ctx context.Context, deviceID string, plan thermostat.Plan, basis Snapshot, authorize Authorize, preWire func() error, hooks ActionHooks) (ServiceResult, error) {
 	d, err := c.registry.Lookup(deviceID)
-	if err != nil || authorize == nil {
+	if err != nil || (authorize == nil && hooks.AuthorizeStage == nil) {
 		return ServiceResult{}, ErrDenied
 	}
 	write, ok := plan.WriteFor(d)
@@ -136,11 +135,10 @@ func (c *Client) setTemperatureWithHooks(ctx context.Context, deviceID string, p
 		basis:      basis,
 		entity:     write.EntityID,
 		authorize:  authorize,
+		hooks:      hooks,
 		preWire:    preWire,
 		dialStage:  StagePostDial,
 		writeStage: StagePostWrite,
-		hook:       hooks.PreWrite,
-		onHandoff:  hooks.OnHandoff,
 	}
 	// A completed POST can narrow the range even on cancellation. The action
 	// checks its shared deadline when finalizing the result.
@@ -175,11 +173,10 @@ type actionGuard struct {
 	basis      Snapshot
 	entity     string
 	authorize  Authorize
+	hooks      ActionHooks
 	preWire    func() error
 	dialStage  DispatchStage
 	writeStage DispatchStage
-	hook       func(DispatchStage) error
-	onHandoff  func()
 	handedOff  atomic.Bool
 	refusal    atomic.Pointer[error]
 	rejected   bool
@@ -189,7 +186,7 @@ type actionGuard struct {
 // depends on a planned snapshot. Reads validate the returned evidence
 // against the live stream, retaining even late bounds that narrow approval.
 func (g *actionGuard) check(ctx context.Context, stage DispatchStage, handoff bool) error {
-	return g.authorize.check(withStage(ctx, stage), func() error {
+	return authorizeStage(ctx, g.authorize, g.hooks, stage, func() error {
 		g.client.stream.dispatch.RLock()
 		defer g.client.stream.dispatch.RUnlock()
 		if err := ctx.Err(); err != nil {
@@ -206,8 +203,8 @@ func (g *actionGuard) check(ctx context.Context, stage DispatchStage, handoff bo
 				return err
 			}
 		}
-		if g.hook != nil {
-			if err := g.hook(stage); err != nil {
+		if g.hooks.PreWrite != nil {
+			if err := g.hooks.PreWrite(stage); err != nil {
 				return err
 			}
 		}
@@ -217,8 +214,8 @@ func (g *actionGuard) check(ctx context.Context, stage DispatchStage, handoff bo
 		}
 		if handoff {
 			g.handedOff.Store(true)
-			if g.onHandoff != nil {
-				g.onHandoff()
+			if g.hooks.OnHandoff != nil {
+				g.hooks.OnHandoff()
 			}
 		}
 		return nil

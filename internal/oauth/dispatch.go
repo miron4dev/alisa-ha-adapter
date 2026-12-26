@@ -3,14 +3,18 @@ package oauth
 import (
 	"context"
 	"encoding/json/v2"
-	"errors"
 	"net/http"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/storage"
 )
 
+type boundaryError string
+
+func (e boundaryError) Error() string        { return string(e) }
+func (boundaryError) SafeTransportBoundary() {}
+
 // ErrDenied means no handoff was authorized.
-var ErrDenied = errors.New("link authorization denied")
+var ErrDenied error = boundaryError("link authorization denied")
 
 // Dispatch serializes each write, cached reply or callback attempt with
 // revocation and rotation. Call it after waiting, including on every retry.

@@ -19,11 +19,11 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 	// 1. PreWrite denial on post_write aborts before socket write (0 POST, HandedOff=false).
 	var seen []homeassistant.DispatchStage
 	var handoffs atomic.Int32
-	auth := func(ctx context.Context, check func() error) error {
-		seen = append(seen, homeassistant.StageFromContext(ctx))
-		return check()
-	}
 	hooks := homeassistant.ActionHooks{
+		AuthorizeStage: func(_ context.Context, stage homeassistant.DispatchStage, check func() error) error {
+			seen = append(seen, stage)
+			return check()
+		},
 		PreWrite: func(stage homeassistant.DispatchStage) error {
 			if stage == homeassistant.StagePostWrite {
 				return thermostat.ErrUnavailable
@@ -32,7 +32,7 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 		},
 		OnHandoff: func() { handoffs.Add(1) },
 	}
-	res := h.client.ExecuteThermostatActionWithHooks(context.Background(), auth, hooks, heaterID, absReq("21"))
+	res := h.client.ExecuteThermostatActionWithHooks(context.Background(), nil, hooks, heaterID, absReq("21"))
 	expectOutcome(t, res, homeassistant.OutcomeNotSent, "DEVICE_UNREACHABLE")
 	if res.HandedOff {
 		t.Fatalf("expected HandedOff=false when PreWrite rejected post_write")
@@ -54,7 +54,7 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 	h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse("[]"))
 	h.sim.Queue(http.MethodGet, "/api/states/"+heaterEntity, simulator.JSONResponse(simulator.ClimateStateJSON(heaterEntity, "heat", map[string]any{"temperature": 21})))
 	hooks.PreWrite = func(homeassistant.DispatchStage) error { return nil }
-	res = h.client.ExecuteThermostatActionWithHooks(context.Background(), auth, hooks, heaterID, absReq("21"))
+	res = h.client.ExecuteThermostatActionWithHooks(context.Background(), nil, hooks, heaterID, absReq("21"))
 	expectOutcome(t, res, homeassistant.OutcomeDone, "")
 	if !res.HandedOff || handoffs.Load() != 1 {
 		t.Fatalf("HandedOff=%v handoffs=%d, want true/1", res.HandedOff, handoffs.Load())
@@ -72,7 +72,7 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 
 	// 3. Ambiguous follow-up triggers g0_dial and g0_write, then noop rejected by PreWrite.
 	h.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.StatusResponse(http.StatusInternalServerError, ""))
-	res = h.client.ExecuteThermostatActionWithHooks(context.Background(), auth, hooks, heaterID, absReq("22"))
+	res = h.client.ExecuteThermostatActionWithHooks(context.Background(), nil, hooks, heaterID, absReq("22"))
 	expectOutcome(t, res, homeassistant.OutcomeUncertain, "INTERNAL_ERROR")
 	if !res.HandedOff || handoffs.Load() != 2 {
 		t.Fatalf("expected HandedOff=true on 500 after handoff, got %v / %d", res.HandedOff, handoffs.Load())
@@ -86,7 +86,7 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 		}
 		return nil
 	}
-	res = h.client.ExecuteThermostatActionWithHooks(context.Background(), auth, hooks, heaterID, absReq("21"))
+	res = h.client.ExecuteThermostatActionWithHooks(context.Background(), nil, hooks, heaterID, absReq("21"))
 	expectOutcome(t, res, homeassistant.OutcomeNotSent, "DEVICE_UNREACHABLE")
 	if res.HandedOff {
 		t.Fatalf("expected HandedOff=false on rejected noop")
@@ -110,6 +110,7 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		hooksBlock := homeassistant.ActionHooks{
+			AuthorizeStage: hooks.AuthorizeStage,
 			PreWrite: func(stage homeassistant.DispatchStage) error {
 				if stage == homeassistant.StagePostWrite {
 					close(inPreWrite)
@@ -119,7 +120,7 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 			},
 			OnHandoff: func() { handoffs.Add(1) },
 		}
-		r := h.client.ExecuteThermostatActionWithHooks(context.Background(), auth, hooksBlock, heaterID, absReq("22"))
+		r := h.client.ExecuteThermostatActionWithHooks(context.Background(), nil, hooksBlock, heaterID, absReq("22"))
 		expectOutcome(t, r, homeassistant.OutcomeDone, "")
 	})
 	<-inPreWrite
@@ -137,8 +138,5 @@ func TestActionHooksStagesAndPreWrite(t *testing.T) {
 	wg.Wait()
 	if handoffs.Load() != 3 {
 		t.Fatalf("handoffs=%d, want 3", handoffs.Load())
-	}
-	if got := homeassistant.StageFromContext(context.Background()); got != "" {
-		t.Fatalf("StageFromContext(bg)=%q, want empty", got)
 	}
 }

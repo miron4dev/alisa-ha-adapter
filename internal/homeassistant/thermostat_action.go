@@ -7,8 +7,8 @@ import (
 	"maps"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
-	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 // ActionOutcome separates whether a write may have reached HA from the public
@@ -152,7 +152,7 @@ func (c *Client) ExecuteThermostatActionWithHooks(ctx context.Context, authorize
 	}
 
 	ts := c.stream.thermostats[entity]
-	if authorize == nil {
+	if authorize == nil && hooks.AuthorizeStage == nil {
 		return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(ErrDenied), Approval: ts.currentApproval(), Err: ErrDenied}
 	}
 	if err := ctx.Err(); err != nil {
@@ -178,7 +178,7 @@ func (c *Client) ExecuteThermostatActionWithHooks(ctx context.Context, authorize
 	case <-ctx.Done():
 		return ActionResult{Outcome: OutcomeNotSent, Code: "DEVICE_BUSY", Approval: ts.currentApproval(), Err: ctx.Err()}
 	}
-	if err := authorize.check(withStage(ctx, StageQueued), ctx.Err); err != nil {
+	if err := authorizeStage(ctx, authorize, hooks, StageQueued, ctx.Err); err != nil {
 		return ActionResult{Outcome: OutcomeNotSent, Code: actionErrorCode(err), Approval: ts.currentApproval(), Err: err}
 	}
 
@@ -196,7 +196,7 @@ func (c *Client) ExecuteThermostatActionWithHooks(ctx context.Context, authorize
 		// Recheck currency, eligibility and approved limits atomically with
 		// snapshot publication before returning no-op DONE.
 		var appr thermostat.Approval
-		err := authorize.check(withStage(ctx, StageNoOp), func() error {
+		err := authorizeStage(ctx, authorize, hooks, StageNoOp, func() error {
 			c.stream.dispatch.RLock()
 			defer c.stream.dispatch.RUnlock()
 			ts.mu.Lock()
@@ -361,9 +361,9 @@ func (c *Client) planThermostatAction(ctx context.Context, authorize Authorize, 
 	readEntity, err := c.readState(ctx, entity, &actionGuard{
 		client:     c,
 		authorize:  authorize,
+		hooks:      hooks,
 		dialStage:  StageG0Dial,
 		writeStage: StageG0Write,
-		hook:       hooks.PreWrite,
 	})
 
 	// Validate the read and update eligibility as one operation relative to
@@ -436,7 +436,7 @@ func (c *Client) planThermostatAction(ctx context.Context, authorize Authorize, 
 // verifies that no eligibility, mode, or grid contradiction occurred. It also
 // reports whether the REST entity confirms plan.Target and whether the live
 // stream still allows REST confirmation without a concurrent WS conflict.
-func (c *Client) inspectRestEvidence(entity string, ts *thermostatState, basis thermostatBasis, restEntity *climate.Entity, plan thermostat.Plan, expectedMode string, w *activeWrite) (restMatched, wsMatchedNow bool, err error) {
+func (c *Client) inspectRestEvidence(entity string, ts *thermostatState, basis thermostatBasis, restEntity *haentity.Entity, plan thermostat.Plan, expectedMode string, w *activeWrite) (restMatched, wsMatchedNow bool, err error) {
 	c.stream.dispatch.RLock()
 	defer c.stream.dispatch.RUnlock()
 	ts.mu.Lock()
@@ -493,11 +493,11 @@ func (c *Client) validateWriteLocked(entity string, ts *thermostatState, basis t
 	return nil
 }
 
-func (c *Client) confirmThermostatWrite(ctx context.Context, authorize Authorize, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *climate.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
+func (c *Client) confirmThermostatWrite(ctx context.Context, authorize Authorize, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *haentity.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
 	return c.confirmThermostatWriteWithHooks(ctx, authorize, ActionHooks{}, entity, ts, basis, plan, expectedMode, changed, w)
 }
 
-func (c *Client) confirmThermostatWriteWithHooks(ctx context.Context, authorize Authorize, hooks ActionHooks, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *climate.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
+func (c *Client) confirmThermostatWriteWithHooks(ctx context.Context, authorize Authorize, hooks ActionHooks, entity string, ts *thermostatState, basis thermostatBasis, plan thermostat.Plan, expectedMode string, changed *haentity.Entity, w *activeWrite) (ActionOutcome, confirmSource, error) {
 	checkLive := func() (ws wsReport, err error) {
 		c.stream.dispatch.RLock()
 		defer c.stream.dispatch.RUnlock()
@@ -536,7 +536,7 @@ func (c *Client) confirmThermostatWriteWithHooks(ctx context.Context, authorize 
 	defer cancelRead()
 
 	type readResult struct {
-		entity climate.Entity
+		entity haentity.Entity
 		err    error
 	}
 	readDone := make(chan readResult, 1)
@@ -544,9 +544,9 @@ func (c *Client) confirmThermostatWriteWithHooks(ctx context.Context, authorize 
 		e, rerr := c.readState(readCtx, entity, &actionGuard{
 			client:     c,
 			authorize:  authorize,
+			hooks:      hooks,
 			dialStage:  StageGDial,
 			writeStage: StageGWrite,
-			hook:       hooks.PreWrite,
 		})
 		readDone <- readResult{entity: e, err: rerr}
 	}()

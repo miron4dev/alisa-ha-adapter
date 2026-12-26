@@ -6,8 +6,8 @@ import (
 	"sync"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
-	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 // maxReplayEchoes bounds per-subscription tracking of previously sent or
@@ -110,7 +110,7 @@ func (ts *thermostatState) restoreApproval(a thermostat.Approval) error {
 	return nil
 }
 
-func celsiusSnapshot(e *climate.Entity) thermostat.Snapshot {
+func celsiusSnapshot(e *haentity.Entity) thermostat.Snapshot {
 	if e == nil {
 		return thermostat.Snapshot{}
 	}
@@ -122,7 +122,7 @@ func celsiusSnapshot(e *climate.Entity) thermostat.Snapshot {
 	}
 }
 
-func strictFullSnapshot(e *climate.Entity) thermostat.Snapshot {
+func strictFullSnapshot(e *haentity.Entity) thermostat.Snapshot {
 	if e == nil {
 		return thermostat.Snapshot{}
 	}
@@ -139,7 +139,7 @@ func strictFullSnapshot(e *climate.Entity) thermostat.Snapshot {
 // optional metadata from the live compatible snapshot of the same subscription.
 // Explicit null or invalid REST fields always overwrite the live snapshot, and
 // attributes.temperature is never inherited from the live snapshot.
-func mergePartialREST(live, rest *climate.Entity) thermostat.Snapshot {
+func mergePartialREST(live, rest *haentity.Entity) thermostat.Snapshot {
 	attrs := make(map[string]json.RawMessage)
 	if live != nil {
 		maps.Copy(attrs, live.Attributes)

@@ -301,7 +301,9 @@ func (b *Broker) Health() HealthReport {
 func (b *Broker) buildSources(s *climate.Snapshot) []SourceStatus {
 	var out []SourceStatus
 	for _, d := range b.reg.Devices() {
-		if entity, limits, ok := d.Thermostat(); ok {
+		switch d.Type() {
+		case device.Thermostat:
+			entity, limits, _ := d.Thermostat()
 			fault := "missing_entity"
 			if e, present := s.Entities[entity]; present {
 				view := thermostat.Snapshot{Current: true, State: e.State, Attributes: e.Attributes, Unit: s.TemperatureUnit}
@@ -320,16 +322,16 @@ func (b *Broker) buildSources(s *climate.Snapshot) []SourceStatus {
 				fault = haFaultCode(err)
 			}
 			out = append(out, SourceStatus{Device: d.ID(), Property: device.Temperature, Role: "target", Entity: entity, Attribute: "temperature", Selected: fault == "", Fault: fault})
-			continue
-		}
-		_, sels := climate.Map(d, s)
-		for _, sel := range sels {
-			for i, src := range sel.Sources {
-				role := "primary"
-				if i != 0 {
-					role = "fallback"
+		case device.ClimateSensor:
+			_, sels := climate.Map(d, s)
+			for _, sel := range sels {
+				for i, src := range sel.Sources {
+					role := "primary"
+					if i != 0 {
+						role = "fallback"
+					}
+					out = append(out, SourceStatus{Device: d.ID(), Property: sel.Property, Role: role, Entity: src.Selector.Entity, Attribute: src.Selector.Attribute, Selected: sel.Winner == i, Fault: haFaultCode(src.Err)})
 				}
-				out = append(out, SourceStatus{Device: d.ID(), Property: sel.Property, Role: role, Entity: src.Selector.Entity, Attribute: src.Selector.Attribute, Selected: sel.Winner == i, Fault: haFaultCode(src.Err)})
 			}
 		}
 	}

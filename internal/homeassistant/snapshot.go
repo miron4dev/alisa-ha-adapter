@@ -1,20 +1,19 @@
 package homeassistant
 
 import (
-	"bytes"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"maps"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
-	"github.com/miron4dev/alisa-ha-adapter/internal/device/climate"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 // Snapshot is immutable. Its zero value represents a disconnected stream.
 // A retained snapshot describes one event, not necessarily the latest one.
 type Snapshot struct {
 	generation int64
-	entities   map[string]*climate.Entity
+	entities   map[string]*haentity.Entity
 	revs       map[string]uint64      // monotonic control-field revision per entity
 	events     map[string]entityEvent // semantic summary of entities touched in this event
 }
@@ -23,30 +22,29 @@ type Snapshot struct {
 func (s Snapshot) Generation() int64 { return s.generation }
 
 // Entity returns a private copy, including all raw attribute bytes.
-func (s Snapshot) Entity(id string) (climate.Entity, bool) {
+func (s Snapshot) Entity(id string) (haentity.Entity, bool) {
 	e := s.entities[id]
 	if e == nil {
-		return climate.Entity{}, false
+		return haentity.Entity{}, false
 	}
-	attrs := make(fields, len(e.Attributes))
-	for k, v := range e.Attributes {
-		attrs[k] = bytes.Clone(v)
-	}
-	return climate.Entity{State: e.State, Attributes: attrs}, true
+	return e.Clone(), true
 }
 
-// Climate gives the mapper an isolated view. The caller supplies the
-// installation unit verified for this connection, never an assumed default.
-func (s Snapshot) Climate(unit string) *climate.Snapshot {
+// View gives any device mapper an isolated, device-agnostic HA snapshot.
+// The caller supplies the installation unit verified for this connection.
+func (s Snapshot) View(unit string) *haentity.Snapshot {
 	if s.entities == nil {
 		return nil
 	}
-	entities := make(map[string]climate.Entity, len(s.entities))
+	entities := make(map[string]haentity.Entity, len(s.entities))
 	for id := range s.entities {
 		entities[id], _ = s.Entity(id)
 	}
-	return &climate.Snapshot{TemperatureUnit: unit, Entities: entities}
+	return &haentity.Snapshot{TemperatureUnit: unit, Entities: entities}
 }
+
+// Climate returns the isolated snapshot view for the climate mapper.
+func (s Snapshot) Climate(unit string) *haentity.Snapshot { return s.View(unit) }
 
 // apply builds the whole next snapshot before publication. A nil previous
 // snapshot requires a full "a" event. A configured entity absent from it is
@@ -58,7 +56,7 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 	}
 	next := &Snapshot{
 		generation: generation,
-		entities:   make(map[string]*climate.Entity),
+		entities:   make(map[string]*haentity.Entity),
 		revs:       make(map[string]uint64),
 		events:     make(map[string]entityEvent),
 	}
@@ -99,7 +97,7 @@ func apply(reg *device.Registry, previous *Snapshot, generation int64, data json
 				next.events[id] = entityEvent{controlChanged: true, targetReported: true}
 				continue
 			}
-			var base *climate.Entity
+			var base *haentity.Entity
 			if op == "c" {
 				base = next.entities[id]
 				if base == nil {

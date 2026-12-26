@@ -559,7 +559,9 @@ func (b *Broker) publishSnapshot(snap homeassistant.Snapshot, unit, fault string
 			Type:      d.Type(),
 			MappingFP: b.mappingFPs[d.ID()],
 		}
-		if entity, limits, ok := d.Thermostat(); ok {
+		switch d.Type() {
+		case device.Thermostat:
+			entity, limits, _ := d.Thermostat()
 			tv := &ThermostatView{}
 			if appr, hasAppr := b.ha.ThermostatApproval(d.ID()); hasAppr {
 				tv.Approval = ToWireApproval(appr)
@@ -589,7 +591,7 @@ func (b *Broker) publishSnapshot(snap homeassistant.Snapshot, unit, fault string
 				}
 			}
 			sd.Thermostat = tv
-		} else {
+		case device.ClimateSensor:
 			st, _ := climate.Map(d, live)
 			if st.Online() {
 				sd.Online = true
@@ -1046,8 +1048,7 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 		resv.Release()
 	}()
 
-	authorize := func(stageCtx context.Context, check func() error) error {
-		stage := homeassistant.StageFromContext(stageCtx)
+	authorize := func(stageCtx context.Context, stage homeassistant.DispatchStage, check func() error) error {
 		if reason := b.trust.CheckPeerAuthorized(peer); reason != ReasonOK {
 			b.audit.Refusal(reason)
 			setErrKind(ErrKindDenied)
@@ -1168,6 +1169,7 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 	var handed atomic.Bool
 
 	hooks := homeassistant.ActionHooks{
+		AuthorizeStage: authorize,
 		PreWrite: func(stage homeassistant.DispatchStage) error {
 			if reason := b.trust.CheckPeerAuthorized(peer); reason != ReasonOK {
 				b.audit.Refusal(reason)
@@ -1214,7 +1216,7 @@ func (b *Broker) handleAction(w http.ResponseWriter, r *http.Request) {
 
 	res := func() homeassistant.ActionResult {
 		defer b.trust.trackAction(peer.SPKI, &handed)()
-		return b.ha.ExecuteThermostatActionWithHooks(gwCtx, authorize, hooks, start.DeviceID, req)
+		return b.ha.ExecuteThermostatActionWithHooks(gwCtx, nil, hooks, start.DeviceID, req)
 	}()
 
 	saveCtx, stopSave := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)

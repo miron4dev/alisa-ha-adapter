@@ -90,7 +90,9 @@ func check(ha config.HomeAssistant, reg *device.Registry, stdout, stderr io.Writ
 		}
 	}
 	for _, d := range reg.Devices() {
-		if id, limits, ok := d.Thermostat(); ok {
+		switch d.Type() {
+		case device.Thermostat:
+			id, limits, _ := d.Thermostat()
 			label := fmt.Sprintf("%s target %s.temperature", d.ID(), id)
 			if failure := s.failure(id, true); failure != nil {
 				report(label, failure)
@@ -102,27 +104,27 @@ func check(ha config.HomeAssistant, reg *device.Registry, stdout, stderr io.Writ
 				label += fmt.Sprintf(" effective range %s–%s °C, step %s (configured %s–%s)", r.Min, r.Max, r.Precision, limits.Min, limits.Max)
 			}
 			report(label, err)
-			continue
-		}
-		_, selections := climate.Map(d, &s.Snapshot)
-		for _, sel := range selections {
-			for i, src := range sel.Sources {
-				role := "primary"
-				if i > 0 {
-					role = "fallback"
+		case device.ClimateSensor:
+			_, selections := climate.Map(d, &s.Snapshot)
+			for _, sel := range selections {
+				for i, src := range sel.Sources {
+					role := "primary"
+					if i > 0 {
+						role = "fallback"
+					}
+					name := src.Selector.Entity
+					err := src.Err
+					if failure := s.failure(name, sel.Property == device.Temperature && src.Selector.Attribute != ""); failure != nil {
+						err = failure
+					}
+					if src.Selector.Attribute != "" {
+						name += "." + src.Selector.Attribute
+					}
+					if i == sel.Winner {
+						name += " (selected)"
+					}
+					report(fmt.Sprintf("%s %s %s %s", d.ID(), sel.Property, role, name), err)
 				}
-				name := src.Selector.Entity
-				err := src.Err
-				if failure := s.failure(name, sel.Property == device.Temperature && src.Selector.Attribute != ""); failure != nil {
-					err = failure
-				}
-				if src.Selector.Attribute != "" {
-					name += "." + src.Selector.Attribute
-				}
-				if i == sel.Winner {
-					name += " (selected)"
-				}
-				report(fmt.Sprintf("%s %s %s %s", d.ID(), sel.Property, role, name), err)
 			}
 		}
 	}

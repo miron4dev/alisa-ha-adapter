@@ -356,7 +356,8 @@ func (a *adapter) mapBrokerQueryDevice(id string, frame *broker.SnapshotFrame) q
 	if match == nil || match.Type != d.Type() {
 		return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 	}
-	if d.Type() == device.Thermostat {
+	switch d.Type() {
+	case device.Thermostat:
 		if match.Thermostat == nil {
 			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 		}
@@ -376,26 +377,28 @@ func (a *adapter) mapBrokerQueryDevice(id string, frame *broker.SnapshotFrame) q
 				},
 			}},
 		}
-	}
-	if !match.Online {
-		return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
-	}
-	wireProps, err := broker.FromWireProperties(match.Properties)
-	if err != nil {
-		return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
-	}
-	byProp := make(map[device.Property]climate.Measurement, len(wireProps))
-	for _, m := range wireProps {
-		byProp[m.Property] = m
-	}
-	var filtered []climate.Measurement
-	for _, r := range d.Readings() {
-		if m, ok := byProp[r.Property]; ok {
-			filtered = append(filtered, m)
+	case device.ClimateSensor:
+		if !match.Online {
+			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 		}
+		wireProps, err := broker.FromWireProperties(match.Properties)
+		if err != nil {
+			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
+		}
+		byProp := make(map[device.Property]climate.Measurement, len(wireProps))
+		for _, m := range wireProps {
+			byProp[m.Property] = m
+		}
+		var filtered []climate.Measurement
+		for _, r := range d.Readings() {
+			if m, ok := byProp[r.Property]; ok {
+				filtered = append(filtered, m)
+			}
+		}
+		if len(filtered) == 0 {
+			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
+		}
+		return queryDevice{ID: id, Properties: filtered}
 	}
-	if len(filtered) == 0 {
-		return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
-	}
-	return queryDevice{ID: id, Properties: filtered}
+	return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 }

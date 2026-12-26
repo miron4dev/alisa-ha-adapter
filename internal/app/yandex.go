@@ -38,8 +38,8 @@ type queryDevice struct {
 }
 
 type queryCapability struct {
-	Type  string          `json:"type"`
-	State rangeQueryState `json:"state"`
+	Type  string `json:"type"`
+	State any    `json:"state"`
 }
 
 type rangeQueryState struct {
@@ -222,7 +222,9 @@ func (a *adapter) mapQueryDevice(id string, live *climate.Snapshot) queryDevice 
 	if err != nil {
 		return queryDevice{ID: id, ErrorCode: "DEVICE_NOT_FOUND"}
 	}
-	if entity, _, ok := d.Thermostat(); ok {
+	switch d.Type() {
+	case device.Thermostat:
+		entity, _, _ := d.Thermostat()
 		if live == nil {
 			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 		}
@@ -249,15 +251,17 @@ func (a *adapter) mapQueryDevice(id string, live *climate.Snapshot) queryDevice 
 				},
 			}},
 		}
+	case device.ClimateSensor:
+		state, _ := climate.Map(d, live)
+		if !state.Online() {
+			return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
+		}
+		return queryDevice{
+			ID:         id,
+			Properties: state.Measurements,
+		}
 	}
-	state, _ := climate.Map(d, live)
-	if !state.Online() {
-		return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
-	}
-	return queryDevice{
-		ID:         id,
-		Properties: state.Measurements,
-	}
+	return queryDevice{ID: id, ErrorCode: "DEVICE_UNREACHABLE"}
 }
 
 func queryErrorCode(err error) string {

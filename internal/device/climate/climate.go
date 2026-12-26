@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
+	"github.com/miron4dev/alisa-ha-adapter/internal/haentity"
 )
 
 const (
@@ -42,25 +43,11 @@ var (
 	ErrSelector    = errors.New("unsupported selector")
 )
 
-// Entity is one HA entity in a snapshot, in the shape of an HA state object.
-type Entity struct {
-	// State is the entity state exactly as HA reports it.
-	State string `json:"state"`
-	// Attributes keeps each raw JSON value, so numbers retain their exact decimal text.
-	Attributes map[string]json.RawMessage `json:"attributes"`
-}
+// Entity is one HA entity in a snapshot, aliased from the device-agnostic haentity package.
+type Entity = haentity.Entity
 
-// Snapshot is a current, immutable view of HA from one connection. Mapping
-// only reads it and keeps nothing. Pass nil when no current snapshot exists,
-// for example after the connection is lost, so earlier data never counts as
-// live evidence.
-type Snapshot struct {
-	// TemperatureUnit is HA's configured temperature unit for this
-	// connection. HA reports climate attributes in it.
-	TemperatureUnit string
-	// Entities maps entity IDs to their state. A removed entity is absent.
-	Entities map[string]Entity
-}
+// Snapshot is a current, immutable view of HA from one connection, aliased from haentity.
+type Snapshot = haentity.Snapshot
 
 // Measurement is one published property: the Yandex instance and its
 // rounded value as an exact decimal. It carries no source identifiers.
