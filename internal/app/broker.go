@@ -227,10 +227,21 @@ func (a *adapter) reconcileBrokerSnapshot(ctx context.Context, frame *broker.Sna
 		return err
 	}
 
-	// 3. Publish confirmed state & update OAuth binding.
-	a.brokerState.mu.Lock()
+	// 3. B29: Discard cached/pending Requests & obsolete Notifications for changed
+	// mappings BEFORE publishing confirmed=true so no caller observes a confirmed
+	// state while stale B29 entries are still persisted.
+	a.brokerState.mu.RLock()
 	prevMappings := a.brokerState.mappingFPs
 	wasConfirmed := a.brokerState.confirmed
+	a.brokerState.mu.RUnlock()
+	if !wasConfirmed || !maps.Equal(prevMappings, nextMappings) {
+		if err := a.reconcileBrokerMappings(ctx, nextMappings); err != nil {
+			return err
+		}
+	}
+
+	// 4. Publish confirmed state & update OAuth binding.
+	a.brokerState.mu.Lock()
 	a.brokerState.installFP = newFP
 	a.brokerState.binding = newBind
 	a.brokerState.mappingFPs = nextMappings
@@ -239,13 +250,6 @@ func (a *adapter) reconcileBrokerSnapshot(ctx context.Context, frame *broker.Sna
 	a.brokerState.mu.Unlock()
 	if a.grants != nil {
 		a.grants.SetBinding(newBind)
-	}
-
-	// 4. B29: Discard cached/pending Requests & obsolete Notifications for changed mappings (same installation_fp).
-	if !wasConfirmed || !maps.Equal(prevMappings, nextMappings) {
-		if err := a.reconcileBrokerMappings(ctx, nextMappings); err != nil {
-			return err
-		}
 	}
 
 	fault := frame.Fault

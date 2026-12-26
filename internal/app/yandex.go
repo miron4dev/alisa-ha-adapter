@@ -147,6 +147,24 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 	// Re-check against the latest saved approvals in case HA narrowed while
 	// this response established or updated the baseline.
 	a.checkDiscoveryChange(context.WithoutCancel(r.Context()), a.savedApprovals())
+	if a.broker != nil {
+		err := a.grants.Dispatch(r.Context(), id, func() error {
+			if _, confirmed := a.brokerConfirmed(); !confirmed {
+				return errUnconfirmedMapping
+			}
+			return nil
+		})
+		if errors.Is(err, errUnconfirmedMapping) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil {
+			writeAuthError(r.Context(), w, err)
+			return
+		}
+		writeJSONBody(w, body)
+		return
+	}
 	a.writeAuthorizedJSON(r.Context(), w, id, body)
 }
 

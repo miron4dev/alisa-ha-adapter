@@ -86,13 +86,22 @@ func TestBrokerUnconfirmedGateAndUnifiedDrainHooks(t *testing.T) {
 		t.Fatalf("RevokeLocalWithReport offline: rep=%+v err=%v", rep, err)
 	}
 
-	// 6. Re-link, then test RevokeForBindingChange (B28) revokes old grant and updates binding.
+	// 6. Re-link, then test RevokeForBindingChange (B28) revokes old grant and updates binding
+	// with exactly one drain (no double drain via transactLocked auto-revoke).
 	confirmed.Store(true)
 	tokB28 := linkGrant(t, s, p)
 	newBind := sha256.Sum256([]byte("new-broker-installation"))
 	curBinding = newBind
+	drainsBefore := drainCalls.Load()
+	warnsBefore := len(warnReasons)
 	if _, err := s.RevokeForBindingChange(ctx, newBind); err != nil {
 		t.Fatalf("RevokeForBindingChange: %v", err)
+	}
+	if got := drainCalls.Load() - drainsBefore; got != 1 {
+		t.Fatalf("RevokeForBindingChange must drain exactly once, got %d (warns=%v)", got, warnReasons[warnsBefore:])
+	}
+	if gotWarns := warnReasons[warnsBefore:]; len(gotWarns) != 1 || gotWarns[0] != "installation_changed" {
+		t.Fatalf("RevokeForBindingChange warn reasons = %v, want [installation_changed]", gotWarns)
 	}
 	if postTokenRaw(t, s, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokB28.Refresh}}).Code != http.StatusBadRequest {
 		t.Fatalf("old grant survived B28 RevokeForBindingChange")

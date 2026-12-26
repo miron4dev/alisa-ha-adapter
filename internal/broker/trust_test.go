@@ -964,3 +964,30 @@ func TestExtendRotationChecksOriginalExpiryAtPublication(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterPostHandshakeRejectsRevokedPeer(t *testing.T) {
+	f, _, _, tm, _, _, _ := setupTrustFixture(t)
+	if err := tm.AdmitClient(t.Context(), f.clientLeaf.spkiHex, 0); err != nil {
+		t.Fatal(err)
+	}
+	cs := tls.ConnectionState{
+		Version:        tls.VersionTLS13,
+		VerifiedChains: [][]*x509.Certificate{{f.clientLeaf.cert, f.clientCA.cert}},
+	}
+	if _, err := tm.RevokeClient(t.Context(), f.clientLeaf.spkiHex, nil); err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	defer func() { _ = c2.Close() }()
+	var canceled atomic.Bool
+	_, reason := tm.RegisterPostHandshake(c1, cs, func() { canceled.Store(true) })
+	if reason == ReasonOK {
+		t.Fatalf("RegisterPostHandshake admitted revoked peer")
+	}
+	if !canceled.Load() {
+		t.Fatalf("RegisterPostHandshake did not cancel rejected connection context")
+	}
+	if _, err := c2.Read(make([]byte, 1)); err == nil {
+		t.Fatalf("RegisterPostHandshake did not sever raw connection")
+	}
+}

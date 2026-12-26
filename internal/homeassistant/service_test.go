@@ -615,3 +615,22 @@ func TestActionCancellationAfterReadback(t *testing.T) {
 		})
 	}
 }
+
+func TestActionGuardDeniesAfterAuthRejection(t *testing.T) {
+	var posts atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		io.WriteString(w, "[]")
+	})
+	plan, basis := planned(t, c)
+	// Trigger rejection after requestJSON's entry check and TLS setup, so
+	// actionGuard.check inside serviceConn.Write must abort before socket I/O.
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		c.reject()
+	}}
+	ctx := httptrace.WithClientTrace(t.Context(), trace)
+	_, err := c.setTemperature(ctx, "heater", plan, basis, allowWrite, nil)
+	if !errors.Is(err, ErrUnauthorized) || posts.Load() != 0 {
+		t.Fatalf("rejected HA client dispatched action: err=%v posts=%d", err, posts.Load())
+	}
+}

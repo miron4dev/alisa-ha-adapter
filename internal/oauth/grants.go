@@ -256,14 +256,19 @@ func (s *Service) RevokeLocalWithReport(ctx context.Context) (DrainReport, error
 // closing pairing, revoking any existing grant bound to a different
 // installation, updating pairing's binding, and draining in-flight Broker work.
 func (s *Service) RevokeForBindingChange(ctx context.Context, newBinding storage.Digest) (DrainReport, error) {
-	s.pairing.SetBinding([32]byte(newBinding))
-	err := s.transact(ctx, func(tx *storage.GrantTransaction, _ int64) error {
+	s.mu.Lock()
+	err := s.transactLocked(ctx, func(tx *storage.GrantTransaction, _ int64) error {
 		if tx.Grant == nil || tx.Grant.Binding == newBinding {
+			s.pairing.CloseWindow()
 			return errUnchanged
 		}
 		s.invalidate(tx)
 		return nil
-	})
+	}, nil, nil)
+	if err == nil {
+		s.pairing.SetBinding([32]byte(newBinding))
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return DrainReport{}, err
 	}

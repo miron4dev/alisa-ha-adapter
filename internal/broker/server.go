@@ -708,6 +708,7 @@ func (b *Broker) handleCheck(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, _ = w.Write(body) //nolint:gosec // Sanitized Broker snapshot JSON with nosniff.
 }
 

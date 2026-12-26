@@ -879,6 +879,7 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 	}()
 
 	var fatalErr error
+	remaining := 4
 	select {
 	case <-ctx.Done():
 	case <-b.fatalCh:
@@ -887,6 +888,7 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 		b.triggerFatal("store_failed")
 		fatalErr = errors.New("broker terminal failure: store_failed")
 	case err := <-done:
+		remaining--
 		if err != nil {
 			b.triggerFatal("worker_failed")
 			fatalErr = err
@@ -910,6 +912,17 @@ func (b *Broker) ServeListeners(ctx context.Context, mtlsLn, ctrlLn net.Listener
 	}
 	b.trust.CloseAllConnections()
 	_ = ctrlSrv.Shutdown(drainCtx)
+	for remaining > 0 {
+		select {
+		case err := <-done:
+			remaining--
+			if fatalErr == nil && err != nil {
+				fatalErr = err
+			}
+		case <-drainCtx.Done():
+			remaining = 0
+		}
+	}
 	b.audit.Close(drainCtx)
 	return fatalErr
 }

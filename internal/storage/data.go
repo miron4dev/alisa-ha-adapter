@@ -4,10 +4,13 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
+	"strconv"
 
 	"github.com/miron4dev/alisa-ha-adapter/internal/device"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
@@ -157,19 +160,45 @@ type Notification struct {
 // NewNotification binds the projection to the device that produced it.
 // Retain the original fingerprint when scheduling a retry.
 func NewNotification(d *device.Device, at float64, p Projection) Notification {
+	return NewNotificationWithMapping(d.ID(), d.Fingerprint(), at, p)
+}
+
+// NewNotificationWithMapping binds a projection to a device ID and explicit
+// mapping fingerprint (used in Broker mode where mapping_fp comes from Broker).
+func NewNotificationWithMapping(deviceID, mapping string, at float64, p Projection) Notification {
 	return Notification{
-		Time: at, Device: d.ID(),
-		MappedProjection: MappedProjection{Mapping: d.Fingerprint(), Projection: p},
+		Time: at, Device: deviceID,
+		MappedProjection: MappedProjection{Mapping: mapping, Projection: p},
 	}
 }
 
 // Projection is the exposed device state, never an HA snapshot.
+// Numeric readings use lossless json.Number so /query and /callback/state
+// never drift on floating-point formatting.
 type Projection struct {
-	Online      bool     `json:"online"`
-	Target      *float64 `json:"target,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	Humidity    *float64 `json:"humidity,omitempty"`
-	CO2         *float64 `json:"co2,omitempty"`
+	Online      bool        `json:"online"`
+	Target      json.Number `json:"target,omitzero"`
+	Temperature json.Number `json:"temperature,omitzero"`
+	Humidity    json.Number `json:"humidity,omitzero"`
+	CO2         json.Number `json:"co2,omitzero"`
+}
+
+func validOptionalNumber(n json.Number) bool {
+	if n == "" {
+		return true
+	}
+	if len(n) > 64 {
+		return false
+	}
+	f, err := strconv.ParseFloat(string(n), 64)
+	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+func (p Projection) valid() bool {
+	return validOptionalNumber(p.Target) &&
+		validOptionalNumber(p.Temperature) &&
+		validOptionalNumber(p.Humidity) &&
+		validOptionalNumber(p.CO2)
 }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
@@ -281,34 +310,20 @@ func (n Notifications) valid() bool {
 		return false
 	}
 	for id, accepted := range n.Accepted {
-		if !validID(id) || !validFingerprint(accepted.Mapping) {
+		if !validID(id) || !validFingerprint(accepted.Mapping) || !accepted.Projection.valid() {
 			return false
 		}
 	}
 	for _, event := range n.Queue {
-		if !validID(event.Device) || event.Time <= 0 || !validFingerprint(event.Mapping) {
+		if !validID(event.Device) || event.Time <= 0 || !validFingerprint(event.Mapping) || !event.Projection.valid() {
 			return false
 		}
 	}
 	return fitsJSON(n.Queue, 4<<20)
 }
 
-func cloneFloat(p *float64) *float64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
 func cloneProjection(p Projection) Projection {
-	return Projection{
-		Online:      p.Online,
-		Target:      cloneFloat(p.Target),
-		Temperature: cloneFloat(p.Temperature),
-		Humidity:    cloneFloat(p.Humidity),
-		CO2:         cloneFloat(p.CO2),
-	}
+	return p
 }
 
 func cloneGrant(g *Grant) *Grant {

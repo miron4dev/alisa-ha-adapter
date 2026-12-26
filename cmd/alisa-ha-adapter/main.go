@@ -111,6 +111,7 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	if len(args) == 3 && args[1] == "--config" && args[2] != "" &&
 		(args[0] == "check" || args[0] == "init" || args[0] == "recover" || args[0] == "serve") {
 		if args[0] == "serve" {
+			signal.Ignore(syscall.SIGPIPE)
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			if err := app.Serve(ctx, args[2], stdout); err != nil {
