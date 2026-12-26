@@ -278,7 +278,7 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 		t.Fatalf("doneSuccess: %+v", rOK)
 	}
 	clk.Advance(2 * time.Second)
-	client.OnBrokerFrameForTest(clk.Now())
+	client.tracker.OnBrokerFrame(clk.Now())
 	clk.Advance(time.Second)
 
 	// Broker storage error degrades Broker without returning storage.ErrInvalid on Adapter.
@@ -322,7 +322,7 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 		t.Fatalf("expected retained orphan with early action_id: %+v", rep)
 	}
 	clk.Advance(500 * time.Millisecond)
-	client.OnBrokerFrameForTest(clk.Now())
+	client.tracker.OnBrokerFrame(clk.Now())
 	clk.Advance(500 * time.Millisecond)
 	if rep2 := client.DrainActions(context.Background(), storage.Digest{}, storage.Digest{}); rep2.Uncertain != 1 {
 		t.Fatalf("snapshot before budget expiry prematurely cleared orphan: %+v", rep2)
@@ -331,7 +331,7 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 	if rep3 := client.DrainActions(context.Background(), storage.Digest{}, storage.Digest{}); rep3.Uncertain != 1 {
 		t.Fatalf("paused Broker must NOT clear orphan: %+v", rep3)
 	}
-	client.OnBrokerFrameForTest(clk.Now())
+	client.tracker.OnBrokerFrame(clk.Now())
 	clk.Advance(50 * time.Millisecond)
 	if rep4 := client.DrainActions(context.Background(), storage.Digest{}, storage.Digest{}); rep4.Uncertain != 1 {
 		t.Fatalf("orphan cleared before permitTTL: %+v", rep4)
@@ -370,7 +370,7 @@ func TestBrokerClientRejectsExcessivePermitTTLAndRetainsOrphanOnDrop(t *testing.
 				t.Errorf("lost outstanding permit: %+v %+v", res, report)
 			}
 			clk.Advance(2 * time.Second)
-			client.OnBrokerFrameForTest(clk.Now())
+			client.tracker.OnBrokerFrame(clk.Now())
 			clk.Advance(time.Second)
 		})
 	}

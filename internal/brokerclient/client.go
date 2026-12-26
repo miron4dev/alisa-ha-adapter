@@ -212,9 +212,7 @@ func (c *Client) httpClient(timeout time.Duration) *http.Client {
 // (used by `alisa-ha-adapter check`). Zero HA writes are ever performed.
 func (c *Client) Check(ctx context.Context) (brokerproto.SnapshotFrame, error) {
 	hc := c.httpClient(5 * time.Second)
-	if tr, ok := hc.Transport.(*http.Transport); ok {
-		defer tr.CloseIdleConnections()
-	}
+	defer hc.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+"/v1/check", http.NoBody)
 	if err != nil {
 		return brokerproto.SnapshotFrame{}, ErrBrokerUnavailable
@@ -439,9 +437,4 @@ func (c *Client) CancelActions(generation, access storage.Digest) {
 // DrainWait (150ms) for Broker's explicit action_result{handed_off} acks.
 func (c *Client) DrainActions(ctx context.Context, generation, access storage.Digest) oauth.DrainReport {
 	return c.tracker.Drain(ctx, generation, access)
-}
-
-// OnBrokerFrameForTest advances orphaned/retained permit clearance timers in tests.
-func (c *Client) OnBrokerFrameForTest(now time.Time) {
-	c.tracker.OnBrokerFrame(now)
 }

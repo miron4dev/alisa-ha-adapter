@@ -389,6 +389,7 @@ devices:
 		t.Fatalf("adapter ctrl listen: %v", err)
 	}
 	adp := &adapter{cfg: aCfg, reg: aReg, broker: aBC, brokerState: newBrokerRuntimeState(), store: aStore}
+	adp.initBackend()
 	if err := adp.restore(context.Background(), aCfg); err != nil {
 		t.Fatalf("adapter restore: %v", err)
 	}

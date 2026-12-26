@@ -27,8 +27,6 @@ func isHATouchingStage(s homeassistant.DispatchStage) bool {
 		homeassistant.StagePostDial, homeassistant.StagePostWrite,
 		homeassistant.StageGDial, homeassistant.StageGWrite:
 		return true
-	case homeassistant.StageQueued, homeassistant.StageNoOp:
-		return false
 	default:
 		return false
 	}

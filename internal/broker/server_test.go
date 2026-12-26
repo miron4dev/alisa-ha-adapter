@@ -813,13 +813,16 @@ func TestBrokerActionValidationErrorsControlErrorsAndServe(t *testing.T) {
 		t.Fatalf("expected DEVICE_NOT_FOUND, got %+v", res)
 	}
 
-	// Climate sensor (not a thermostat) -> INVALID_ACTION.
+	// Climate sensor (not a thermostat) -> INVALID_ACTION + rejected audit event.
 	if res := sendOneStart(brokerproto.ActionStart{
 		ProtocolVersion: brokerproto.ProtocolVersion, Type: "action_start", DeviceID: "living-climate",
 		InstallationFP: instFP, MappingFP: mapFP, Capability: "devices.capabilities.range",
 		Instance: "temperature", Value: "21", BudgetMS: 1500,
 	}); res.Code != "INVALID_ACTION" {
 		t.Fatalf("expected INVALID_ACTION for sensor, got %+v", res)
+	}
+	if logs := env.auditLog.String(); !strings.Contains(logs, `"event":"rejected"`) || !strings.Contains(logs, `"device":"living-climate"`) || !strings.Contains(logs, `"code":"INVALID_ACTION"`) {
+		t.Fatalf("expected rejected audit event for non-thermostat action, logs=%s", logs)
 	}
 
 	// Stale mapping_fp -> stale_mapping.
@@ -1411,13 +1414,18 @@ func TestAuditBinaryActionFrame(t *testing.T) {
 
 func TestBrokerPreWriteGuards(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		trigger     func(env *e2eBrokerEnv) func()
-		wantErrKind string
+		name          string
+		triggerStage  homeassistant.DispatchStage
+		queuePost     bool
+		trigger       func(env *e2eBrokerEnv, permitTTL time.Duration) func()
+		wantHandedOff bool
+		wantPosts     int
+		wantErrKind   string
 	}{
 		{
-			name: "peer_revoked_before_prewrite",
-			trigger: func(env *e2eBrokerEnv) func() {
+			name:         "peer_revoked_before_prewrite",
+			triggerStage: homeassistant.StagePostWrite,
+			trigger: func(env *e2eBrokerEnv, _ time.Duration) func() {
 				// Hold controlMu so background PruneExpired cannot sever the WS
 				// before PreWrite runs; simulate RevokeClient step 1 removing the
 				// peer in memory right after authorize(post_write) passed.
@@ -1434,8 +1442,9 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 			wantErrKind: brokerproto.ErrKindDenied,
 		},
 		{
-			name: "write_budget_exhausted_before_prewrite",
-			trigger: func(env *e2eBrokerEnv) func() {
+			name:         "write_budget_exhausted_before_prewrite",
+			triggerStage: homeassistant.StagePostWrite,
+			trigger: func(env *e2eBrokerEnv, _ time.Duration) func() {
 				// Exhaust the write bucket between StagePostDial CanWrite and PreWrite ConsumeWrite.
 				drained := false
 				for i := 0; i < 64; i++ {
@@ -1451,6 +1460,30 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 			},
 			wantErrKind: brokerproto.ErrKindRateLimited,
 		},
+		{
+			name:         "post_write_permit_expired_at_ttl_boundary",
+			triggerStage: homeassistant.StagePostWrite,
+			trigger: func(env *e2eBrokerEnv, permitTTL time.Duration) func() {
+				// Advance exactly permitTTL so elapsed == ttl is rejected before POST write.
+				env.clk.Advance(permitTTL)
+				return func() {}
+			},
+			wantErrKind: brokerproto.ErrKindDenied,
+		},
+		{
+			name:          "g_write_permit_expired_at_ttl_boundary",
+			triggerStage:  homeassistant.StageGWrite,
+			queuePost:     true,
+			wantHandedOff: true,
+			wantPosts:     1,
+			trigger: func(env *e2eBrokerEnv, permitTTL time.Duration) func() {
+				// Advance exactly permitTTL on a non-POST stage so PreWrite rejects
+				// elapsed == ttl before writing the confirming GET to HA.
+				env.clk.Advance(permitTTL)
+				return func() {}
+			},
+			wantErrKind: brokerproto.ErrKindDenied,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := startE2EBroker(t, nil)
@@ -1462,6 +1495,9 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			env.clk.Advance(2 * time.Minute)
+			if tc.queuePost {
+				env.sim.Queue(http.MethodPost, "/api/services/climate/set_temperature", simulator.JSONResponse("[]"))
+			}
 			var mapFP [32]byte
 			for _, d := range env.broker.latestSnap.Load().Devices {
 				if d.ID == "living-thermostat" {
@@ -1506,19 +1542,24 @@ func TestBrokerPreWriteGuards(t *testing.T) {
 					result = frame.Result
 					break
 				}
-				if frame.Permit.Stage == homeassistant.StagePostWrite {
-					release = tc.trigger(env)
+				if frame.Permit.Stage == tc.triggerStage {
+					release = tc.trigger(env, time.Duration(frame.Permit.TTLMS)*time.Millisecond)
 				}
 				rep, _ := jsonv2.Marshal(brokerproto.PermitReply{Type: "permit_reply", Seq: frame.Permit.Seq, Allow: true})
 				if err := ws.Write(ctx, websocket.MessageText, rep); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if result.HandedOff || result.ErrKind != tc.wantErrKind {
-				t.Fatalf("%s: result=%+v, want HandedOff=false ErrKind=%q", tc.name, result, tc.wantErrKind)
+			if result.HandedOff != tc.wantHandedOff || result.ErrKind != tc.wantErrKind {
+				t.Fatalf("%s: result=%+v, want HandedOff=%v ErrKind=%q", tc.name, result, tc.wantHandedOff, tc.wantErrKind)
 			}
-			if len(env.sim.Posts()) != 0 {
-				t.Fatalf("%s: PreWrite allowed HA POST despite denial (posts=%d)", tc.name, len(env.sim.Posts()))
+			if len(env.sim.Posts()) != tc.wantPosts {
+				t.Fatalf("%s: HA POSTs=%d, want %d", tc.name, len(env.sim.Posts()), tc.wantPosts)
+			}
+			for _, req := range env.sim.Requests() {
+				if req.Method == http.MethodGet && req.Path == "/api/states/climate.living_thermostat" {
+					t.Fatalf("%s: PreWrite allowed HA state GET despite denial", tc.name)
+				}
 			}
 		})
 	}

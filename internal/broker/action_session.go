@@ -198,6 +198,7 @@ func (s *actionSession) validateStart(ctx context.Context) (thermostat.Request, 
 		return thermostat.Request{}, false
 	}
 	if _, _, isThermo := d.Thermostat(); !isThermo {
+		s.b.audit.ActionEvent("rejected", s.actionID, s.start.DeviceID, s.peer.SPKI, false, brokerproto.OutcomeNotSent, "INVALID_ACTION", "")
 		s.writeResult(ctx, brokerproto.ActionResultFrame{Outcome: brokerproto.OutcomeNotSent, Code: "INVALID_ACTION"})
 		return thermostat.Request{}, false
 	}
@@ -427,14 +428,16 @@ func (s *actionSession) preWrite(stage homeassistant.DispatchStage) error {
 			s.setErrKind(brokerproto.ErrKindStaleMapping)
 			return thermostat.ErrUnavailable
 		}
-		s.stateMu.Lock()
-		t0 := s.stageSentAt[stage]
-		ttl := s.stageTTL[stage]
-		s.stateMu.Unlock()
-		if t0.IsZero() || s.b.nowFn().Sub(t0) > ttl {
-			s.setErrKind(brokerproto.ErrKindDenied)
-			return oauth.ErrDenied
-		}
+	}
+	s.stateMu.Lock()
+	t0 := s.stageSentAt[stage]
+	ttl := s.stageTTL[stage]
+	s.stateMu.Unlock()
+	if elapsed := s.b.nowFn().Sub(t0); t0.IsZero() || ttl <= 0 || elapsed < 0 || elapsed >= ttl {
+		s.setErrKind(brokerproto.ErrKindDenied)
+		return oauth.ErrDenied
+	}
+	if stage == homeassistant.StagePostWrite {
 		win, ok := s.b.limits.ConsumeWrite(s.start.DeviceID)
 		if !ok {
 			s.b.audit.Refusal(ReasonRateLimited)

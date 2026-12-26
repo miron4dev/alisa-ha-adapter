@@ -51,7 +51,7 @@ func (a *adapter) health(ctx context.Context) report {
 	}
 	h.Live = true
 	h.NotifyCredential = "unknown"
-	a.up().PopulateHealth(&h, obs)
+	a.backend.PopulateHealth(&h, obs)
 	if !h.Snapshot && h.Fault == "" {
 		h.Fault = "snapshot_pending"
 	}

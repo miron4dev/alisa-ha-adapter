@@ -151,6 +151,7 @@ func retryAfterRestart(t *testing.T, h *yandexHarness, token, key, body string, 
 	}
 	defer store.Close()
 	a := &adapter{reg: reg, ha: client, store: store}
+	a.initBackend()
 	if err := a.restore(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}

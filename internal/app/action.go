@@ -132,7 +132,7 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 	start := time.Now()
 	// Fail closed with DEVICE_UNREACHABLE (including cached action replays)
 	// whenever the upstream installation binding is unconfirmed.
-	if _, confirmed := a.up().Confirmed(); !confirmed {
+	if _, confirmed := a.backend.Confirmed(); !confirmed {
 		a.logAction(ctx, start, reply, false)
 		a.writeAuthorizedJSON(ctx, w, id, unavailable)
 		return
@@ -169,7 +169,7 @@ func (a *adapter) action(w http.ResponseWriter, r *http.Request, id oauth.Identi
 		return
 	}
 	err = a.grants.Dispatch(ctx, id, func() error {
-		return a.up().CheckActionMapping(record)
+		return a.backend.CheckActionMapping(record)
 	})
 	if errors.Is(err, errUnconfirmedMapping) {
 		// Dispatch verified the bearer. Suppress every dynamic result,
@@ -260,7 +260,7 @@ func (a *adapter) executeReserved(ctx, budget context.Context, id oauth.Identity
 					cmd.result = homeassistant.ActionResult{Outcome: homeassistant.OutcomeUncertain, Code: string(uncertain), Err: storage.ErrInvalid}
 				}
 			}()
-			cmd.result = a.up().ExecuteThermostatAction(budget, id, authorize, cmd)
+			cmd.result = a.backend.ExecuteThermostatAction(budget, id, authorize, cmd)
 		})
 	}
 	group.Wait()

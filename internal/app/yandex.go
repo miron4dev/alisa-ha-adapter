@@ -95,7 +95,7 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 		writeAuthError(r.Context(), w, err)
 		return
 	}
-	if _, confirmed := a.up().Confirmed(); !confirmed {
+	if _, confirmed := a.backend.Confirmed(); !confirmed {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -146,7 +146,7 @@ func (a *adapter) discovery(w http.ResponseWriter, r *http.Request, id oauth.Ide
 	// this response established or updated the baseline.
 	a.checkDiscoveryChange(context.WithoutCancel(r.Context()), a.savedApprovals())
 	err = a.grants.Dispatch(r.Context(), id, func() error {
-		if _, confirmed := a.up().Confirmed(); !confirmed {
+		if _, confirmed := a.backend.Confirmed(); !confirmed {
 			return errUnconfirmedMapping
 		}
 		return nil
@@ -187,7 +187,7 @@ func (a *adapter) query(w http.ResponseWriter, r *http.Request, id oauth.Identit
 		}
 	}
 	results := make([]queryDevice, 0, len(req.Devices))
-	mapDevice := a.up().CaptureQuery()
+	mapDevice := a.backend.CaptureQuery()
 	for _, item := range req.Devices {
 		results = append(results, mapDevice(item.ID))
 	}

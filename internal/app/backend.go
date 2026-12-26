@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 
-	"github.com/miron4dev/alisa-ha-adapter/internal/brokerclient"
 	"github.com/miron4dev/alisa-ha-adapter/internal/device/thermostat"
 	"github.com/miron4dev/alisa-ha-adapter/internal/homeassistant"
 	"github.com/miron4dev/alisa-ha-adapter/internal/oauth"
@@ -27,55 +26,54 @@ type deviceBackend interface {
 	UsesBrokerMappings() bool
 }
 
-// up returns the active upstream backend. Direct-mode unit tests that construct
-// adapter{ha: ...} directly fall back to directBackend seamlessly.
-func (a *adapter) up() deviceBackend {
-	if a.backend != nil {
-		return a.backend
-	}
+// initBackend selects the single upstream backend once at startup (or test setup).
+func (a *adapter) initBackend() {
 	if a.broker != nil {
-		return &brokerBackend{a: a, client: a.broker}
+		if a.brokerState == nil {
+			a.brokerState = newBrokerRuntimeState()
+		}
+		a.backend = &brokerBackend{a: a}
+		return
 	}
-	return &directBackend{a: a, ha: a.ha}
+	a.backend = &directBackend{a: a}
 }
 
 type directBackend struct {
-	a  *adapter
-	ha *homeassistant.Client
+	a *adapter
 }
 
 func (b *directBackend) Run(ctx context.Context) error { return b.a.monitor(ctx) }
 
 func (b *directBackend) RestoreApprovals(approvals map[string]thermostat.Approval) error {
-	if b.ha == nil {
+	if b.a.ha == nil {
 		return nil
 	}
-	return b.ha.RestoreApprovals(approvals)
+	return b.a.ha.RestoreApprovals(approvals)
 }
 
 func (b *directBackend) ThermostatApproval(deviceID string) (thermostat.Approval, bool) {
-	if b.ha == nil {
+	if b.a.ha == nil {
 		return thermostat.Approval{}, false
 	}
-	return b.ha.ThermostatApproval(deviceID)
+	return b.a.ha.ThermostatApproval(deviceID)
 }
 
 func (b *directBackend) Confirmed() (storage.Digest, bool) { return b.a.identity, true }
 
 func (b *directBackend) CaptureQuery() func(id string) queryDevice {
-	snap, unit := b.ha.LiveSnapshot()
+	snap, unit := b.a.ha.LiveSnapshot()
 	live := snap.Climate(unit)
 	return func(id string) queryDevice { return b.a.mapQueryDevice(id, live) }
 }
 
 func (b *directBackend) PopulateHealth(h *report, obs *observation) {
 	if obs != nil {
-		h.Snapshot = obs.generation != 0 && obs.generation == b.ha.Snapshot().Generation()
+		h.Snapshot = obs.generation != 0 && obs.generation == b.a.ha.Snapshot().Generation()
 		if !h.Snapshot {
 			h.Sources = nil
 		}
 	}
-	h.Connected, h.Credential = b.ha.StreamStatus()
+	h.Connected, h.Credential = b.a.ha.StreamStatus()
 	if h.Credential == "rejected" {
 		h.Fault = "ha_unauthorized"
 		h.Snapshot = false
@@ -84,7 +82,7 @@ func (b *directBackend) PopulateHealth(h *report, obs *observation) {
 }
 
 func (b *directBackend) ExecuteThermostatAction(ctx context.Context, _ oauth.Identity, authorize homeassistant.Authorize, cmd *command) homeassistant.ActionResult {
-	return b.ha.ExecuteThermostatAction(ctx, authorize, cmd.deviceID, cmd.req)
+	return b.a.ha.ExecuteThermostatAction(ctx, authorize, cmd.deviceID, cmd.req)
 }
 
 func (*directBackend) OAuthHooks() (oauth.BrokerHooks, bool) { return oauth.BrokerHooks{}, false }
@@ -98,24 +96,23 @@ func (*directBackend) CheckActionMapping(storage.Request) error { return nil }
 func (*directBackend) UsesBrokerMappings() bool { return false }
 
 type brokerBackend struct {
-	a      *adapter
-	client *brokerclient.Client
+	a *adapter
 }
 
 func (b *brokerBackend) Run(ctx context.Context) error { return b.a.monitorBroker(ctx) }
 
 func (b *brokerBackend) RestoreApprovals(approvals map[string]thermostat.Approval) error {
-	if b.client != nil {
-		b.client.RestoreApprovals(approvals)
+	if b.a.broker != nil {
+		b.a.broker.RestoreApprovals(approvals)
 	}
 	return nil
 }
 
 func (b *brokerBackend) ThermostatApproval(deviceID string) (thermostat.Approval, bool) {
-	if b.client == nil {
+	if b.a.broker == nil {
 		return thermostat.Approval{}, false
 	}
-	return b.client.ThermostatApproval(deviceID)
+	return b.a.broker.ThermostatApproval(deviceID)
 }
 
 func (b *brokerBackend) Confirmed() (storage.Digest, bool) { return b.a.brokerConfirmed() }
@@ -131,7 +128,7 @@ func (b *brokerBackend) PopulateHealth(h *report, obs *observation) {
 		h.Snapshot = confirmed && snap != nil && snap.Ready && obs.generation != 0 && obs.generation == snap.Generation
 		h.Sources = nil
 	}
-	h.Connected, h.Credential = b.client.StreamStatus()
+	h.Connected, h.Credential = b.a.broker.StreamStatus()
 	h.BrokerReloadFailed = b.a.brokerReloadFailed.Load()
 	if h.Credential == "rejected" {
 		h.Fault = "broker_unauthorized"
@@ -144,14 +141,14 @@ func (b *brokerBackend) ExecuteThermostatAction(ctx context.Context, id oauth.Id
 	if installFP != cmd.installFP || bindings[cmd.deviceID] != cmd.mappingFP {
 		return homeassistant.ActionResult{Outcome: homeassistant.OutcomeNotSent, Code: string(uncertain)}
 	}
-	return b.client.ExecuteThermostatAction(ctx, id, authorize, cmd.deviceID, cmd.installFP, cmd.mappingFP, cmd.req)
+	return b.a.broker.ExecuteThermostatAction(ctx, id, authorize, cmd.deviceID, cmd.installFP, cmd.mappingFP, cmd.req)
 }
 
 func (b *brokerBackend) OAuthHooks() (oauth.BrokerHooks, bool) {
 	return oauth.BrokerHooks{
 		Confirm:  b.a.brokerConfirmed,
-		OnCancel: b.client.CancelActions,
-		OnDrain:  b.client.DrainActions,
+		OnCancel: b.a.broker.CancelActions,
+		OnDrain:  b.a.broker.DrainActions,
 		OnWarn:   b.a.logDrainWarning,
 	}, true
 }

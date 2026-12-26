@@ -85,12 +85,7 @@ func Serve(ctx context.Context, path string, stdout io.Writer) error {
 	}
 	defer store.Close()
 	a := &adapter{cfg: c, reg: reg, ha: ha, broker: bc, store: store}
-	if bc != nil {
-		a.brokerState = newBrokerRuntimeState()
-		a.backend = &brokerBackend{a: a, client: bc}
-	} else {
-		a.backend = &directBackend{a: a, ha: ha}
-	}
+	a.initBackend()
 	if err := a.restore(ctx, c); err != nil {
 		return a.abandonStartup(ctx, err)
 	}
@@ -125,7 +120,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	a.log = slog.New(slog.NewJSONHandler(logs, nil))
 	pairing := oauth.NewPairing(c.Yandex.OAuthClientID, a.identity)
 	grants := oauth.NewService(pairing, c.Yandex, a.store)
-	if hooks, ok := a.up().OAuthHooks(); ok {
+	if hooks, ok := a.backend.OAuthHooks(); ok {
 		grants.SetBrokerHooks(hooks)
 	}
 	a.grants = grants
@@ -158,7 +153,7 @@ func (a *adapter) run(ctx context.Context, c *config.Config, public, private net
 	go func() { done <- listenerResult(control.Serve(private), controlFailure) }()
 	go func() {
 		// The monitor can stop unexpectedly or fail to persist approvals.
-		err := a.up().Run(worker)
+		err := a.backend.Run(worker)
 		switch {
 		case err == nil:
 			done <- ""
