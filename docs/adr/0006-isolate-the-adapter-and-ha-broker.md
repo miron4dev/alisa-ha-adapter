@@ -1,12 +1,12 @@
 # 6. Isolate the public adapter from Home Assistant with a private HA Broker
 
-**Status** — Proposed for independent review, 21 December 2026 (renamed `alisa-ha-broker`, 23 December 2026) · [MIR-48](https://linear.app/miron4dev/issue/MIR-48/checkpoint-b-demonstrate-authenticated-russian-voice-control) · [Network design and rollout](../network.md) · [Protocol ADR-0007](0007-ha-broker-protocol-and-handoff.md)
+**Status** — Implemented in the application via ADR-0007, 25 December 2026. Site rollout pending · [MIR-48](https://linear.app/miron4dev/issue/MIR-48/checkpoint-b-demonstrate-authenticated-russian-voice-control) · [Network design and rollout](../network.md) · [Protocol ADR-0007](0007-ha-broker-protocol-and-handoff.md)
 
-This proposal describes a reference deployment. The current [v1 contract](../specification.md#2-system-boundary) and the existing direct HA client remain unchanged. Adoption requires a separate protocol design, specification changes, implementation and evidence. This record grants no deployment approval.
+The [v1 contract](../specification.md#2-system-boundary) retains private direct HA mode. The segmented profile implements the application split. Site-specific network controls, calibration and acceptance evidence remain prerequisites for deployment. This record grants no deployment approval.
 
 ## Context
 
-The public process currently reads a long-lived HA token and authenticates REST and WebSocket requests itself. Its registry restricts normal requests. After process takeover, an attacker could use the token outside that registry. The built-in HA Users group can control the same entities as administrators under the [default entity policy](https://contributors.home-assistant.io/core/internals/permissions/). A firewall allowing an encrypted connection to HA cannot enforce a particular service, entity or temperature.
+In direct mode the adapter reads a long-lived HA token and authenticates REST and WebSocket requests itself. Its registry restricts normal requests. After process takeover, an attacker could use the token outside that registry. The built-in HA Users group can control the same entities as administrators under the [default entity policy](https://contributors.home-assistant.io/core/internals/permissions/). A firewall allowing an encrypted connection to HA cannot enforce a particular service, entity or temperature.
 
 We want a compromised adapter VM to have no HA credential, no direct path to HA or management and no authority to expand the operations permitted by an independent service. Losing voice control must leave local HA and host administration usable. Assume the hypervisor, private HA Broker (`alisa-ha-broker`) and operator remain trustworthy for this threat model.
 
@@ -42,7 +42,7 @@ The [authorization rules](../specification.md#authorization-across-configuration
 
 A stolen adapter client key can authorize allowed requests. mTLS proves workload identity, never user intent. Compromise of the Broker can expose the broader HA credential. Compromise of the shared hypervisor defeats both VM boundaries. The Broker adds latency, failure modes, state coordination, certificate rotation and another image to operate. Independent policy must survive restarts and must not be writable by the adapter.
 
-The current implementation uses one process to coordinate OAuth, storage and the HA transport. A second process invalidates any assumption that the same locks still cover the last HA write. Review these obligations before accepting a wire protocol.
+Direct mode coordinates OAuth, storage and HA transport in one process. In segmented mode the adapter and Broker use the permits and acknowledgements in ADR-0007. Verify these obligations before rollout.
 
 | Effect | Required guarantee | Evidence needed for the split |
 | --- | --- | --- |
@@ -54,6 +54,6 @@ The current implementation uses one process to coordinate OAuth, storage and the
 | Resource contention | Local HA control and trusted administration remain usable | Saturate one or both guests in an isolated lab and verify new sessions, bounded response times, emergency containment and recovery. |
 | Network and identity | No guest access to management, no direct adapter access to HA | Exercise missing filters, bad identities, expired keys, source spoofing, reboot and rollback in an isolated lab. Verify allowed traffic as a control. |
 
-Define the final authorization handoff across processes without exporting the bearer. Specify ownership of serialization, deadlines, idempotency, durable approvals and revocation acknowledgments. Resolve uncertain outcomes without blind retries. Retain the two-second adapter budget and the shared 1.5-second HA budget across the new hop. Reconcile [ADR-0002](0002-thermostat-write-confirmation-and-limits.md) and [ADR-0003](0003-storage-revoking-marker-and-ha-transport.md) explicitly. If a guarantee cannot be preserved, return for a decision before deployment.
+Verify the shared two-second adapter and 1.5-second HA budgets across the new hop. Follow [ADR-0007](0007-ha-broker-protocol-and-handoff.md) for cross-process authorization, recovery and uncertain outcomes. Never retry an uncertain write.
 
 The [operator rollout](../network.md#rollout-and-recovery) separates reversible bridge checks from changes to routing, filtering and public exposure. Checkpoint B stays open until the approved deployment passes real linking, renewal, family access, voice, timing and restoration checks.

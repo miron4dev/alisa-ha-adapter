@@ -22,9 +22,9 @@ V1 excludes separate account links, multiple homes per instance, thermostat powe
 
 ## 2. System boundary
 
-> The following boundary remains authoritative for v1. The direct client holds the HA credential and cannot serve as the public adapter in the [segmented deployment](network.md). [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md) proposes a private HA Broker (`alisa-ha-broker`) with independent authorization. The current binary implements no such protocol.
+The adapter supports two mutually exclusive configurations. Direct HA mode (`home_assistant:`) holds the HA credential and is restricted to private use. The diagram below describes that transport. Keep direct mode outside the public DMZ.
 
-Before adopting that design, specify how both processes preserve [installation and device bindings](#authorization-across-configuration-changes), final authorization at HA handoff, monotonic limits and durable deduplication. The Broker endpoint alone cannot identify the HA installation. Define independent client revocation and require [segmented deployment evidence](acceptance.md#segmented-deployment-review) before exposing that profile.
+In [segmented mode](network.md), the DMZ adapter (`broker:`) has logical devices and an mTLS client key. Only the private `alisa-ha-broker` holds the HA token, entity mapping and thermostat policy. [ADR-0007](adr/0007-ha-broker-protocol-and-handoff.md) defines the implemented protocol, [binding checks](#authorization-across-configuration-changes), final HA handoff, durable limits, deduplication and independent client revocation. Never fall back to direct access. Public rollout requires [segmented deployment evidence](acceptance.md#segmented-deployment-review) and permit lifetime calibration on the target VMs.
 
 ```mermaid
 flowchart TD
@@ -42,7 +42,7 @@ flowchart TD
     A -->|HTTPS state and discovery callbacks| Y
 ```
 
-Only the adapter's public HTTPS routes are intended for internet access. HA remains private. The browser used for account linking must also reach the authorization page. The adapter talks directly to HA and Yandex. It has no vendor-specific cloud client, third-party relay, external database, cache service or message broker. The design makes no claim that the speaker, HA integrations or devices themselves work offline.
+Only the adapter's public HTTPS routes are intended for internet access. HA remains private. The browser used for account linking must also reach the authorization page. In direct mode the adapter talks directly to HA and Yandex. It has no vendor-specific cloud client, third-party relay, external database, cache service or message broker. The design makes no claim that the speaker, HA integrations or devices themselves work offline.
 
 ### Timing contract
 
@@ -356,7 +356,7 @@ Use the same `owner` user ID as discovery. Use fractional Unix seconds at event 
 
 Use the latest stable Go release. [Go release history](https://go.dev/doc/devel/release) and [downloads](https://go.dev/dl/) listed **Go 1.27.5** at review. Check again at implementation and each toolchain update. Pin the selected patch consistently in the module, CI and Docker builder. Commit `go.mod` and `go.sum`. The [module reference](https://go.dev/ref/mod) distinguishes version requirements from integrity hashes.
 
-Use one module, `github.com/miron4dev/alisa-ha-adapter`, and one binary, `alisa-ha-adapter`. Keep device mapping deterministic and independent of I/O. Separate configuration, OAuth, Yandex HTTP, HA transport, mapping, notifications and local persistence behind narrow interfaces. Prefer the standard library, [coder/websocket](https://pkg.go.dev/github.com/coder/websocket) and [Go YAML](https://pkg.go.dev/go.yaml.in/yaml/v3). Review new dependencies, device operations, grant changes and incompatible state migrations before introducing them. Use bounded inputs, context deadlines and cancellation for all network work.
+Use one module, `github.com/miron4dev/alisa-ha-adapter`, and build separate `alisa-ha-adapter` and `alisa-ha-broker` binaries. Keep device mapping deterministic and independent of I/O. Separate configuration, OAuth, Yandex HTTP, HA transport, mapping, notifications and local persistence behind narrow interfaces. Prefer the standard library, [coder/websocket](https://pkg.go.dev/github.com/coder/websocket) and [Go YAML](https://pkg.go.dev/go.yaml.in/yaml/v3). Review new dependencies, device operations, grant changes and incompatible state migrations before introducing them. Use bounded inputs, context deadlines and cancellation for all network work.
 
 ### Runtime contract
 

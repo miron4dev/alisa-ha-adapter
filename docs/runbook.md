@@ -13,10 +13,12 @@ Run the container as non-root UID/GID `10001:10001` on a dedicated Linux `amd64`
 | Host directory (`$ADAPTER_HOME/...`) | Container path | Mount mode | Ownership & permissions | Contents |
 | --- | --- | --- | --- | --- |
 | `config` | `/etc/alisa-ha-adapter` | Read-only | `root:10001`, dir `0750`, file `0640` | `adapter.yaml` |
-| `secrets` | `/run/secrets` | Read-only | `root:10001`, dir `0750`, files `0640` or `0600` | `ha_token`, `notify_token`, `oauth_client_secret` |
-| `tls` | `/run/tls` | Read-only | `root:10001`, dir `0750`, cert `0640`, key `0640` or `0600` | `fullchain.pem`, `privkey.pem` (optional HA CA) |
+| `secrets` | `/run/secrets` | Read-only | `root:10001`, dir `0750`, files `0640` | `notify_token`, `oauth_client_secret`, plus `ha_token` in direct mode only |
+| `tls` | `/run/tls` | Read-only | `root:10001`, dir `0750`, cert `0640`, key `0640` | `fullchain.pem`, `privkey.pem`, plus Broker CA and separate client credentials in segmented mode |
 | `state` | `/var/lib/alisa-ha-adapter` | Read-write | `10001:10001`, dir `0700` | `state.json` (`0600`) |
 | `installation` | `/var/lib/alisa-ha-installation` | Read-write | `10001:10001`, dir `0700` | `installation.json` (`0600`) |
+
+Both services run as `10001:10001`. Use `0640` for secrets and private keys owned by `root:10001`. For `0600`, assign file ownership to `10001:10001`. Keep both mounts read-only.
 
 **Strict permission enforcement:**
 - Secret files (`token_file`, `notify_token_file`, `oauth_client_secret_file`) and `tls.key_file` **must not** be group-writable or world-accessible (`mode & 0027 == 0`, i.e. `0600`, `0400`, `0640`, or `0440`).
@@ -28,6 +30,8 @@ Run the container as non-root UID/GID `10001:10001` on a dedicated Linux `amd64`
 ## 2. First-Time Provisioning
 
 Start from [examples/household.yaml](../examples/household.yaml) or [examples/studio.yaml](../examples/studio.yaml), copy it into `$ADAPTER_HOME/config/adapter.yaml`, and populate the three distinct credential files in `$ADAPTER_HOME/secrets/`.
+
+For segmented mode, use [section 8](#8-segmented-ha-broker-alisa-ha-broker-operations) instead of the direct-mode setup in this section.
 
 ### Step 1: Verify the Immutable Image
 
@@ -200,27 +204,33 @@ In the segmented deployment ([ADR-0006](adr/0006-isolate-the-adapter-and-ha-brok
 ### 8.1 Migration from Direct v1 Mode
 
 Before enabling `alisa-ha-broker` in production:
-1. Issue a **brand-new dedicated non-admin HA bearer token** exclusively for `alisa-ha-broker` and place it in `$BROKER_HOME/secrets/ha_token` (`0600` or `0640`, owner `root:10001`).
+1. Issue a **brand-new dedicated non-admin HA bearer token** exclusively for `alisa-ha-broker` and place it in `$BROKER_HOME/secrets/ha_token` (`0640` with `root:10001` or `0600` with `10001:10001`).
 2. **Revoke the prior direct-v1 HA token** in Home Assistant (which may still exist on the old DMZ VM, disk images, or backups).
-3. Remove `home_assistant:` and all HA entity/limit fields from the DMZ `adapter.yaml` and switch to `broker:` + logical `devices:` ([examples/adapter-broker.yaml](../examples/adapter-broker.yaml)).
+3. Remove the old HA token file and HA CA from the adapter mounts. Remove `home_assistant:` and all HA entity/limit fields from the DMZ `adapter.yaml` and switch to `broker:` + logical `devices:` ([examples/adapter-broker.yaml](../examples/adapter-broker.yaml)).
 
 ### 8.2 Broker Host Directory Layout (`$BROKER_HOME`)
 
 | Host directory (`$BROKER_HOME/...`) | Container path | Mount mode | Ownership & permissions | Contents |
 | --- | --- | --- | --- | --- |
 | `config` | `/etc/alisa-ha-broker` | Read-only | `root:10001`, dir `0750`, file `0640` | `broker.yaml` ([examples/broker.yaml](../examples/broker.yaml)) |
-| `secrets` | `/run/secrets` | Read-only | `root:10001`, dir `0750`, file `0640` or `0600` | `ha_token` |
-| `tls` | `/run/tls` | Read-only | `root:10001`, dir `0750`, key `0640`/`0600` | `broker.crt`, `broker.key`, `client-ca.crt`, `ha-ca.crt` |
+| `secrets` | `/run/secrets` | Read-only | `root:10001`, dir `0750`, file `0640` | `ha_token` |
+| `tls` | `/run/tls` | Read-only | `root:10001`, dir `0750`, key `0640` | `broker.crt`, `broker.key`, `client-ca.crt`, `ha-ca.crt` |
 | `state` | `/var/lib/alisa-ha-broker` | Read-write | `10001:10001`, dir `0700` | `state.json` (`0600`) |
 | `installation` | `/var/lib/alisa-ha-broker-installation` | Read-write | `10001:10001`, dir `0700` | `installation.json` (`0600`) |
 
 ### 8.3 First-Time Provisioning & `confirm-limits`
 
-1. **Build and verify immutable Broker image:**
+Export `BROKER_HOME` on BACKEND and `ADAPTER_HOME` on the DMZ guest. Use absolute paths outside the checkout. Before connectivity checks, verify the site-specific private routing and certificate name mappings in [the network plan](network.md). The base Compose files publish no ports.
+
+1. **Verify the tested Broker image.** Load the verified archive on BACKEND and use its recorded full image ID. Compare the output with the release record before starting either service. Compose expects the 64 hexadecimal digits without the prefix.
    ```sh
-   docker build --platform linux/amd64 --target broker --load -t alisa-ha-broker:local .
+   printf 'Enter the verified Broker image ID > '
+   read -r tested_id
+   BROKER_IMAGE_ID="${tested_id#sha256:}"
+   export BROKER_IMAGE_ID
    docker image inspect "sha256:${BROKER_IMAGE_ID}" --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}}'
    ```
+   For an isolated local build only, obtain the full ID with `docker build --platform linux/amd64 --target broker --load --quiet .`. Never rebuild a release image for deployment.
 2. **Initialize empty Broker storage offline** (starts with empty `allowed_spkis: {}` and empty `confirmed_thermostats: {}` — fail-closed):
    ```sh
    docker compose -f compose.broker.yaml run --rm broker init --config /etc/alisa-ha-broker/broker.yaml
@@ -244,7 +254,7 @@ Before enabling `alisa-ha-broker` in production:
    docker compose -f compose.broker.yaml exec broker alisa-ha-broker confirm-limits
    ```
    Interactive confirmation requires a terminal on both stdin and stdout. For automation, review the displayed limits and supply the reviewed value with `--expect-digest <64-hex>`. Piping `CONFIRM` is refused.
-7. **Provision DMZ Adapter in Broker mode:**
+7. **Provision DMZ Adapter in Broker mode.** Export the verified `ADAPTER_IMAGE_ID` without the prefix. Run `init` only for a fresh pair of empty directories.
    ```sh
    docker compose -f compose.yaml run --rm adapter init --config /etc/alisa-ha-adapter/adapter.yaml
    docker compose -f compose.yaml run --rm adapter check --config /etc/alisa-ha-adapter/adapter.yaml
@@ -301,5 +311,7 @@ An interrupted online admission or extension can leave `pending_trust` set. If s
   The warning count covers matching actions in flight at the revocation cutoff, including a handoff that completes during the dispatch barrier. Previously completed actions and other client keys are excluded. Once admission closes, persistence continues even if the CLI disconnects. Treat a missing acknowledgement as unconfirmed and follow the recovery instructions.
 
 ### 8.7 Off-VM Broker Audit Sink (`virtio-serial`)
+
+Check the private Broker health counters after startup and during operations. `dropped_log_entries` covers both queues and `dropped_audit_entries` covers the client queue. Both count queue drops and failed or short writes. `operator_write_failures` and `audit_write_failures` isolate the sink failures since startup. On any increase, check the corresponding collector and preserve the available evidence. Counters cannot prove delivery beyond the local writer.
 
 In production Proxmox deployments, forward `alisa-ha-broker`'s Tier 1 operator control logs (`stderr`) and Tier 2/3 client action & aggregated refusal audit logs (`stdout`) off the BACKEND VM via an **unidirectional hypervisor-attached `virtio-serial` device** into two separate, size-bounded rotating host files (e.g., dedicated operator audit file + 50 MiB bounded client audit file), isolated from HA VM storage.

@@ -2,12 +2,12 @@
 
 **Design review · 21 December 2026 · [MIR-48](https://linear.app/miron4dev/issue/MIR-48/checkpoint-b-demonstrate-authenticated-russian-voice-control) · [ADR-0006](adr/0006-isolate-the-adapter-and-ha-broker.md)**
 
-This reference design uses example interfaces and role names. Keep the actual topology, rollout status, addresses, backups and test output in a private operator record. Publish only sanitized outcomes and blockers. The current direct HA image must stay out of this DMZ.
+This reference design uses example interfaces and role names. Keep the actual topology, rollout status, addresses, backups and test output in a private operator record. Publish only sanitized outcomes and blockers. Direct HA mode must stay out of this DMZ.
 
 ## Scope and assumptions
 
 - **Example deployment.** Assume a Proxmox host behind an edge router, a private HTTPS endpoint for HA and independent console access. HOME represents trusted destinations. Keep any existing separation between the management network and HA. The design works with a single uplink.
-- **Repository at [c9a5973](https://github.com/miron4dev/alisa-ha-adapter/tree/c9a5973c5fc02a2547c7c6aa8f234122bd34d2ed972a09368edb94837b35c22a).** The [adapter](architecture.md) directly authenticates to HA over REST and WebSocket. The [Compose service](../compose.yaml) publishes no ports by default. There is no HA Broker, internal mTLS protocol or automated site provisioning. The [v1 specification](specification.md) still governs that binary.
+- **Application boundary.** The [adapter](architecture.md) in Broker mode uses the [private mTLS protocol](adr/0007-ha-broker-protocol-and-handoff.md). The [adapter](../compose.yaml) and [Broker](../compose.broker.yaml) Compose services publish no ports by default. Site provisioning, private address mappings and firewall enforcement remain operator responsibilities.
 
 Record the effective firewall rules and both forwarding flags privately. A running firewall daemon alone says nothing about installed rules. Check guest and router IPv6 exposure independently of host addresses and routes. Matching router and external IPv4 observations establish neither a static lease nor inbound reachability.
 
@@ -88,7 +88,7 @@ Use fixed private endpoints and map the verified certificate names inside each w
 | 2.2 | Inspect bridge state and compare HOME with the baseline | Empty bridges may show no carrier. Confirm original bridge members, routes, disabled forwarding and unchanged configuration. Open fresh Proxmox and HA sessions from HOME. |
 | 3 | Review and persist only the empty bridges | Check the exact diff, including staged files. Avoid cycling HOME. Verify live and persistent state independently. |
 | 4–7 | Prepare and rehearse a timed rollback, protect management, install default-deny policies, then add addresses, routing and NAT in separate changes | Keep local console access. Verify each change through new sessions before disarming its timer. Test both permitted and denied paths with public ingress still closed. |
-| 8–11 | Provision isolated guests and implement the HA Broker contract | Test the actual images with synthetic services, invalid identities, revoked access, disconnects, restart and delayed responses. Confirm no HA token in the DMZ and no direct fallback. |
+| 8–11 | Provision isolated guests and verify the HA Broker contract | Test the actual images with synthetic services, invalid identities, revoked access, disconnects, restart and delayed responses. Confirm no HA token in the DMZ and no direct fallback. |
 | 12–14 | Prepare certificates and the private skill, then authorize limited ingress and supervised voice testing | Check public TLS, linking, refresh, room and family access. Compare readings to active sources. Verify only the intended target changes within two seconds of adapter receipt. Restore and verify the original target even after failure. |
 
 For a failed check, stop at the last verified stage. Before a risky change, prepare a local, time-bounded revert that restores the prior rules, routes, forwarding settings and configuration, including removal of newly introduced files. Keep the console ready. Do not blindly reload a stale backup or reboot with unreviewed staged changes. [Proxmox applies pending network configuration at boot](https://github.com/proxmox/pve-docs/blob/master/pve-network.adoc).
