@@ -318,6 +318,12 @@ func main() {
 			os.Exit(19)
 		case errors.Is(err, errAssertion):
 			os.Exit(15)
+		case errors.Is(err, errReadPair):
+			os.Exit(20)
+		case errors.Is(err, errMissingGrant):
+			os.Exit(21)
+		case errors.Is(err, errWritePair):
+			os.Exit(22)
 		default:
 			os.Exit(1)
 		}

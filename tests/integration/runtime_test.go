@@ -45,6 +45,32 @@ func (p *project) offline(ctx context.Context, input []byte, script string) erro
 func (p *project) offlineStore(ctx context.Context, action string) error {
 	p.stage = "store-" + action
 	_, err := p.compose(ctx, 20*time.Second, nil, "run", "--rm", "-T", "--no-deps", "--user", "10001:10001", "fixtures", "/tools/runner", "store-"+action)
+	if err != nil {
+		reason := failureReason(err)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case 15:
+				reason = "assertion"
+			case 20:
+				reason = "read-pair"
+			case 21:
+				reason = "missing-grant"
+			case 22:
+				reason = "write-pair"
+			}
+		}
+		p.stage += "-" + reason
+	}
+	return err
+}
+
+// The same helper runs before several distinct identity and restore changes.
+func (p *project) seedPending(ctx context.Context, phase string) error {
+	err := p.offlineStore(ctx, "seed-pending")
+	if err != nil {
+		p.stage += "-before-" + phase
+	}
 	return err
 }
 

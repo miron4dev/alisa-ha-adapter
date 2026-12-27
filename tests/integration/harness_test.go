@@ -93,6 +93,7 @@ func TestHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal("prebuilt adapter image check failed")
 	}
+	stageDependencies(t, ctx, digest)
 	binary := buildRunner(t, ctx)
 	exercise := func(t *testing.T, fn scenario, outcome string) {
 		t.Helper()
@@ -173,6 +174,14 @@ func TestHarness(t *testing.T) {
 			return nil
 		}, "unclean-start failed")
 	})
+	t.Run("offline store without a grant", func(t *testing.T) {
+		exercise(t, func(ctx context.Context, p *project) error {
+			if err := p.init(ctx); err != nil {
+				return err
+			}
+			return p.seedPending(ctx, "installation")
+		}, "store-seed-pending-missing-grant-before-installation failed")
+	})
 	t.Run("failed assertion", func(t *testing.T) {
 		exercise(t, func(context.Context, *project) error { return errors.New("mir38-private diagnostic") }, "scenario failed")
 	})
@@ -219,5 +228,66 @@ func TestRedaction(t *testing.T) {
 	}
 	if !safeOutput("HA authentication failed") {
 		t.Fatal("safe diagnostic rejected")
+	}
+}
+
+// Every helper must use an image staged before the suite, including
+// one-off Compose runs outside project.compose in the broker scenario.
+func TestLocalScenarioImages(t *testing.T) {
+	staged := make(map[string]bool)
+	for _, file := range []string{"compose.yaml", "compose.broker.yaml"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var overlay struct {
+			Services map[string]struct {
+				Image string
+				Pull  string `yaml:"pull_policy"`
+			}
+		}
+		if err := yaml.Unmarshal(raw, &overlay); err != nil {
+			t.Fatal(err)
+		}
+		if file == "compose.yaml" {
+			for _, name := range []string{"fixtures", "ha-rest"} {
+				image := overlay.Services[name].Image
+				_, digest, ok := strings.Cut(image, "@sha256:")
+				if !ok || !digestPattern.MatchString(digest) {
+					t.Fatalf("%s must be pinned by digest", name)
+				}
+				staged[image] = true
+			}
+		}
+		for name, service := range overlay.Services {
+			if name == "adapter" || name == "broker" {
+				continue // Production Compose files own these images.
+			}
+			if !staged[service.Image] || service.Pull != "never" {
+				t.Errorf("%s service %s must use a staged image without pulling", file, name)
+			}
+		}
+	}
+}
+
+func TestOfflineStoreDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for _, tc := range []struct{ script, want string }{
+		{"echo 'failed to resolve reference: 502 Bad Gateway' >&2; exit 1", "registry"},
+		{"echo mir38-private >&2; exit 1", "unsafe-output"},
+		{"echo 'untrusted detail' >&2; exit 15", "assertion"},
+		{"exit 20", "read-pair"},
+		{"exit 21", "missing-grant"},
+		{"exit 22", "write-pair"},
+		{"exit 137", "exit-137"},
+	} {
+		if err := os.WriteFile(dir+"/docker", []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		p := newProject("")
+		if err := p.offlineStore(t.Context(), "seed-pending"); err == nil || p.stage != "store-seed-pending-"+tc.want {
+			t.Errorf("expected sanitized %s failure", tc.want)
+		}
 	}
 }

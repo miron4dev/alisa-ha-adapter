@@ -346,7 +346,7 @@ func restore(ctx context.Context, p *project) error {
 	if err := p.runner(ctx, "end-adapter"); err != nil {
 		return err
 	}
-	if err := p.offlineStore(ctx, "seed-pending"); err != nil {
+	if err := p.seedPending(ctx, "unlink"); err != nil {
 		return err
 	}
 	if err := p.offlineStore(ctx, "save-install-id"); err != nil {
@@ -435,7 +435,7 @@ func restore(ctx context.Context, p *project) error {
 	if err := p.runner(ctx, "end-adapter"); err != nil {
 		return err
 	}
-	if err := p.offlineStore(ctx, "seed-pending"); err != nil {
+	if err := p.seedPending(ctx, "refresh"); err != nil {
 		return err
 	}
 	if err := p.offlineStore(ctx, "save-install-id"); err != nil {
@@ -567,7 +567,7 @@ func identity(ctx context.Context, p *project) error {
 
 	// Step 2: Mismatched installation ID fails closed before network activity;
 	// matched new installation ID revokes the link & pending work and never revives on revert.
-	if err := p.offlineStore(ctx, "seed-pending"); err != nil {
+	if err := p.seedPending(ctx, "installation"); err != nil {
 		return err
 	}
 	if err := p.offlineStore(ctx, "save-install-id"); err != nil {
@@ -637,7 +637,7 @@ func identity(ctx context.Context, p *project) error {
 		if err := p.runner(ctx, "end-adapter"); err != nil {
 			return err
 		}
-		if err := p.offlineStore(ctx, "seed-pending"); err != nil {
+		if err := p.seedPending(ctx, tc.cfg); err != nil {
 			return err
 		}
 

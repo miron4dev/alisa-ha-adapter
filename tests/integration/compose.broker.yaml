@@ -29,6 +29,8 @@ volumes:
   probe:
 
 x-isolation: &isolation
+  # Reuse the Go image staged by the common integration suite.
+  pull_policy: never
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   read_only: true

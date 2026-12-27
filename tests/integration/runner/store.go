@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +69,12 @@ type storeRecord struct {
 }
 
 var zeroHexDigest = strings.Repeat("0", 64)
+
+var (
+	errReadPair     = errors.New("cannot read fixture pair")
+	errMissingGrant = errors.New("missing fixture grant")
+	errWritePair    = errors.New("cannot write fixture pair")
+)
 
 func readPair(root string) (storeSnapshot, storeRecord, []byte, error) {
 	stateRaw, err := os.ReadFile(filepath.Join(root, "state", "state.json"))
@@ -191,8 +198,11 @@ func offlineStoreAt(root, action string, now func() time.Time) error {
 		return writePair(root, snap, rec)
 	case "seed-pending":
 		snap, rec, _, err := readPair(root)
-		if err != nil || snap.Data.Grant == nil {
-			return errAssertion
+		if err != nil {
+			return errReadPair
+		}
+		if snap.Data.Grant == nil {
+			return errMissingGrant
 		}
 		snap.Data.Requests = []storeRequest{{
 			ID:      randomHexDigest(),
@@ -203,7 +213,10 @@ func offlineStoreAt(root, action string, now func() time.Time) error {
 		}}
 		snap.Data.Notifications.Descriptor = randomHexDigest()
 		snap.Data.Notifications.Lost = 1
-		return writePair(root, snap, rec)
+		if err := writePair(root, snap, rec); err != nil {
+			return errWritePair
+		}
+		return nil
 	case "check-unlinked":
 		snap, rec, raw, err := readPair(root)
 		if err != nil {
