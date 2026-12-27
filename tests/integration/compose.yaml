@@ -21,6 +21,9 @@ volumes:
   dialogs-keys:
 
 x-isolation: &isolation
+  # Suite setup explicitly pulls the pinned dependencies once. Even a
+  # networkless fixture must not trigger a registry request on the host.
+  pull_policy: never
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   read_only: true

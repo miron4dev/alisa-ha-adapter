@@ -37,6 +37,11 @@ func buildRunner(t *testing.T, ctx context.Context) []byte {
 	return binary
 }
 
+var (
+	errUnsafeOutput = errors.New("unsafe output")
+	errRegistry     = errors.New("registry request failed")
+)
+
 // Capture output for assertions only. A CLI diagnostic may contain private data.
 func docker(ctx context.Context, timeout time.Duration, env []string, input []byte, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -54,12 +59,35 @@ func docker(ctx context.Context, timeout time.Duration, env []string, input []by
 		return "", ctx.Err()
 	}
 	if !safeOutput(string(output)) || !safeOutput(stderr.String()) {
-		return "", errors.New("unsafe output")
+		return "", errUnsafeOutput
+	}
+	if err != nil && args[0] == "compose" && (strings.Contains(stderr.String(), "failed to resolve reference") ||
+		strings.Contains(stderr.String(), "failed to fetch anonymous token")) {
+		return "", errRegistry
 	}
 	if args[0] == "compose" && slices.Contains(args, "run") && slices.Contains(args, "adapter") {
 		output = append(output, stderr.Bytes()...)
 	}
 	return string(output), err
+}
+
+// Only fixed categories and numeric exit statuses may reach the test report.
+func failureReason(err error) string {
+	var exit *exec.ExitError
+	switch {
+	case errors.Is(err, errUnsafeOutput):
+		return "unsafe-output"
+	case errors.Is(err, errRegistry):
+		return "registry"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &exit):
+		return fmt.Sprintf("exit-%d", exit.ExitCode())
+	default:
+		return "command"
+	}
 }
 
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
@@ -141,11 +169,17 @@ func (p *project) runner(ctx context.Context, action string) error {
 	return err
 }
 
-func (p *project) start(ctx context.Context, binary []byte) error {
-	p.stage = "dependencies"
-	if _, err := p.compose(ctx, 4*time.Minute, nil, "pull", "--policy", "missing", "fixtures", "runner", "ha-rest", "simulator", "dialogs"); err != nil {
-		return err
+// Stage one service per pinned dependency before any scenario. Compose can
+// otherwise pull even a cached multi-platform digest on every single run.
+func stageDependencies(t *testing.T, ctx context.Context, digest string) {
+	t.Helper()
+	p := newProject(digest)
+	if _, err := p.compose(ctx, 4*time.Minute, nil, "pull", "--policy", "missing", "fixtures", "ha-rest"); err != nil {
+		t.Fatalf("dependency pull failed (%s)", failureReason(err))
 	}
+}
+
+func (p *project) start(ctx context.Context, binary []byte) error {
 	p.stage = "fixtures"
 	if _, err := p.compose(ctx, time.Minute, binary, "run", "--rm", "-T", "--no-deps", "fixtures"); err != nil {
 		return err

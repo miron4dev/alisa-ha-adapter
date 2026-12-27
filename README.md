@@ -48,6 +48,8 @@ All required checks run on pull requests and pushes to `main` ([CI](.github/work
 | `make integration SCENARIOS=smoke,simulator,bootstrap,storage,subscription,recovery,tls,pairing,tokens,replay,restore,identity,discovery,actions,mappings,requests,readings,action-capacity,action-faults,broker` | Isolated Docker Compose black-box scenarios against both immutable production images |
 | `make integration-selftest` | Integration harness self-test (negative controls, redaction, and cleanup; requires `ADAPTER_IMAGE_ID`) |
 
+Each integration command stages the digest-pinned Go and WireMock images once with `docker compose pull --policy missing`. Setup may contact the registry even with cached images. Scenario helpers use `pull_policy: never`. A `dependency pull failed (registry)` result indicates a registry failure during setup. A result such as `identity store-seed-pending-missing-grant-before-installation failed` identifies the offline fixture operation, reason and next identity change. The harness keeps raw command output and fixture contents out of the report.
+
 **Release gate:** Plain `make integration` enforces all [33 acceptance families](docs/acceptance.md#black-box-scenarios) (`B01`–`B33`) and fails until every family is implemented and registered.
 
 ## Documentation

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,6 +46,30 @@ func setupTestStore(t *testing.T, withGrant bool) string {
 		t.Fatal(err)
 	}
 	return root
+}
+
+func TestSeedPendingDiagnostics(t *testing.T) {
+	root := setupTestStore(t, false)
+	if err := offlineStoreAt(root, "seed-pending", time.Now); !errors.Is(err, errMissingGrant) {
+		t.Fatal("expected a missing grant diagnostic")
+	}
+	if err := os.WriteFile(filepath.Join(root, "state", "state.json"), []byte("mir38-private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := offlineStoreAt(root, "seed-pending", time.Now); !errors.Is(err, errReadPair) {
+		t.Fatal("expected a sanitized read diagnostic")
+	}
+	root = setupTestStore(t, true)
+	// now runs after reading the pair but before writing pending work.
+	blockWrite := func() time.Time {
+		if err := os.Rename(filepath.Join(root, "state"), filepath.Join(root, "saved")); err != nil {
+			t.Fatal(err)
+		}
+		return time.Unix(1_800_000_000, 0)
+	}
+	if err := offlineStoreAt(root, "seed-pending", blockWrite); !errors.Is(err, errWritePair) {
+		t.Fatal("expected a sanitized write diagnostic")
+	}
 }
 
 func TestOfflineStoreMutations(t *testing.T) {

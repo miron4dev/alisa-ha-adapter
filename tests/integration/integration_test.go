@@ -106,6 +106,7 @@ func TestIntegration(t *testing.T) {
 		t.Fatal("adapter image check failed")
 	}
 	fmt.Println("Testing sha256:" + digest)
+	stageDependencies(t, ctx, digest)
 	binary := buildRunner(t, ctx)
 	for _, name := range requested {
 		if !newProject(digest).report(ctx, os.Stdout, name, binary, scenarios[name]) {
